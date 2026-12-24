@@ -28,9 +28,9 @@ aes = { version = "0.8", optional = true }
 miniz_oxide = "0.8"
 serde = { version = "1", features = ["derive"], optional = true }
 terminal_size = "0.4"
-tokio = { version = "1.52.1", features = ["fs", "io-util", "rt", "rt-multi-thread", "macros"], optional = true }
+tokio = { version = "1.53.3", features = ["fs", "io-util", "rt", "rt-multi-thread", "macros"], optional = true }
 
 [dev-dependencies]
 aes = "0.8"
-serde_json = "1"
+serde_json = "1.0.157"
 tempfile = "3"

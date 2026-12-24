@@ -6,15 +6,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Cursor;
 
-use mp4forge::boxes::iso14496_12::Trun;
+use mp4forge::boxes::iso14496_12::{Schm, Trun};
 use mp4forge::boxes::iso23001_7::{SENC_USE_SUBSAMPLE_ENCRYPTION, Senc, Tenc};
 use mp4forge::cli::decrypt;
 use mp4forge::codec::MutableBox;
 #[cfg(feature = "async")]
-use mp4forge::decrypt::{DecryptOptions, decrypt_file_async};
+use mp4forge::decrypt::decrypt_file_async;
 use mp4forge::decrypt::{
-    DecryptRewriteError, decrypt_common_encryption_file_bytes,
-    decrypt_common_encryption_init_bytes, decrypt_common_encryption_media_segment_bytes,
+    DecryptError, DecryptOptions, DecryptRewriteError, decrypt_bytes,
+    decrypt_common_encryption_file_bytes, decrypt_common_encryption_init_bytes,
+    decrypt_common_encryption_media_segment_bytes, decrypt_file,
 };
 use mp4forge::extract::{extract_box, extract_box_payload_bytes};
 use mp4forge::probe::probe_detailed;
@@ -273,6 +274,79 @@ async fn decrypt_common_encryption_resolves_empty_senc_in_async_file_rewrite() {
             .await
             .unwrap();
         assert_eq!(&fs::read(&output_path).unwrap(), expected);
+    }
+}
+
+fn non_cbcs_empty_senc_inputs(scheme: &str) -> [(Vec<u8>, DecryptOptions); 2] {
+    // Change only the scheme so that all other CBCS fallback conditions still hold.
+    let fixture = build_empty_senc_decrypt_fixture();
+    let init = rewrite_box_as_bytes::<Schm, _>(
+        &fixture.init_segment,
+        BoxPath::from([
+            fourcc("moov"),
+            fourcc("trak"),
+            fourcc("mdia"),
+            fourcc("minf"),
+            fourcc("stbl"),
+            fourcc("stsd"),
+            fourcc("encv"),
+            fourcc("sinf"),
+            fourcc("schm"),
+        ]),
+        |schm| schm.scheme_type = fourcc(scheme),
+    )
+    .unwrap();
+    let options = fixture
+        .all_keys
+        .into_iter()
+        .fold(DecryptOptions::new(), DecryptOptions::with_key);
+    let full = [init.as_slice(), fixture.media_segment.as_slice()].concat();
+    [
+        (full, options.clone()),
+        (
+            fixture.media_segment,
+            options.with_fragments_info_bytes(init),
+        ),
+    ]
+}
+
+fn assert_empty_senc_count_mismatch(scheme: &str, error: DecryptError) {
+    assert!(
+        matches!(&error, DecryptError::Rewrite(DecryptRewriteError::InvalidLayout { reason })
+            if reason.contains("0 encrypted sample records but 751 sample span")),
+        "{scheme}: {error}"
+    );
+}
+
+#[test]
+fn non_cbcs_empty_senc_is_rejected_in_memory_and_sync_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_path = dir.path().join("input.mp4");
+    let output_path = dir.path().join("output.mp4");
+    for scheme in ["cenc", "cens", "cbc1"] {
+        for (input, options) in non_cbcs_empty_senc_inputs(scheme) {
+            assert_empty_senc_count_mismatch(scheme, decrypt_bytes(&input, &options).unwrap_err());
+            fs::write(&input_path, &input).unwrap();
+            let error = decrypt_file(&input_path, &output_path, &options).unwrap_err();
+            assert_empty_senc_count_mismatch(scheme, error);
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn non_cbcs_empty_senc_is_rejected_in_async_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_path = dir.path().join("input.mp4");
+    let output_path = dir.path().join("output.mp4");
+    for scheme in ["cenc", "cens", "cbc1"] {
+        for (input, options) in non_cbcs_empty_senc_inputs(scheme) {
+            fs::write(&input_path, &input).unwrap();
+            let error = decrypt_file_async(&input_path, &output_path, &options)
+                .await
+                .unwrap_err();
+            assert_empty_senc_count_mismatch(scheme, error);
+        }
     }
 }
 
