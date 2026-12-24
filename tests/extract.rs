@@ -1572,11 +1572,17 @@ fn extract_box_as_decodes_compact_metadata_boxes() {
     let mut ssix = Ssix::default();
     ssix.subsegment_count = 1;
     ssix.subsegments = vec![SsixSubsegment {
-        range_count: 1,
-        ranges: vec![SsixRange {
-            level: 3,
-            range_size: 0x44,
-        }],
+        range_count: 2,
+        ranges: vec![
+            SsixRange {
+                level: 3,
+                range_size: 0x44,
+            },
+            SsixRange {
+                level: 4,
+                range_size: 0x22,
+            },
+        ],
     }];
     let ssix = encode_supported_box(&ssix, &[]);
 

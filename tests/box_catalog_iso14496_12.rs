@@ -2174,11 +2174,17 @@ fn compact_metadata_iso14496_12_catalog_roundtrips() {
     ssix.subsegment_count = 2;
     ssix.subsegments = vec![
         SsixSubsegment {
-            range_count: 1,
-            ranges: vec![SsixRange {
-                level: 2,
-                range_size: 0x012345,
-            }],
+            range_count: 2,
+            ranges: vec![
+                SsixRange {
+                    level: 2,
+                    range_size: 0x012345,
+                },
+                SsixRange {
+                    level: 3,
+                    range_size: 7,
+                },
+            ],
         },
         SsixSubsegment {
             range_count: 2,
@@ -2242,10 +2248,11 @@ fn compact_metadata_iso14496_12_catalog_roundtrips() {
     assert_box_roundtrip(
         ssix,
         &[
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x02, 0x01,
-            0x23, 0x45, 0x00, 0x00, 0x00, 0x02, 0x04, 0x00, 0x00, 0x10, 0x06, 0xab, 0xcd, 0xef,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x02, 0x01,
+            0x23, 0x45, 3, 0, 0, 7, 0x00, 0x00, 0x00, 0x02, 0x04, 0x00, 0x00, 0x10, 0x06, 0xab,
+            0xcd, 0xef,
         ],
-        "Version=0 Flags=0x000000 SubsegmentCount=2 Subsegments=[{RangeCount=1 Ranges=[{Level=2 RangeSize=74565}]}, {RangeCount=2 Ranges=[{Level=4 RangeSize=16}, {Level=6 RangeSize=11259375}]}]",
+        "Version=0 Flags=0x000000 SubsegmentCount=2 Subsegments=[{RangeCount=2 Ranges=[{Level=2 RangeSize=74565}, {Level=3 RangeSize=7}]}, {RangeCount=2 Ranges=[{Level=4 RangeSize=16}, {Level=6 RangeSize=11259375}]}]",
     );
     assert_box_roundtrip(
         leva,
@@ -2708,11 +2715,17 @@ fn compact_metadata_validation_rejects_malformed_payloads() {
     let mut ssix = Ssix::default();
     ssix.subsegment_count = 1;
     ssix.subsegments = vec![SsixSubsegment {
-        range_count: 1,
-        ranges: vec![SsixRange {
-            level: 1,
-            range_size: 0x01ff_ffff,
-        }],
+        range_count: 2,
+        ranges: vec![
+            SsixRange {
+                level: 1,
+                range_size: 0x01ff_ffff,
+            },
+            SsixRange {
+                level: 3,
+                range_size: 7,
+            },
+        ],
     }];
     let ssix_error = marshal(&mut Vec::new(), &ssix, None).unwrap_err();
     assert_eq!(
@@ -3725,4 +3738,31 @@ fn ftyp_compatible_brand_helpers_preserve_uniqueness() {
     ftyp.remove_compatible_brand(mp41);
     assert!(!ftyp.has_compatible_brand(mp41));
     assert_eq!(ftyp.compatible_brands.len(), 2);
+}
+
+#[test]
+fn ssix_requires_two_ranges_per_subsegment() {
+    for count in 0..=1 {
+        let mut index = Ssix::default();
+        index.subsegment_count = 1;
+        index.subsegments.push(SsixSubsegment {
+            range_count: count,
+            ranges: vec![
+                SsixRange {
+                    level: 0,
+                    range_size: 8
+                };
+                count as usize
+            ],
+        });
+        let error = marshal(&mut Vec::new(), &index, None).unwrap_err();
+        assert!(error.to_string().contains("at least two ranges"));
+        let mut bytes = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        bytes.extend(count.to_be_bytes());
+        bytes.resize(12 + 4 * count as usize, 0);
+        let len = bytes.len() as u64;
+        let error =
+            unmarshal(&mut Cursor::new(bytes), len, &mut Ssix::default(), None).unwrap_err();
+        assert!(error.to_string().contains("at least two ranges"));
+    }
 }

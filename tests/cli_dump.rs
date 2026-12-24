@@ -716,3 +716,50 @@ fn find_field_box<'a>(
     }
     None
 }
+
+#[test]
+fn dump_resolves_ambiguous_sample_metadata_only_for_the_matching_track() {
+    let init = fs::read(fixture_path("sample_init.encv.mp4")).unwrap();
+    let mut samples = vec![0, 0, 0, 2, 0, 0, 0, 1];
+    // Two possible layouts. Only the matching track specifies a 16-byte IV.
+    samples.extend([0; 16]);
+    samples.extend([0, 1, 0, 0, 0, 0, 0, 0]);
+    let fragment = |track| {
+        let mut header = mp4forge::boxes::iso14496_12::Tfhd::default();
+        header.track_id = track;
+        let traf = encode_raw_box(
+            fourcc("traf"),
+            &[
+                encode_supported_box(&header, &[]),
+                encode_raw_box(fourcc("senc"), &samples),
+            ]
+            .concat(),
+        );
+        encode_raw_box(fourcc("moof"), &traf)
+    };
+    let paths = [BoxPath::parse("moof/traf/senc").unwrap()];
+    let options = dump::DumpOptions::default();
+    for invalid in [fragment(1), [init.clone(), fragment(2)].concat()] {
+        let err = dump::build_structured_report_paths(&mut Cursor::new(invalid), &options, &paths)
+            .unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+    }
+    let mut reader = Cursor::new([init, fragment(1)].concat());
+    let mut text = Vec::new();
+    dump::dump_reader_paths(&mut reader, &options, &paths, &mut text).unwrap();
+    assert!(String::from_utf8(text).unwrap().contains("senc"));
+    assert_eq!(
+        dump::build_structured_report_paths(&mut reader, &options, &paths)
+            .unwrap()
+            .boxes
+            .len(),
+        1
+    );
+    assert_eq!(
+        dump::build_field_structured_report_paths(&mut reader, &options, &paths)
+            .unwrap()
+            .boxes
+            .len(),
+        1
+    );
+}

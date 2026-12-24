@@ -13499,12 +13499,10 @@ fn mux_to_path_imports_path_only_iamf_inputs() {
     assert_eq!(iacb_boxes.len(), 1);
     assert_eq!(iacb_boxes[0].configuration_version, 1);
     assert_eq!(mdhd_boxes[0].timescale, 48_000);
-    assert_eq!(mdhd_boxes[0].duration(), 4_294_967_296);
-    assert_eq!(stts_boxes[0].entries.len(), 2);
-    assert_eq!(stts_boxes[0].entries[0].sample_count, 1);
-    assert_eq!(stts_boxes[0].entries[0].sample_delta, 1);
-    assert_eq!(stts_boxes[0].entries[1].sample_count, 1);
-    assert_eq!(stts_boxes[0].entries[1].sample_delta, u32::MAX);
+    assert_eq!(mdhd_boxes[0].duration(), 1920);
+    assert_eq!(stts_boxes[0].entries.len(), 1);
+    assert_eq!(stts_boxes[0].entries[0].sample_count, 2);
+    assert_eq!(stts_boxes[0].entries[0].sample_delta, 960);
 }
 
 #[test]
@@ -19032,7 +19030,11 @@ fn raw_iamf_preserves_mix_descriptors_trimmed_frames_and_roll_distance() {
     assert!(bytes.windows(frames.len()).any(|bytes| bytes == frames));
     let report = mp4forge::probe::probe_bytes(&bytes).unwrap();
     assert_eq!(report.tracks[0].samples.len(), 2);
-    assert_eq!(report.tracks[0].duration, 4_294_967_296);
+    assert_eq!(report.tracks[0].duration, 1918);
+    let detailed = mp4forge::probe::probe_detailed_bytes(&bytes).unwrap();
+    assert_eq!(detailed.tracks[0].sample_rate, Some(48_000));
+    assert_eq!(detailed.tracks[0].channel_count, None);
+    assert_eq!(report.tracks[0].edit_list[0].media_time, 1);
     assert!(bytes.windows(4).any(|bytes| bytes == b"sgpd"));
 }
 
@@ -19094,5 +19096,94 @@ fn raw_iamf_reads_wrapped_aac_and_flac_configuration() {
         mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&input)]), &output).unwrap();
         let info = mp4forge::probe::probe_bytes(&fs::read(output).unwrap()).unwrap();
         assert_eq!(info.tracks[0].timescale, 48_000);
+    }
+}
+
+#[test]
+fn raw_iamf_rejects_mismatched_trims_and_late_preskip() {
+    let (descriptors, frames) = iamf_with_implicit_frames();
+    for changes in [&[10usize][..], &[17, 22]] {
+        let mut invalid = frames.clone();
+        for &index in changes {
+            invalid[index] = 3;
+        }
+        let input = write_temp_file("iamf-trim", &[descriptors.clone(), invalid].concat());
+        let output = write_temp_file("iamf-trim-output", &[]);
+        let result = mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&input)]), &output);
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn raw_iamf_checks_lpcm_format_depth_roll_and_config_length() {
+    for (flags, depth, roll, extra) in [
+        (0, 16, 0, 0),
+        (1, 24, 0, 0),
+        (2, 16, 0, 0),
+        (0, 8, 0, 0),
+        (0, 16, 1, 0),
+        (0, 16, 0, 1),
+    ] {
+        let mut bytes = vec![
+            31 << 3,
+            6,
+            b'i',
+            b'a',
+            b'm',
+            b'f',
+            0,
+            0,
+            0,
+            15 + extra,
+            0,
+            b'i',
+            b'p',
+            b'c',
+            b'm',
+            0x80,
+            8,
+            0,
+            roll,
+            flags,
+            depth,
+        ];
+        bytes.extend(48_000u32.to_be_bytes());
+        bytes.resize(bytes.len() + usize::from(extra), 0);
+        bytes.extend([1 << 3, 5, 0, 0, 0, 1, 0, 6 << 3, 1, 0]);
+        let input = write_temp_file("iamf-pcm", &bytes);
+        let output = write_temp_file("iamf-pcm-output", &[]);
+        let result = mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&input)]), &output);
+        if flags < 2 && depth >= 16 && roll == 0 && extra == 0 {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("LPCM"));
+        }
+    }
+}
+
+#[test]
+fn raw_iamf_counts_complete_priming_frames_once_in_fragment_indexes() {
+    let (descriptors, frames) = iamf_with_implicit_frames();
+    let mut priming = vec![4 << 3, 0];
+    for kind in [6, 23] {
+        priming.extend([(kind << 3) | 2, 4, 0, 0xc0, 7, 40]);
+    }
+    let input = write_temp_file("iamf-priming", &[descriptors, priming, frames].concat());
+    for mode in [
+        MuxDurationMode::Segment { seconds: 1.0 },
+        MuxDurationMode::Fragment { seconds: 1.0 },
+    ] {
+        let path = write_temp_file("iamf-priming-output", &[]);
+        let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)])
+            .with_output_layout(MuxOutputLayout::Fragmented)
+            .with_duration_mode(mode);
+        mux_to_path(&request, &path).unwrap();
+        let data = fs::read(path).unwrap();
+        let indexes = extract_boxes::<Sidx>(&data, BoxPath::from([fourcc("sidx")]));
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].timescale, 48_000);
+        assert_eq!(indexes[0].references[0].subsegment_duration, 1917);
+        let edits = extract_boxes::<Elst>(&data, BoxPath::parse("moov/trak/edts/elst").unwrap());
+        assert_eq!(edits[0].media_time(0), 961);
     }
 }

@@ -360,17 +360,34 @@ where
 
     /// Decodes the current payload into a descriptor-backed runtime box value.
     pub fn read_payload(&mut self) -> Result<(Box<dyn DynCodecBox>, u64), WalkError> {
+        self.read_payload_with_iv_size(None)
+    }
+
+    pub(crate) fn read_payload_with_iv_size(
+        &mut self,
+        iv_size: Option<u8>,
+    ) -> Result<(Box<dyn DynCodecBox>, u64), WalkError> {
         validate_box_fits_stream(self.reader, &self.info)?;
         self.info.seek_to_payload(self.reader)?;
         let payload_size = self.info.payload_size()?;
-        let (boxed, read) = unmarshal_any_with_context(
-            self.reader,
-            payload_size,
-            self.info.box_type(),
-            self.registry,
-            self.info.lookup_context(),
-            None,
-        )?;
+        let (boxed, read): (Box<dyn DynCodecBox>, u64) =
+            if iv_size.is_some() && self.info.box_type().as_bytes() == b"senc" {
+                let value = crate::boxes::iso23001_7::read_senc_with_default(
+                    self.reader,
+                    payload_size,
+                    iv_size,
+                )?;
+                (Box::new(value), payload_size)
+            } else {
+                unmarshal_any_with_context(
+                    self.reader,
+                    payload_size,
+                    self.info.box_type(),
+                    self.registry,
+                    self.info.lookup_context(),
+                    None,
+                )?
+            };
         self.children_layout = Some(children_layout_for_payload(
             self.reader,
             &self.info,

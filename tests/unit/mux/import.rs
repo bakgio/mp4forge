@@ -1001,7 +1001,7 @@ fn choose_file_config_rebuilds_flat_profile_for_imported_iamf_tracks() {
 }
 
 #[test]
-fn direct_iamf_policy_uses_open_ended_flat_timing_override() {
+fn direct_iamf_policy_keeps_the_audio_clock() {
     let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
     imported_track.timescale = 48_000;
     imported_track.sample_entry_box = {
@@ -1033,13 +1033,10 @@ fn direct_iamf_policy_uses_open_ended_flat_timing_override() {
 
     let override_value =
         super::flat_timing_override_for_imported_track(&imported_track, 48_000, false).unwrap();
-    assert_eq!(override_value.sample_durations, vec![1, u32::MAX]);
+    assert_eq!(override_value.sample_durations, vec![1024, 1024]);
     assert_eq!(override_value.composition_offsets, vec![0, 0]);
-    assert_eq!(override_value.media_duration, u64::from(u32::MAX) + 1);
-    assert_eq!(
-        override_value.presentation_duration,
-        u64::from(u32::MAX) + 1
-    );
+    assert_eq!(override_value.media_duration, 2048);
+    assert_eq!(override_value.presentation_duration, 2048);
 }
 
 #[test]

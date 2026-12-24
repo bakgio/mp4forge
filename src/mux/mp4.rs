@@ -1545,15 +1545,6 @@ fn build_sidx_bytes(
     fragments: &[FragmentLayout],
     single_sidx_reference: bool,
 ) -> Result<Vec<u8>, MuxError> {
-    if track_uses_direct_iamf_flat_timing(track)
-        || (sample_entry_matches(track.sample_entry_box, &[b"iamf"])
-            && track
-                .samples
-                .iter()
-                .any(|sample| sample.duration_movie == u32::MAX))
-    {
-        return Ok(Vec::new());
-    }
     let mut sidx = Sidx::default();
     sidx.reference_id = track.config.track_id();
     sidx.timescale = track.config.timescale();
@@ -1609,16 +1600,6 @@ fn build_fragment_segment_index_bytes(
     track: &PreparedTrack<'_>,
     fragments: &[FragmentLayout],
 ) -> Result<Vec<Vec<u8>>, MuxError> {
-    if track_uses_direct_iamf_flat_timing(track)
-        || (sample_entry_matches(track.sample_entry_box, &[b"iamf"])
-            && track
-                .samples
-                .iter()
-                .any(|sample| sample.duration_movie == u32::MAX))
-    {
-        return Ok(vec![Vec::new(); fragments.len()]);
-    }
-
     let presentation_trim = track.edit_media_time.unwrap_or(0);
     fragments
         .iter()
@@ -2640,7 +2621,6 @@ fn build_flat_iods_bytes(
         return Ok(None);
     }
     if has_iamf
-        && !imported_authority_tracks
         && !has_avc
         && !has_vvc
         && !has_mp4a
@@ -2888,9 +2868,7 @@ fn build_mvhd(
 
     let mut mvhd = Mvhd::default();
     mvhd.timescale = movie_timescale;
-    if movie_duration > u64::from(u32::MAX)
-        && !tracks.iter().all(track_uses_direct_iamf_flat_timing)
-    {
+    if movie_duration > u64::from(u32::MAX) {
         mvhd.set_version(1);
         mvhd.duration_v1 = movie_duration;
     } else {
@@ -3022,7 +3000,7 @@ fn build_tkhd_with_movie_timescale(
     tkhd.set_flags(track.config.tkhd_flags());
     tkhd.track_id = track.config.track_id();
     let movie_duration = flat_movie_duration(track, movie_timescale);
-    if movie_duration > u64::from(u32::MAX) && !track_uses_direct_iamf_flat_timing(track) {
+    if movie_duration > u64::from(u32::MAX) {
         tkhd.set_version(1);
         tkhd.duration_v1 = movie_duration;
     } else {
@@ -3754,12 +3732,6 @@ fn build_stss(track: &PreparedTrack<'_>) -> Result<Option<Stss>, MuxError> {
 fn track_uses_imported_authority_headers(track: &PreparedTrack<'_>) -> bool {
     track.config.flat_source_track_creation_time().is_some()
         || track.config.flat_source_media_creation_time().is_some()
-}
-
-fn track_uses_direct_iamf_flat_timing(track: &PreparedTrack<'_>) -> bool {
-    sample_entry_matches(track.sample_entry_box, &[b"iamf"])
-        && !track_uses_imported_authority_headers(track)
-        && track.flat_timing_override.is_some()
 }
 
 pub(super) fn build_visual_random_access_sgpd() -> Sgpd {

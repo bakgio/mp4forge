@@ -27,6 +27,7 @@ use mp4forge::cli::divide;
 use mp4forge::codec::MutableBox;
 use mp4forge::mux::{MuxRequest, MuxTrackSpec, mux_to_path};
 use mp4forge::probe::{TrackCodec, probe, probe_detailed};
+use mp4forge::walk::BoxPath;
 
 use support::{
     encode_raw_box, encode_supported_box, fixture_path, fourcc, read_golden, read_text,
@@ -2749,4 +2750,155 @@ fn divide_and_probe_keep_avc3_signaling() {
     let probe = mp4forge::cli::probe::build_report(&mut std::io::Cursor::new(&input)).unwrap();
     assert_eq!(probe.tracks[0].codec, "avc3.64001F");
     assert_eq!(probe.tracks[0].width, Some(1920));
+}
+
+fn split_traf(track_id: u32, length: u32, offset: Option<i32>, absolute: Option<u64>) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{TFHD_BASE_DATA_OFFSET_PRESENT, TRUN_DATA_OFFSET_PRESENT};
+    let mut header = Tfhd::default();
+    header.track_id = track_id;
+    header.default_sample_duration = 1000;
+    header.default_sample_size = length;
+    header.set_flags(
+        TFHD_DEFAULT_SAMPLE_DURATION_PRESENT
+            | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT
+            | if absolute.is_some() {
+                TFHD_BASE_DATA_OFFSET_PRESENT
+            } else {
+                0
+            },
+    );
+    header.base_data_offset = absolute.unwrap_or_default();
+    let mut run = Trun::default();
+    run.sample_count = 1;
+    if let Some(value) = offset {
+        run.set_flags(TRUN_DATA_OFFSET_PRESENT);
+        run.data_offset = value;
+    }
+    encode_raw_box(
+        fourcc("traf"),
+        &[
+            encode_supported_box(&header, &[]),
+            encode_supported_box(&Tfdt::default(), &[]),
+            encode_supported_box(&run, &[]),
+        ]
+        .concat(),
+    )
+}
+
+#[test]
+fn divide_splits_shared_media_and_rebases_inherited_offsets() {
+    use mp4forge::extract::extract_box_as_bytes;
+    let build = |offset| {
+        encode_raw_box(
+            fourcc("moof"),
+            &[
+                split_traf(1, 3, Some(offset), None),
+                split_traf(2, 5, None, None),
+            ]
+            .concat(),
+        )
+    };
+    let moof = build((build(0).len() + 8) as i32);
+    let input = build_fragmented_input_file(
+        vec![
+            build_video_trak_with_profile(1, 640, 360, 100, 0, 31),
+            build_audio_trak(2, 2, 0x40, &[0x11, 0x90]),
+        ],
+        vec![moof, encode_raw_box(fourcc("mdat"), b"vidsound")],
+    );
+    let output = temp_output_dir("divide-shared");
+    let mut reader = std::io::Cursor::new(input);
+    divide::divide_reader(&mut reader, &output).unwrap();
+    for (id, folder, expected) in [
+        (1, "video", b"vid".as_slice()),
+        (2, "audio", b"sound".as_slice()),
+    ] {
+        let data = fs::read(output.join(folder).join("0.mp4")).unwrap();
+        let headers =
+            extract_box_as_bytes::<Tfhd>(&data, BoxPath::parse("moof/traf/tfhd").unwrap()).unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].track_id, id);
+        let runs =
+            extract_box_as_bytes::<Trun>(&data, BoxPath::parse("moof/traf/trun").unwrap()).unwrap();
+        assert_eq!(&data[runs[0].data_offset as usize..], expected);
+        assert!(read_text(&output.join(folder).join("playlist.m3u8")).contains("0.mp4"));
+    }
+}
+
+#[test]
+fn divide_rebases_absolute_media_and_rejects_stray_payload_before_writing() {
+    let tracks = vec![build_video_trak_with_profile(1, 640, 360, 100, 0, 31)];
+    let build = |base| encode_raw_box(fourcc("moof"), &split_traf(1, 4, Some(0), Some(base)));
+    let init = build_fragmented_input_file(tracks, vec![]);
+    let start = (init.len() + build(0).len() + 8) as u64;
+    let mdat = encode_raw_box(fourcc("mdat"), b"data");
+    let data = [init.clone(), build(start), mdat.clone()].concat();
+    let output = temp_output_dir("divide-absolute");
+    divide::divide_reader(&mut std::io::Cursor::new(data), &output).unwrap();
+    let video = fs::read(output.join("video/0.mp4")).unwrap();
+    let runs = mp4forge::extract::extract_box_as_bytes::<Trun>(
+        &video,
+        BoxPath::parse("moof/traf/trun").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(&video[runs[0].data_offset as usize..], b"data");
+    for invalid in [
+        [init.clone(), mdat.clone(), build(start), mdat.clone()].concat(),
+        [init.clone(), build(start + 1), mdat].concat(),
+        [init, build(start)].concat(),
+    ] {
+        let mut reader = std::io::Cursor::new(invalid);
+        let path = output.join("invalid");
+        assert!(divide::validate_divide_reader(&mut reader).is_err());
+        assert!(divide::divide_reader(&mut reader, &path).is_err());
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn divide_recognizes_contiguous_legacy_offsets_only_when_inheritance_cannot_fit() {
+    let build = |first, second| {
+        encode_raw_box(
+            fourcc("moof"),
+            &[
+                split_traf(1, 3, Some(first), None),
+                split_traf(2, 5, Some(second), None),
+            ]
+            .concat(),
+        )
+    };
+    let start = (build(0, 0).len() + 8) as i32;
+    let input = |offset, media: &[u8]| {
+        build_fragmented_input_file(
+            vec![
+                build_video_trak_with_profile(1, 640, 360, 100, 0, 31),
+                build_audio_trak(2, 2, 0x40, &[0x11, 0x90]),
+            ],
+            vec![build(start, offset), encode_raw_box(fourcc("mdat"), media)],
+        )
+    };
+    let output = temp_output_dir("divide-legacy");
+    let mut reader = std::io::Cursor::new(input(start + 3, b"vidsound"));
+    divide::divide_reader(&mut reader, &output).unwrap();
+    assert!(
+        fs::read(output.join("audio/0.mp4"))
+            .unwrap()
+            .ends_with(b"sound")
+    );
+    for offset in [start + 2, start + 4] {
+        let data = input(offset, b"vidsound!");
+        assert!(divide::validate_divide_reader(&mut std::io::Cursor::new(data)).is_err());
+    }
+    // A valid inherited offset always wins, even when the alternate also fits.
+    let mut media = b"vidwrong".to_vec();
+    media.resize(start as usize + 6, 0);
+    media.extend(b"right");
+    let normal = output.join("normal");
+    let mut reader = std::io::Cursor::new(input(start + 3, &media));
+    divide::divide_reader(&mut reader, &normal).unwrap();
+    assert!(
+        fs::read(normal.join("audio/0.mp4"))
+            .unwrap()
+            .ends_with(b"right")
+    );
 }

@@ -4,7 +4,7 @@
 //! exposing the file-level defaults needed to analyze fragmented files, build typed update plans,
 //! and apply those plans without disturbing unrelated bytes.
 
-mod relocation;
+pub(crate) mod relocation;
 
 use std::error::Error;
 use std::fmt;
@@ -1136,24 +1136,7 @@ where
         end: removed_end,
         bytes: rewritten.bytes,
     });
-    edits.sort_unstable_by_key(|edit| edit.offset);
-    let mut cursor = 0;
-    for edit in edits {
-        copy_range_exact(
-            reader,
-            &mut writer,
-            cursor,
-            relocation::span(cursor, edit.offset)?,
-        )?;
-        writer.write_all(&edit.bytes)?;
-        cursor = edit.end;
-    }
-    copy_range_exact(
-        reader,
-        &mut writer,
-        cursor,
-        relocation::span(cursor, input_end)?,
-    )?;
+    relocation::apply(reader, &mut writer, edits, input_end)?;
     Ok(rewritten.applied)
 }
 

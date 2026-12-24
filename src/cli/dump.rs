@@ -1,6 +1,6 @@
 //! Tree-dump command support.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -265,6 +265,7 @@ where
     W: Write,
 {
     let mut dump_error = None;
+    let defaults = sample_encryption_defaults(reader).unwrap_or_default();
     let result = walk_structure(reader, |handle| {
         let selection = match_dump_paths(paths, handle.path());
         if !selection.include {
@@ -309,7 +310,7 @@ where
                 return Ok(WalkControl::Continue);
             }
 
-            match handle.read_payload() {
+            match handle.read_payload_with_iv_size(defaults.get(&info.offset()).copied()) {
                 Ok((payload, _)) => {
                     let rendered = match stringify(payload.as_ref(), None) {
                         Ok(rendered) => rendered,
@@ -400,6 +401,7 @@ where
     let mut stack = Vec::new();
     let mut dump_error = None;
 
+    let defaults = sample_encryption_defaults(reader).unwrap_or_default();
     let result = walk_structure(reader, |handle| {
         let selection = match_dump_paths(paths, handle.path());
         if !selection.include {
@@ -411,7 +413,12 @@ where
             &mut stack,
             &mut roots,
         );
-        let (node, control) = build_structured_box_report(handle, options, &mut dump_error)?;
+        let (node, control) = build_structured_box_report(
+            handle,
+            options,
+            &mut dump_error,
+            defaults.get(&handle.info().offset()).copied(),
+        )?;
         stack.push(node);
         Ok(control)
     });
@@ -455,6 +462,7 @@ where
     let mut stack = Vec::new();
     let mut dump_error = None;
 
+    let defaults = sample_encryption_defaults(reader).unwrap_or_default();
     let result = walk_structure(reader, |handle| {
         let selection = match_dump_paths(paths, handle.path());
         if !selection.include {
@@ -466,7 +474,12 @@ where
             &mut stack,
             &mut roots,
         );
-        let (node, control) = build_field_structured_box_report(handle, options, &mut dump_error)?;
+        let (node, control) = build_field_structured_box_report(
+            handle,
+            options,
+            &mut dump_error,
+            defaults.get(&handle.info().offset()).copied(),
+        )?;
         stack.push(node);
         Ok(control)
     });
@@ -718,6 +731,76 @@ fn dump_display_depth_base(path: &BoxPath) -> usize {
     if path.is_empty() { 1 } else { path.len() }
 }
 
+// Resolve track defaults without decoding sample payloads. A standalone segment
+// or a group override must retain the ordinary context-free decoding rules.
+fn sample_encryption_defaults<R: Read + Seek>(
+    reader: &mut R,
+) -> Result<BTreeMap<u64, u8>, crate::extract::ExtractError> {
+    use crate::boxes::iso14496_12::{TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, Tfhd, Tkhd, Trex};
+    use crate::boxes::iso23001_7::Tenc;
+    use crate::codec::ImmutableBox;
+    use crate::extract::{extract_box_as, extract_boxes};
+
+    let mut defaults = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
+    let path = |value: &str| BoxPath::parse(value).expect("static box path");
+    for track in extract_boxes(reader, None, &[path("moov/trak")])? {
+        let descriptions = extract_boxes(reader, Some(&track), &[path("mdia/minf/stbl/stsd/*")])?;
+        for (index, entry) in descriptions.iter().enumerate() {
+            if !matches!(entry.box_type().as_bytes(), b"encv" | b"enca") {
+                continue;
+            }
+            let tencs = extract_box_as::<_, Tenc>(reader, Some(entry), path("sinf/schi/tenc"))?;
+            if let [tenc] = tencs.as_slice()
+                && tenc.default_is_protected == 1
+                && let [tkhd] =
+                    extract_box_as::<_, Tkhd>(reader, Some(&track), path("tkhd"))?.as_slice()
+            {
+                sizes.insert(
+                    (tkhd.track_id, index as u32 + 1),
+                    tenc.default_per_sample_iv_size,
+                );
+            }
+        }
+    }
+    if sizes.is_empty() {
+        return Ok(defaults);
+    }
+    let trex = extract_box_as::<_, Trex>(reader, None, path("moov/mvex/trex"))?
+        .into_iter()
+        .map(|entry| (entry.track_id, entry.default_sample_description_index))
+        .collect::<BTreeMap<_, _>>();
+    for traf in extract_boxes(reader, None, &[path("moof/traf")])? {
+        let headers = extract_box_as::<_, Tfhd>(reader, Some(&traf), path("tfhd"))?;
+        let [header] = headers.as_slice() else {
+            continue;
+        };
+        let index = if header.check_flag(TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT) {
+            header.sample_description_index
+        } else {
+            trex.get(&header.track_id).copied().unwrap_or(1)
+        };
+        let Some(&size) = sizes.get(&(header.track_id, index)) else {
+            continue;
+        };
+        let fields = extract_boxes(
+            reader,
+            Some(&traf),
+            &[path("senc"), path("sbgp"), path("sgpd")],
+        )?;
+        if fields
+            .iter()
+            .any(|info| info.box_type().as_bytes() != b"senc")
+        {
+            continue;
+        }
+        for info in fields {
+            defaults.insert(info.offset(), size);
+        }
+    }
+    Ok(defaults)
+}
+
 fn continue_dump_search<R>(
     handle: &mut WalkHandle<'_, R>,
     should_descend: bool,
@@ -748,6 +831,7 @@ fn build_structured_box_report<R>(
     handle: &mut WalkHandle<'_, R>,
     options: &DumpOptions,
     dump_error: &mut Option<DumpError>,
+    iv_size: Option<u8>,
 ) -> Result<(StructuredDumpBoxReport, WalkControl), WalkError>
 where
     R: Read + Seek,
@@ -778,7 +862,7 @@ where
             return Ok((node, WalkControl::Continue));
         }
 
-        match handle.read_payload() {
+        match handle.read_payload_with_iv_size(iv_size) {
             Ok((payload, _)) => {
                 let rendered = match stringify(payload.as_ref(), None) {
                     Ok(rendered) => rendered,
@@ -827,6 +911,7 @@ fn build_field_structured_box_report<R>(
     handle: &mut WalkHandle<'_, R>,
     options: &DumpOptions,
     dump_error: &mut Option<DumpError>,
+    iv_size: Option<u8>,
 ) -> Result<(FieldStructuredDumpBoxReport, WalkControl), WalkError>
 where
     R: Read + Seek,
@@ -853,7 +938,7 @@ where
     }
 
     if handle.is_supported_type() {
-        match handle.read_payload() {
+        match handle.read_payload_with_iv_size(iv_size) {
             Ok((payload, _)) => {
                 let rendered = match stringify(payload.as_ref(), None) {
                     Ok(rendered) => rendered,

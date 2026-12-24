@@ -7430,9 +7430,6 @@ pub(in crate::mux) fn direct_ingest_mux_policy(
     if kind.is_audio() || codec_label == "vobsub" {
         policy.stsc_run_encoding_mode = StscRunEncodingMode::PreserveTerminalBoundary;
     }
-    if codec_label == "iamf" {
-        policy.sync_sample_table_mode = SyncSampleTableMode::ForceEmpty;
-    }
     policy
 }
 
@@ -8729,7 +8726,7 @@ fn flat_timing_override_for_imported_track(
     if imported_track_uses_iamf_family(imported_track)
         && imported_track.mux_policy.header_policy().is_none()
     {
-        return direct_iamf_flat_timing_override(imported_track);
+        return preserved_imported_timing_override(imported_track, preserve_flat_authority_layout);
     }
 
     if imported_track_source_media_duration(imported_track) == Some(0) {
@@ -8758,26 +8755,6 @@ fn flat_timing_override_for_imported_track(
     }
 
     None
-}
-
-fn direct_iamf_flat_timing_override(imported_track: &ImportedTrack) -> Option<FlatTimingOverride> {
-    let sample_count = imported_track.samples.len();
-    if sample_count == 0 {
-        return None;
-    }
-
-    let mut sample_durations = vec![1_u32; sample_count];
-    *sample_durations.last_mut()? = u32::MAX;
-    Some(FlatTimingOverride {
-        sample_durations,
-        composition_offsets: vec![0; sample_count],
-        media_duration: u64::from(u32::MAX)
-            .checked_add(u64::try_from(sample_count).ok()?)?
-            .checked_sub(1)?,
-        presentation_duration: u64::from(u32::MAX)
-            .checked_add(u64::try_from(sample_count).ok()?)?
-            .checked_sub(1)?,
-    })
 }
 
 fn preserved_imported_timing_override(
@@ -10955,7 +10932,7 @@ fn import_raw_iamf_sync(
         width: 0,
         height: 0,
         sample_entry_box: parsed.sample_entry_box,
-        source_edit_media_time: None,
+        source_edit_media_time: (parsed.pre_skip != 0).then_some(parsed.pre_skip),
         sample_roll_distance: parsed.roll_distance,
         samples: imported_samples_from_staged(parsed.samples, source_index),
     })
@@ -10978,7 +10955,7 @@ async fn import_raw_iamf_async(
         width: 0,
         height: 0,
         sample_entry_box: parsed.sample_entry_box,
-        source_edit_media_time: None,
+        source_edit_media_time: (parsed.pre_skip != 0).then_some(parsed.pre_skip),
         sample_roll_distance: parsed.roll_distance,
         samples: imported_samples_from_staged(parsed.samples, source_index),
     })
@@ -11611,20 +11588,7 @@ fn normalize_imported_sample_entry_box(
         }
         if imported_track_uses_iamf_family(imported_track) {
             if matches!(output_layout, MuxOutputLayout::Flat) {
-                if imported_track.mux_policy.header_policy().is_none() {
-                    return Ok(imported_track.sample_entry_box.clone());
-                }
-                let btrt = build_btrt_from_sample_sizes(
-                    imported_track
-                        .samples
-                        .iter()
-                        .map(|sample| (sample.data_size, sample.duration)),
-                    imported_track.timescale,
-                )?;
-                return super::mp4::replace_audio_sample_entry_btrt(
-                    &imported_track.sample_entry_box,
-                    &btrt,
-                );
+                return Ok(imported_track.sample_entry_box.clone());
             }
             return super::mp4::strip_audio_sample_entry_immediate_children(
                 &imported_track.sample_entry_box,
@@ -16765,15 +16729,7 @@ fn imported_mp4_avc_nal_is_intra_slice(nal: &[u8]) -> bool {
 }
 
 fn decode_mdhd_language(encoded: [u8; 3]) -> [u8; 3] {
-    let mut decoded = [b'u', b'n', b'd'];
-    for (index, value) in encoded.into_iter().enumerate() {
-        decoded[index] = if (1..=26).contains(&value) {
-            value + b'`'
-        } else {
-            b"und"[index]
-        };
-    }
-    decoded
+    crate::probe::media_language(encoded)
 }
 
 fn scale_track_time_to_movie(

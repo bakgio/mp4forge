@@ -9091,6 +9091,16 @@ fn format_ssix_subsegments(subsegments: &[SsixSubsegment]) -> String {
     }))
 }
 
+fn check_ssix_range_count(field_name: &'static str, count: u32) -> Result<(), FieldValueError> {
+    if count < 2 {
+        return Err(invalid_value(
+            field_name,
+            "a subsegment requires at least two ranges",
+        ));
+    }
+    Ok(())
+}
+
 fn encode_ssix_subsegments(
     field_name: &'static str,
     subsegments: &[SsixSubsegment],
@@ -9098,6 +9108,7 @@ fn encode_ssix_subsegments(
     let mut bytes = Vec::new();
     for subsegment in subsegments {
         require_count(field_name, subsegment.range_count, subsegment.ranges.len())?;
+        check_ssix_range_count(field_name, subsegment.range_count)?;
         bytes.extend_from_slice(&subsegment.range_count.to_be_bytes());
         for range in &subsegment.ranges {
             if range.range_size > 0x00ff_ffff {
@@ -9129,15 +9140,15 @@ fn parse_ssix_subsegments(
         }
 
         let range_count = read_u32(bytes, offset);
+        check_ssix_range_count(field_name, range_count)?;
         offset += 4;
+        if range_count as usize > (bytes.len() - offset) / 4 {
+            return Err(invalid_value(field_name, "range payload is truncated"));
+        }
         let mut ranges = Vec::with_capacity(untrusted_prealloc_hint(
             usize::try_from(range_count).unwrap_or(0),
         ));
         for _ in 0..range_count {
-            if bytes.len().saturating_sub(offset) < 4 {
-                return Err(invalid_value(field_name, "range payload is truncated"));
-            }
-
             ranges.push(SsixRange {
                 level: bytes[offset],
                 range_size: read_uint(bytes, offset + 1, 3) as u32,

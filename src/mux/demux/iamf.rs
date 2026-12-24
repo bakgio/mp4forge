@@ -32,6 +32,7 @@ const AAC_SAMPLE_RATE_TABLE: [u32; 16] = [
 
 pub(in crate::mux) struct ParsedIamfTrack {
     pub(in crate::mux) sample_rate: u32,
+    pub(in crate::mux) pre_skip: u64,
     pub(in crate::mux) roll_distance: Option<i16>,
     pub(in crate::mux) sample_entry_box: Vec<u8>,
     pub(in crate::mux) samples: Vec<StagedSample>,
@@ -77,6 +78,53 @@ struct IamfObuHeader {
     obu_type: u8,
     total_size: u64,
     header_size: u64,
+    trim: (u64, u64),
+}
+
+#[derive(Default)]
+struct FrameTiming {
+    trim: Option<(u64, u64)>,
+    pre_skip: u64,
+    presented: bool,
+    ended: bool,
+}
+
+impl FrameTiming {
+    fn observe(&mut self, header: &IamfObuHeader, spec: &str) -> Result<(), MuxError> {
+        if self
+            .trim
+            .replace(header.trim)
+            .is_some_and(|trim| trim != header.trim)
+        {
+            return Err(MuxError::UnsupportedTrackImport {
+                spec: spec.to_string(),
+                message: "IAMF substreams disagree about temporal-unit trimming".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn duration(&mut self, frame: u32, spec: &str) -> Result<u32, MuxError> {
+        let (start, end) = self.trim.take().unwrap_or_default();
+        if self.ended
+            || (self.presented && start != 0)
+            || end >= u64::from(frame)
+            || start > u64::from(frame) - end
+        {
+            return Err(MuxError::UnsupportedTrackImport {
+                spec: spec.to_string(),
+                message: "IAMF trimming exceeds the frame or occurs inside the presentation"
+                    .to_string(),
+            });
+        }
+        self.pre_skip = self
+            .pre_skip
+            .checked_add(start)
+            .ok_or(MuxError::LayoutOverflow("IAMF pre-skip"))?;
+        self.presented |= start < u64::from(frame) - end;
+        self.ended = end != 0;
+        Ok(frame - end as u32)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +167,7 @@ fn parse_iamf_stream_sync(
     let mut total_substreams = 0u16;
     let mut current_sample_start = None::<u64>;
     let mut audio_frames_in_current_sample = 0u16;
+    let mut timing = FrameTiming::default();
     let mut saw_temporal_units = false;
     let mut saw_delimiter_mode = None::<bool>;
     let mut samples = Vec::new();
@@ -253,6 +302,7 @@ fn parse_iamf_stream_sync(
                         current_sample_start = Some(offset);
                     }
                     if is_iamf_audio_frame(header.obu_type) {
+                        timing.observe(&header, spec)?;
                         audio_frames_in_current_sample = audio_frames_in_current_sample
                             .checked_add(1)
                             .ok_or(MuxError::LayoutOverflow("IAMF audio-frame count"))?;
@@ -264,7 +314,7 @@ fn parse_iamf_stream_sync(
                         samples.push(StagedSample {
                             data_offset: sample_start,
                             data_size,
-                            duration: config.num_samples_per_frame,
+                            duration: timing.duration(config.num_samples_per_frame, spec)?,
                             composition_time_offset: 0,
                             is_sync_sample: true,
                         });
@@ -297,8 +347,8 @@ fn parse_iamf_stream_sync(
         descriptor_obus,
         codec_config,
         total_substreams,
-        current_sample_start,
-        audio_frames_in_current_sample,
+        current_sample_start.is_some() || audio_frames_in_current_sample != 0,
+        timing,
         samples,
     )
 }
@@ -315,6 +365,7 @@ async fn parse_iamf_stream_async(
     let mut total_substreams = 0u16;
     let mut current_sample_start = None::<u64>;
     let mut audio_frames_in_current_sample = 0u16;
+    let mut timing = FrameTiming::default();
     let mut saw_temporal_units = false;
     let mut saw_delimiter_mode = None::<bool>;
     let mut samples = Vec::new();
@@ -458,6 +509,7 @@ async fn parse_iamf_stream_async(
                         current_sample_start = Some(offset);
                     }
                     if is_iamf_audio_frame(header.obu_type) {
+                        timing.observe(&header, spec)?;
                         audio_frames_in_current_sample = audio_frames_in_current_sample
                             .checked_add(1)
                             .ok_or(MuxError::LayoutOverflow("IAMF audio-frame count"))?;
@@ -469,7 +521,7 @@ async fn parse_iamf_stream_async(
                         samples.push(StagedSample {
                             data_offset: sample_start,
                             data_size,
-                            duration: config.num_samples_per_frame,
+                            duration: timing.duration(config.num_samples_per_frame, spec)?,
                             composition_time_offset: 0,
                             is_sync_sample: true,
                         });
@@ -502,8 +554,8 @@ async fn parse_iamf_stream_async(
         descriptor_obus,
         codec_config,
         total_substreams,
-        current_sample_start,
-        audio_frames_in_current_sample,
+        current_sample_start.is_some() || audio_frames_in_current_sample != 0,
+        timing,
         samples,
     )
 }
@@ -513,11 +565,11 @@ fn finalize_iamf_track(
     descriptor_obus: Vec<u8>,
     codec_config: Option<ParsedCodecConfig>,
     total_substreams: u16,
-    current_sample_start: Option<u64>,
-    audio_frames_in_current_sample: u16,
+    partial_unit: bool,
+    timing: FrameTiming,
     samples: Vec<StagedSample>,
 ) -> Result<ParsedIamfTrack, MuxError> {
-    if current_sample_start.is_some() || audio_frames_in_current_sample != 0 {
+    if partial_unit {
         return Err(MuxError::UnsupportedTrackImport {
             spec: spec.to_string(),
             message: "IAMF input ended in the middle of a temporal unit".to_string(),
@@ -554,7 +606,14 @@ fn finalize_iamf_track(
     )?;
     let sample_entry_box =
         build_generic_audio_sample_entry_box(IAMF_ENTRY, 0, 0, 0, &[iacb_bytes])?;
+    if !timing.presented {
+        return Err(MuxError::UnsupportedTrackImport {
+            spec: spec.to_string(),
+            message: "IAMF trimming removes all audio samples".to_string(),
+        });
+    }
     Ok(ParsedIamfTrack {
+        pre_skip: timing.pre_skip,
         sample_rate: codec_config.sample_rate,
         roll_distance: (codec_config.roll_distance != 0).then_some(codec_config.roll_distance),
         sample_entry_box,
@@ -635,13 +694,15 @@ fn parse_iamf_obu_header(bytes: &[u8], spec: &str, offset: u64) -> Result<IamfOb
         .checked_add(u64::try_from(size_len).unwrap())
         .ok_or(MuxError::LayoutOverflow("IAMF OBU header size"))?;
     let mut cursor = 1usize + size_len;
+    let mut trim = (0, 0);
     if trimming_status_flag {
-        let (_, trim_end_len) =
+        let (end, trim_end_len) =
             read_leb128_from_slice(&bytes[cursor..], spec, "IAMF trim-end", offset)?;
         cursor += trim_end_len;
-        let (_, trim_start_len) =
+        let (start, trim_start_len) =
             read_leb128_from_slice(&bytes[cursor..], spec, "IAMF trim-start", offset)?;
         cursor += trim_start_len;
+        trim = (start, end);
         header_size = u64::try_from(cursor).unwrap();
     }
     if extension_flag {
@@ -676,6 +737,7 @@ fn parse_iamf_obu_header(bytes: &[u8], spec: &str, offset: u64) -> Result<IamfOb
         });
     }
     Ok(IamfObuHeader {
+        trim,
         obu_type,
         total_size,
         header_size,
@@ -771,6 +833,12 @@ fn parse_iamf_codec_config_payload(
             parse_iamf_flac_config(codec_payload, spec)?
         }
         fourcc if fourcc == FourCc::from_bytes(*b"ipcm") => {
+            if roll_distance != 0 {
+                return Err(MuxError::UnsupportedTrackImport {
+                    spec: spec.to_string(),
+                    message: "IAMF LPCM requires zero roll distance".to_string(),
+                });
+            }
             parse_iamf_lpcm_config(codec_payload, spec)?
         }
         fourcc if fourcc == FourCc::from_bytes(*b"mp4a") => {
@@ -875,7 +943,13 @@ fn parse_iamf_lpcm_config(payload: &[u8], spec: &str) -> Result<(u32, u16, Optio
     }
     let sample_size = u16::from(payload[1]);
     let sample_rate = u32::from_be_bytes(payload[2..6].try_into().unwrap());
-    if sample_size == 0 || sample_rate == 0 {
+    if payload.len() != 6 || payload[0] > 1 || !matches!(sample_size, 16 | 24 | 32) {
+        return Err(MuxError::UnsupportedTrackImport {
+            spec: spec.to_string(),
+            message: "invalid IAMF LPCM format, bit depth or configuration length".to_string(),
+        });
+    }
+    if sample_rate == 0 {
         return Err(MuxError::UnsupportedTrackImport {
             spec: spec.to_string(),
             message: "IAMF LPCM codec configuration declared a zero-valued audio parameter"

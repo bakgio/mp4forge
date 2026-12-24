@@ -3916,3 +3916,26 @@ async fn async_probe_selects_the_same_fragment_description() {
         .unwrap();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn probe_reports_unrecognized_active_entries_and_legacy_media_languages() {
+    for (kind, code, language) in [
+        ("c608", 0u16, "eng"),
+        ("zzzz", 1, "fra"),
+        ("zzzz", 127, "und"),
+        ("mp4s", 2, "deu"),
+    ] {
+        let mut movie = multiple_descriptions(None, 2, &[None]);
+        let entry = movie.windows(4).rposition(|w| w == b"avc1").unwrap();
+        movie[entry..entry + 4].copy_from_slice(kind.as_bytes());
+        let mdhd = movie.windows(4).position(|w| w == b"mdhd").unwrap();
+        let start = mdhd + if movie[mdhd + 4] == 0 { 24 } else { 36 };
+        movie[start..start + 2].copy_from_slice(&code.to_be_bytes());
+        let report = probe_detailed_bytes(&movie).unwrap();
+        let track = &report.tracks[0];
+        assert_eq!(track.sample_entry_type, Some(fourcc(kind)));
+        assert_eq!(track.language.as_deref(), Some(language));
+        assert!(track.original_format.is_none());
+        assert!(!track.summary.encrypted);
+    }
+}

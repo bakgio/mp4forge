@@ -214,6 +214,14 @@ pub(crate) fn decode_senc_payload_from_reader(
     reader: &mut dyn ReadSeek,
     payload_size: u64,
 ) -> Result<Senc, CodecError> {
+    read_senc_with_default(reader, payload_size, None)
+}
+
+pub(crate) fn read_senc_with_default(
+    reader: &mut dyn ReadSeek,
+    payload_size: u64,
+    default_size: Option<u8>,
+) -> Result<Senc, CodecError> {
     if payload_size < 8 {
         return Err(invalid_value("Payload", "payload is too short").into());
     }
@@ -233,6 +241,7 @@ pub(crate) fn decode_senc_payload_from_reader(
     let sample_count = read_u32(&header, 4);
     let samples = read_senc_samples_from_reader(
         reader,
+        default_size,
         payload_size - 8,
         sample_count,
         flags & SENC_USE_SUBSAMPLE_ENCRYPTION != 0,
@@ -631,6 +640,7 @@ fn parse_senc_samples(
 
 fn read_senc_samples_from_reader(
     reader: &mut dyn ReadSeek,
+    default_size: Option<u8>,
     payload_len: u64,
     sample_count: u32,
     use_subsample_encryption: bool,
@@ -652,7 +662,10 @@ fn read_senc_samples_from_reader(
     let max_iv_size = usize::try_from(payload_len.min(u64::from(u8::MAX)))
         .map_err(|_| invalid_value("Samples", "sample payload is too large to decode"))?;
     let mut matched = None;
-    for iv_size in 0..=max_iv_size {
+    let sizes = default_size.map_or(0..=max_iv_size, |size| {
+        usize::from(size)..=usize::from(size)
+    });
+    for iv_size in sizes {
         let Some(samples) = try_read_senc_samples_with_iv_size_from_reader(
             reader,
             payload_start,

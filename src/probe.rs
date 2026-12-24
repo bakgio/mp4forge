@@ -330,7 +330,7 @@ pub struct DetailedTrackInfo {
     pub display_height: Option<u16>,
     /// Channel count from the audio sample entry when present.
     pub channel_count: Option<u16>,
-    /// Integer sample rate from the audio sample entry when present.
+    /// Sample rate from the audio entry or the IAMF media clock, if representable.
     pub sample_rate: Option<u16>,
 }
 
@@ -993,7 +993,7 @@ pub fn normalized_codec_family_name(
             Some(VP10) => "vp10",
             Some(DVBS) => "dvb_subtitle",
             Some(DVBT) => "dvb_teletext",
-            Some(MP4S) => "subpicture",
+            Some(MP4S) => "mpeg4_systems",
             Some(STPP) => "xml_subtitle",
             Some(SBTT) => "text_subtitle",
             Some(WVTT) => "webvtt",
@@ -2984,6 +2984,7 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDIA, MINF, STBL, STSD, DTSY]),
         BoxPath::from([MDIA, MINF, STBL, STSD, FLAC]),
         BoxPath::from([MDIA, MINF, STBL, STSD, FLAC, DFLA]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, MP4S]),
         BoxPath::from([MDIA, MINF, STBL, STSD, IAMF]),
         BoxPath::from([MDIA, MINF, STBL, STSD, MHA1]),
         BoxPath::from([MDIA, MINF, STBL, STSD, MHA1, MHAC]),
@@ -3088,7 +3089,7 @@ impl DescriptionUsage {
         &self,
         boxes: &mut Vec<ExtractedBox>,
         entries: &[BoxInfo],
-    ) -> Result<bool, ProbeError> {
+    ) -> Result<(bool, Option<FourCc>), ProbeError> {
         let header = boxes
             .iter()
             .find(|b| b.info.box_type() == TKHD)
@@ -3149,7 +3150,7 @@ impl DescriptionUsage {
                     || (entry.offset()..entry_end).contains(&offset)
             });
         }
-        Ok(encrypted)
+        Ok((encrypted, selected.map(|entry| entry.box_type())))
     }
 }
 
@@ -3276,7 +3277,7 @@ where
 {
     let paths = track_probe_box_paths(options);
     let mut boxes = extract_boxes_with_payload(reader, Some(parent), &paths)?;
-    let encrypted = if has_multiple_descriptions(&boxes)? {
+    let (encrypted, selected) = if has_multiple_descriptions(&boxes)? {
         let entries = extract_boxes(
             reader,
             Some(parent),
@@ -3299,7 +3300,7 @@ where
         }
         descriptions.select(&mut boxes, &entries)?
     } else {
-        false
+        (false, None)
     };
     let compact = if options.expand_samples && !boxes.iter().any(|b| b.info.box_type() == STSZ) {
         let path = BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"stz2")]);
@@ -3309,6 +3310,16 @@ where
     };
     let mut track = parse_trak_rich_details(boxes, options, &compact)?;
     track.summary.summary.encrypted |= encrypted;
+    if track.summary.sample_entry_type.is_none() {
+        track.summary.sample_entry_type = if let Some(kind) = selected {
+            Some(kind)
+        } else {
+            let path = BoxPath::from([MDIA, MINF, STBL, STSD, FourCc::ANY]);
+            extract_boxes(reader, Some(parent), &[path])?
+                .first()
+                .map(BoxInfo::box_type)
+        };
+    }
     Ok(track)
 }
 
@@ -3324,7 +3335,7 @@ where
 {
     let paths = track_probe_box_paths(options);
     let mut boxes = extract_boxes_with_payload_async(reader, Some(&parent), &paths).await?;
-    let encrypted = if has_multiple_descriptions(&boxes)? {
+    let (encrypted, selected) = if has_multiple_descriptions(&boxes)? {
         let entries = extract_boxes_async(
             reader,
             Some(&parent),
@@ -3353,7 +3364,7 @@ where
         }
         descriptions.select(&mut boxes, &entries)?
     } else {
-        false
+        (false, None)
     };
     let compact = if options.expand_samples && !boxes.iter().any(|b| b.info.box_type() == STSZ) {
         let path = BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"stz2")]);
@@ -3363,6 +3374,17 @@ where
     };
     let mut track = parse_trak_rich_details(boxes, options, &compact)?;
     track.summary.summary.encrypted |= encrypted;
+    if track.summary.sample_entry_type.is_none() {
+        track.summary.sample_entry_type = if let Some(kind) = selected {
+            Some(kind)
+        } else {
+            let path = BoxPath::from([MDIA, MINF, STBL, STSD, FourCc::ANY]);
+            extract_boxes_async(reader, Some(&parent), &[path])
+                .await?
+                .first()
+                .map(BoxInfo::box_type)
+        };
+    }
     Ok(track)
 }
 
@@ -3801,8 +3823,19 @@ fn parse_trak_rich_details(
     }
 
     if let Some(entry) = audio_sample_entry.as_ref() {
-        track.channel_count = Some(entry.channel_count);
-        track.sample_rate = Some(entry.sample_rate_int());
+        if original_format.or(track.sample_entry_type) == Some(IAMF) {
+            // Zero is a placeholder for IAMF. Its media clock counts decoded samples.
+            track.channel_count = (entry.channel_count != 0).then_some(entry.channel_count);
+            track.sample_rate = match entry.sample_rate_int() {
+                0 => u16::try_from(track.summary.timescale)
+                    .ok()
+                    .filter(|rate| *rate != 0),
+                rate => Some(rate),
+            };
+        } else {
+            track.channel_count = Some(entry.channel_count);
+            track.sample_rate = Some(entry.sample_rate_int());
+        }
     }
 
     if let Some(original_format) = original_format {
@@ -4275,10 +4308,42 @@ fn vp_codec_details(config: &VpCodecConfiguration) -> VpCodecDetails {
     }
 }
 
+pub(crate) fn media_language(language: [u8; 3]) -> [u8; 3] {
+    if language.iter().all(|value| (1..=26).contains(value)) {
+        return language.map(|value| value + b'`');
+    }
+    if language[0] != 0 {
+        return *b"und";
+    }
+    // Older media headers carry a numeric Macintosh language identifier.
+    let code = usize::from(language[1]) * 32 + usize::from(language[2]);
+    const LEGACY: &[&[u8; 3]] = &[
+        b"eng", b"fra", b"deu", b"ita", b"nld", b"swe", b"spa", b"dan", b"por", b"nor", b"heb",
+        b"jpn", b"ara", b"fin", b"ell", b"isl", b"mlt", b"tur", b"hrv", b"zho", b"urd", b"hin",
+        b"tha", b"kor", b"lit", b"pol", b"hun", b"est", b"lav", b"sme", b"fao", b"fas", b"rus",
+        b"zho", b"nld", b"gle", b"sqi", b"ron", b"ces", b"slk", b"slv", b"yid", b"srp", b"mkd",
+        b"bul", b"ukr", b"bel", b"uzb", b"kaz", b"aze", b"aze", b"hye", b"kat", b"ron", b"kir",
+        b"tgk", b"tuk", b"mon", b"mon", b"pus", b"kur", b"kas", b"snd", b"bod", b"nep", b"san",
+        b"mar", b"ben", b"asm", b"guj", b"pan", b"ori", b"mal", b"kan", b"tam", b"tel", b"sin",
+        b"mya", b"khm", b"lao", b"vie", b"ind", b"tgl", b"msa", b"msa", b"amh", b"tir", b"orm",
+        b"som", b"swa", b"kin", b"run", b"nya", b"mlg", b"epo",
+    ];
+    const EXTENDED: &[&[u8; 3]] = &[
+        b"cym", b"eus", b"cat", b"lat", b"que", b"grn", b"aym", b"tat", b"uig", b"dzo", b"jav",
+        b"sun", b"glg", b"afr", b"bre", b"iku", b"gla", b"glv", b"gle", b"ton", b"ell", b"kal",
+        b"aze",
+    ];
+    match code {
+        128.. => EXTENDED.get(code - 128),
+        _ => LEGACY.get(code),
+    }
+    .map_or(*b"und", |code| **code)
+}
+
 fn decode_language(language: [u8; 3]) -> String {
-    language
+    media_language(language)
         .into_iter()
-        .map(|value| char::from(value.saturating_add(0x60)))
+        .map(char::from)
         .collect()
 }
 

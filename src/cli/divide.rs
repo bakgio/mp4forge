@@ -1,5 +1,7 @@
 //! Fragmented-file split command support.
 
+mod segments;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
@@ -26,7 +28,6 @@ const MOOF: FourCc = FourCc::from_bytes(*b"moof");
 const MDAT: FourCc = FourCc::from_bytes(*b"mdat");
 const MFRA: FourCc = FourCc::from_bytes(*b"mfra");
 const PSSH: FourCc = FourCc::from_bytes(*b"pssh");
-const SIDX: FourCc = FourCc::from_bytes(*b"sidx");
 const TRAK: FourCc = FourCc::from_bytes(*b"trak");
 const TKHD: FourCc = FourCc::from_bytes(*b"tkhd");
 const TFHD: FourCc = FourCc::from_bytes(*b"tfhd");
@@ -1381,7 +1382,7 @@ where
     reader.seek(SeekFrom::Start(0))?;
     write_init_segments(reader, &mut tracks)?;
     reader.seek(SeekFrom::Start(0))?;
-    write_media_segments(reader, &mut tracks)?;
+    segments::write(reader, &mut tracks)?;
     write_output_manifests(output_dir, &tracks, output_options)?;
     Ok(())
 }
@@ -1488,7 +1489,9 @@ where
 {
     reader.seek(SeekFrom::Start(0))?;
     let summary = probe_detailed(reader)?;
-    collect_track_plans(&summary)
+    let plans = collect_track_plans(&summary)?;
+    segments::validate(reader, &plans)?;
+    Ok(plans)
 }
 
 fn build_track_outputs(
@@ -1730,7 +1733,7 @@ where
         };
 
         match info.box_type() {
-            FTYP | PSSH | SIDX => {
+            FTYP | PSSH => {
                 let bytes = read_raw_box_bytes(reader, &info)?;
                 for track in tracks.values_mut() {
                     track.init_writer.write_all(&bytes)?;
@@ -1790,68 +1793,6 @@ where
     }
 
     info.seek_to_end(reader)?;
-    Ok(())
-}
-
-fn write_media_segments<R>(
-    reader: &mut R,
-    tracks: &mut BTreeMap<u32, TrackOutput>,
-) -> Result<(), DivideError>
-where
-    R: Read + Seek,
-{
-    let mut pending_segment: Option<(u32, File)> = None;
-
-    loop {
-        let start = reader.stream_position()?;
-        let info = match BoxInfo::read(reader) {
-            Ok(info) => info,
-            Err(HeaderError::Io(error)) if clean_root_eof(reader, start, &error)? => break,
-            Err(error) => return Err(error.into()),
-        };
-
-        match info.box_type() {
-            MOOF => {
-                let track_id = moof_track_id(reader, &info)?;
-                let track = tracks
-                    .get_mut(&track_id)
-                    .ok_or(DivideError::UnknownTrack(track_id))?;
-                let segment_path = track
-                    .output_dir
-                    .join(segment_file_name(track.next_segment_index));
-                track.next_segment_index += 1;
-                let mut file = File::create(segment_path)?;
-                copy_box_stream(reader, &mut file, &info)?;
-                pending_segment = Some((track_id, file));
-            }
-            MDAT => {
-                let Some((track_id, mut file)) = pending_segment.take() else {
-                    return Err(DivideError::UnexpectedMdat);
-                };
-                let track = tracks
-                    .get_mut(&track_id)
-                    .ok_or(DivideError::UnknownTrack(track_id))?;
-                let segment_index = track
-                    .next_segment_index
-                    .checked_sub(1)
-                    .ok_or(DivideError::UnexpectedMdat)?;
-                if let Some(duration) = track.segment_durations.get(segment_index).copied()
-                    && duration > 0.0
-                {
-                    let bandwidth = ((info.size() as f64) * 8.0 / duration) as u64;
-                    track.bandwidth = track.bandwidth.max(bandwidth);
-                }
-                copy_box_stream(reader, &mut file, &info)?;
-            }
-            MFRA => {
-                info.seek_to_end(reader)?;
-            }
-            _ => {
-                info.seek_to_end(reader)?;
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -2981,22 +2922,6 @@ where
     Ok(track.track_id)
 }
 
-fn moof_track_id<R>(reader: &mut R, moof: &BoxInfo) -> Result<u32, DivideError>
-where
-    R: Read + Seek,
-{
-    let boxes = extract_boxes_with_payload(
-        reader,
-        Some(moof),
-        &[BoxPath::from([FourCc::from_bytes(*b"traf"), TFHD])],
-    )?;
-    let tfhd = boxes
-        .first()
-        .and_then(|entry| entry.payload.as_ref().as_any().downcast_ref::<Tfhd>())
-        .ok_or(DivideError::MissingTrackId)?;
-    Ok(tfhd.track_id)
-}
-
 fn read_raw_box_bytes<R>(reader: &mut R, info: &BoxInfo) -> Result<Vec<u8>, DivideError>
 where
     R: Read + Seek,
@@ -3008,18 +2933,6 @@ where
     let mut limited = reader.take(info.payload_size()?);
     limited.read_to_end(&mut bytes)?;
     Ok(bytes)
-}
-
-fn copy_box_stream<R, W>(reader: &mut R, writer: &mut W, info: &BoxInfo) -> Result<(), DivideError>
-where
-    R: Read + Seek,
-    W: Write,
-{
-    writer.write_all(&info.encode())?;
-    info.seek_to_payload(reader)?;
-    let mut limited = reader.take(info.payload_size()?);
-    io::copy(&mut limited, writer)?;
-    Ok(())
 }
 
 fn clean_root_eof<R>(reader: &mut R, start: u64, error: &io::Error) -> Result<bool, io::Error>
