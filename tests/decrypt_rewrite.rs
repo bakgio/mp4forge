@@ -7,6 +7,11 @@ use std::fs;
 use std::io::Cursor;
 
 use mp4forge::boxes::iso14496_12::Trun;
+use mp4forge::boxes::iso23001_7::{SENC_USE_SUBSAMPLE_ENCRYPTION, Senc, Tenc};
+use mp4forge::cli::decrypt;
+use mp4forge::codec::MutableBox;
+#[cfg(feature = "async")]
+use mp4forge::decrypt::{DecryptOptions, decrypt_file_async};
 use mp4forge::decrypt::{
     DecryptRewriteError, decrypt_common_encryption_file_bytes,
     decrypt_common_encryption_init_bytes, decrypt_common_encryption_media_segment_bytes,
@@ -17,7 +22,7 @@ use mp4forge::rewrite::rewrite_box_as_bytes;
 use mp4forge::walk::BoxPath;
 
 use support::{
-    RetainedDecryptFileFixture, build_decrypt_rewrite_fixture,
+    RetainedDecryptFileFixture, build_decrypt_rewrite_fixture, build_empty_senc_decrypt_fixture,
     build_multi_sample_entry_decrypt_fixture, fourcc, piff_cbc_fixture, piff_cbc_segment_fixture,
     piff_ctr_fixture, piff_ctr_segment_fixture,
 };
@@ -183,6 +188,180 @@ fn decrypt_common_encryption_media_segment_bytes_supports_sample_description_swi
     .unwrap();
 
     assert_eq!(output, fixture.decrypted_media_segment);
+}
+
+#[test]
+fn decrypt_common_encryption_resolves_empty_senc_in_memory_and_cli_with_multiple_kids() {
+    let fixture = build_empty_senc_decrypt_fixture();
+    assert_eq!(
+        decrypt_common_encryption_file_bytes(&fixture.single_file, &fixture.all_keys).unwrap(),
+        fixture.decrypted_single_file
+    );
+    assert_eq!(
+        decrypt_common_encryption_media_segment_bytes(
+            &fixture.init_segment,
+            &fixture.media_segment,
+            &fixture.all_keys,
+        )
+        .unwrap(),
+        fixture.decrypted_media_segment
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let init_path = dir.path().join("init.mp4");
+    let input_path = dir.path().join("input.mp4");
+    let output_path = dir.path().join("output.mp4");
+    fs::write(&init_path, &fixture.init_segment).unwrap();
+    for (input, expected, split) in [
+        (&fixture.single_file, &fixture.decrypted_single_file, false),
+        (
+            &fixture.media_segment,
+            &fixture.decrypted_media_segment,
+            true,
+        ),
+    ] {
+        fs::write(&input_path, input).unwrap();
+        let mut args = Vec::new();
+        for key in fixture.all_keys.iter().rev() {
+            args.extend(["--key".to_owned(), key.to_spec()]);
+        }
+        if split {
+            args.extend([
+                "--fragments-info".to_owned(),
+                init_path.to_string_lossy().into_owned(),
+            ]);
+        }
+        args.extend([
+            input_path.to_string_lossy().into_owned(),
+            output_path.to_string_lossy().into_owned(),
+        ]);
+        let mut stderr = Vec::new();
+        assert_eq!(
+            decrypt::run(&args, &mut stderr),
+            0,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(&fs::read(&output_path).unwrap(), expected);
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn decrypt_common_encryption_resolves_empty_senc_in_async_file_rewrite() {
+    let fixture = build_empty_senc_decrypt_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let input_path = dir.path().join("input.mp4");
+    let output_path = dir.path().join("output.mp4");
+    let keys = DecryptOptions::new()
+        .with_key(fixture.all_keys[0])
+        .with_key(fixture.all_keys[1]);
+    for (input, expected, options) in [
+        (
+            &fixture.single_file,
+            &fixture.decrypted_single_file,
+            keys.clone(),
+        ),
+        (
+            &fixture.media_segment,
+            &fixture.decrypted_media_segment,
+            keys.with_fragments_info_bytes(&fixture.init_segment),
+        ),
+    ] {
+        fs::write(&input_path, input).unwrap();
+        decrypt_file_async(&input_path, &output_path, &options)
+            .await
+            .unwrap();
+        assert_eq!(&fs::read(&output_path).unwrap(), expected);
+    }
+}
+
+#[test]
+fn decrypt_common_encryption_rejects_empty_senc_without_eligible_constant_iv() {
+    let fixture = build_empty_senc_decrypt_fixture();
+    let per_sample_init = rewrite_box_as_bytes::<Tenc, _>(
+        &fixture.init_segment,
+        BoxPath::from([
+            fourcc("moov"),
+            fourcc("trak"),
+            fourcc("mdia"),
+            fourcc("minf"),
+            fourcc("stbl"),
+            fourcc("stsd"),
+            fourcc("encv"),
+            fourcc("sinf"),
+            fourcc("schi"),
+            fourcc("tenc"),
+        ]),
+        |tenc| {
+            tenc.default_per_sample_iv_size = 16;
+            tenc.default_constant_iv_size = 0;
+            tenc.default_constant_iv.clear();
+        },
+    )
+    .unwrap();
+    let subsample_segment = rewrite_box_as_bytes::<Senc, _>(
+        &fixture.media_segment,
+        BoxPath::from([fourcc("moof"), fourcc("traf"), fourcc("senc")]),
+        |senc| senc.set_flags(SENC_USE_SUBSAMPLE_ENCRYPTION),
+    )
+    .unwrap();
+
+    for (init, media) in [
+        (&per_sample_init, &fixture.media_segment),
+        (&fixture.init_segment, &subsample_segment),
+    ] {
+        let error = decrypt_common_encryption_media_segment_bytes(init, media, &fixture.all_keys)
+            .unwrap_err();
+        assert!(
+            matches!(&error, DecryptRewriteError::InvalidLayout { reason }
+                if reason.contains("empty senc") && reason.contains("constant-IV")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn decrypt_common_encryption_rejects_empty_senc_runs_larger_than_media() {
+    let fixture = build_empty_senc_decrypt_fixture();
+    let media = rewrite_box_as_bytes::<Trun, _>(
+        &fixture.media_segment,
+        BoxPath::from([fourcc("moof"), fourcc("traf"), fourcc("trun")]),
+        |trun| trun.sample_count = 2_000,
+    )
+    .unwrap();
+    let error = decrypt_common_encryption_media_segment_bytes(
+        &fixture.init_segment,
+        &media,
+        &fixture.all_keys,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, DecryptRewriteError::InvalidLayout { reason }
+        if reason.contains("exceed the available media data"))
+    );
+}
+
+#[test]
+fn decrypt_common_encryption_rejects_mismatched_nonempty_senc_records() {
+    let fixture = build_decrypt_rewrite_fixture();
+    let mismatched = rewrite_box_as_bytes::<Trun, _>(
+        &fixture.media_segment,
+        BoxPath::from([fourcc("moof"), fourcc("traf"), fourcc("trun")]),
+        |trun| trun.sample_count = 2,
+    )
+    .unwrap();
+    let error = decrypt_common_encryption_media_segment_bytes(
+        &fixture.init_segment,
+        &mismatched,
+        &fixture.all_keys,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, DecryptRewriteError::InvalidLayout { reason }
+            if reason.contains("1 encrypted sample records but 2 sample span")),
+        "{error}"
+    );
 }
 
 #[test]

@@ -51,8 +51,9 @@ use crate::boxes::oma_dcf::{
 use crate::codec::ReadSeek as SyncReadSeek;
 use crate::codec::{ImmutableBox, MutableBox, marshal, unmarshal};
 use crate::encryption::{
-    ResolveSampleEncryptionError, ResolvedSampleEncryptionSample, ResolvedSampleEncryptionSource,
-    SampleEncryptionContext, resolve_sample_encryption,
+    ResolveSampleEncryptionError, ResolvedSampleEncryptionInfo, ResolvedSampleEncryptionSample,
+    ResolvedSampleEncryptionSource, SampleEncryptionContext, resolve_sample_encryption,
+    resolve_sample_encryption_with_implicit_samples,
 };
 use crate::extract::{ExtractError, extract_box, extract_box_as, extract_box_payload_bytes};
 #[cfg(feature = "async")]
@@ -4438,6 +4439,10 @@ where
         .copied()
         .filter(|info| info.box_type() == MDAT)
         .collect::<Vec<_>>();
+    let media_data_size = mdat_infos
+        .iter()
+        .map(|info| info.size() - info.header_size())
+        .sum();
     let moof_infos = root_boxes
         .iter()
         .copied()
@@ -4530,16 +4535,20 @@ where
 
                     let sgpd = select_seig_sgpd(&sgpd_entries);
                     let sbgp = select_seig_sbgp(&sbgp_entries);
-                    let resolved = resolve_sample_encryption(
-                        &senc,
+                    let resolved = resolve_fragment_sample_encryption(
+                        (&senc, senc_info),
+                        &active,
+                        &tfhd,
+                        &truns,
+                        media_data_size,
                         SampleEncryptionContext {
                             tenc: Some(&active.sample_entry.tenc),
                             sgpd,
                             sbgp,
                             saiz: saiz.as_ref(),
                         },
-                    )
-                    .map_err(DecryptRewriteError::from)?;
+                        saio.as_ref(),
+                    )?;
                     if active.sample_entry.scheme_type != PIFF {
                         append_common_encryption_sample_edits(
                             &mut mdat_edits,
@@ -4720,6 +4729,10 @@ where
         .copied()
         .filter(|info| info.box_type() == MDAT)
         .collect::<Vec<_>>();
+    let media_data_size = mdat_infos
+        .iter()
+        .map(|info| info.size() - info.header_size())
+        .sum();
     let moof_infos = root_boxes
         .iter()
         .copied()
@@ -4812,16 +4825,20 @@ where
 
                     let sgpd = select_seig_sgpd(&sgpd_entries);
                     let sbgp = select_seig_sbgp(&sbgp_entries);
-                    let resolved = resolve_sample_encryption(
-                        &senc,
+                    let resolved = resolve_fragment_sample_encryption(
+                        (&senc, senc_info),
+                        &active,
+                        &tfhd,
+                        &truns,
+                        media_data_size,
                         SampleEncryptionContext {
                             tenc: Some(&active.sample_entry.tenc),
                             sgpd,
                             sbgp,
                             saiz: saiz.as_ref(),
                         },
-                    )
-                    .map_err(DecryptRewriteError::from)?;
+                        saio.as_ref(),
+                    )?;
                     if active.sample_entry.scheme_type != PIFF {
                         append_common_encryption_sample_edits(
                             &mut mdat_edits,
@@ -10840,6 +10857,10 @@ fn build_common_encryption_fragment_replacements(
             end: info.offset() + info.size(),
         })
         .collect::<Vec<_>>();
+    let media_data_size = mdat_ranges
+        .iter()
+        .map(|range| range.end - range.start)
+        .sum();
     let moofs = root_boxes
         .iter()
         .copied()
@@ -10926,14 +10947,19 @@ fn build_common_encryption_fragment_replacements(
 
                 let sgpd = select_seig_sgpd(&sgpd_entries);
                 let sbgp = select_seig_sbgp(&sbgp_entries);
-                let resolved = resolve_sample_encryption(
-                    &senc,
+                let resolved = resolve_fragment_sample_encryption(
+                    (&senc, senc_info),
+                    &active,
+                    &tfhd,
+                    &truns,
+                    media_data_size,
                     SampleEncryptionContext {
                         tenc: Some(&active.sample_entry.tenc),
                         sgpd,
                         sbgp,
                         saiz: saiz.as_ref(),
                     },
+                    saio.as_ref(),
                 )?;
 
                 let sample_spans = compute_sample_spans(
@@ -11307,6 +11333,10 @@ fn decrypt_media_bytes_in_place_legacy(
         })
         .collect::<Vec<_>>();
 
+    let media_data_size = mdat_ranges
+        .iter()
+        .map(|range| range.end - range.start)
+        .sum();
     let mut reader = Cursor::new(input);
     let moofs = extract_box(&mut reader, None, BoxPath::from([MOOF]))?;
     let mut reader = Cursor::new(input);
@@ -11381,14 +11411,19 @@ fn decrypt_media_bytes_in_place_legacy(
 
         let sgpd = select_seig_sgpd(&sgpd_entries);
         let sbgp = select_seig_sbgp(&sbgp_entries);
-        let resolved = resolve_sample_encryption(
-            &senc,
+        let resolved = resolve_fragment_sample_encryption(
+            (&senc, senc_info),
+            &active,
+            &tfhd,
+            &truns,
+            media_data_size,
             SampleEncryptionContext {
                 tenc: Some(&active.sample_entry.tenc),
                 sgpd,
                 sbgp,
                 saiz: saiz.as_ref(),
             },
+            saio.as_ref(),
         )?;
 
         let sample_spans = compute_sample_spans(
@@ -11675,6 +11710,109 @@ fn resolve_sample_entry_scheme(
         track_id,
         scheme_type: sample_entry.scheme_type,
     })
+}
+
+fn resolve_fragment_sample_encryption<'a>(
+    (senc, senc_info): (&'a Senc, BoxInfo),
+    active: &ActiveTrackDecryption<'_>,
+    tfhd: &Tfhd,
+    truns: &[Trun],
+    media_data_size: u64,
+    context: SampleEncryptionContext<'a>,
+    saio: Option<&Saio>,
+) -> Result<ResolvedSampleEncryptionInfo<'a>, DecryptRewriteError> {
+    if senc.sample_count != 0
+        || senc_info.box_type() != SENC
+        || active.scheme != NativeCommonEncryptionScheme::Cbcs
+    {
+        return Ok(resolve_sample_encryption(senc, context)?);
+    }
+
+    let sample_count = truns.iter().try_fold(0_u32, |count, trun| {
+        count
+            .checked_add(trun.sample_count)
+            .ok_or_else(|| invalid_layout("fragment run sample count overflowed u32"))
+    })?;
+    if sample_count == 0 {
+        return Ok(resolve_sample_encryption(senc, context)?);
+    }
+
+    // A compact trun can declare many samples without any per-sample fields.
+    // Check that the runs can fit before expanding them into encryption records.
+    let default_size = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_SIZE_PRESENT != 0 {
+        tfhd.default_sample_size
+    } else {
+        active
+            .track
+            .trex
+            .as_ref()
+            .map_or(0, |trex| trex.default_sample_size)
+    };
+    let mut remaining = media_data_size;
+    for run in truns.iter().filter(|run| run.sample_count != 0) {
+        let run_size = if run.flags() & TRUN_SAMPLE_SIZE_PRESENT != 0 {
+            if usize::try_from(run.sample_count).ok() != Some(run.entries.len()) {
+                return Err(invalid_layout(
+                    "trun sample sizes do not cover the empty senc layout",
+                ));
+            }
+            run.entries
+                .iter()
+                .map(|entry| u64::from(entry.sample_size))
+                .sum()
+        } else {
+            if default_size == 0 {
+                return Err(invalid_layout(
+                    "empty senc requires sample sizes or a nonzero default sample size",
+                ));
+            }
+            u64::from(run.sample_count) * u64::from(default_size)
+        };
+        remaining = remaining.checked_sub(run_size).ok_or_else(|| {
+            invalid_layout("empty senc sample runs exceed the available media data")
+        })?;
+    }
+
+    resolve_implicit_cbcs_samples(senc, context, saio, sample_count)
+}
+
+fn resolve_implicit_cbcs_samples<'a>(
+    senc: &'a Senc,
+    context: SampleEncryptionContext<'a>,
+    saio: Option<&Saio>,
+    sample_count: u32,
+) -> Result<ResolvedSampleEncryptionInfo<'a>, DecryptRewriteError> {
+    let tenc = context
+        .tenc
+        .ok_or_else(|| invalid_layout("empty senc requires track defaults"))?;
+    if senc.uses_subsample_encryption()
+        || tenc.default_is_protected != 1
+        || tenc.default_per_sample_iv_size != 0
+        || tenc.default_constant_iv_size != 16
+        || tenc.default_constant_iv.len() != 16
+    {
+        return Err(invalid_layout(
+            "nonempty cbcs fragment with an empty senc requires protected 16-byte constant-IV defaults and no subsample encryption",
+        ));
+    }
+    if saio.is_some_and(|saio| {
+        saio.entry_count != 0 && matches!(saio.aux_info_type, FourCc::ANY | CBCS)
+    }) {
+        return Err(invalid_layout(
+            "empty senc cannot be combined with cbcs auxiliary information offsets",
+        ));
+    }
+
+    let resolved = resolve_sample_encryption_with_implicit_samples(senc, context, sample_count)?;
+    for sample in &resolved.samples {
+        if sample.constant_iv.is_none_or(|iv| iv.len() != 16) || sample.kid != tenc.default_kid {
+            return Err(invalid_layout(format!(
+                "sample {} of an empty senc must use a 16-byte constant IV and the active sample entry's KID",
+                sample.sample_index,
+            )));
+        }
+    }
+    Ok(resolved)
 }
 
 fn extract_fragment_sample_encryption_box(
@@ -12595,6 +12733,69 @@ mod tests {
         .unwrap();
 
         assert_eq!(output, fixture.decrypted);
+    }
+
+    #[test]
+    fn empty_senc_checks_auxiliary_sizes_offsets_and_group_keys() {
+        use crate::boxes::iso14496_12::{SbgpEntry, SeigEntry};
+
+        let senc = Senc::default();
+        let mut tenc = Tenc::default();
+        tenc.default_is_protected = 1;
+        tenc.default_constant_iv_size = 16;
+        tenc.default_constant_iv = vec![1; 16];
+        let mut saiz = Saiz::default();
+        saiz.sample_count = 2;
+        saiz.sample_info_size = vec![0, 0];
+        let context = SampleEncryptionContext {
+            tenc: Some(&tenc),
+            saiz: Some(&saiz),
+            ..Default::default()
+        };
+        let resolved = resolve_implicit_cbcs_samples(&senc, context, None, 2).unwrap();
+        assert_eq!(resolved.samples.len(), 2);
+        assert!(senc.samples.is_empty());
+        assert_eq!(senc.sample_count, 0);
+        assert!(matches!(
+            resolve_implicit_cbcs_samples(&senc, context, None, 1),
+            Err(DecryptRewriteError::Resolve(
+                ResolveSampleEncryptionError::InvalidSaizLayout { .. }
+            ))
+        ));
+
+        let mut saio = Saio::default();
+        saio.entry_count = 1;
+        saio.offset_v0 = vec![24];
+        assert!(matches!(
+            resolve_implicit_cbcs_samples(&senc, context, Some(&saio), 2),
+            Err(DecryptRewriteError::InvalidLayout { reason }) if reason.contains("offsets")
+        ));
+
+        let mut sgpd = Sgpd::default();
+        sgpd.grouping_type = SEIG;
+        sgpd.entry_count = 1;
+        sgpd.seig_entries = vec![SeigEntry {
+            is_protected: 1,
+            constant_iv_size: 16,
+            constant_iv: vec![2; 16],
+            kid: [3; 16],
+            ..Default::default()
+        }];
+        let mut sbgp = Sbgp::default();
+        sbgp.grouping_type = u32::from_be_bytes(*b"seig");
+        sbgp.entries = vec![SbgpEntry {
+            sample_count: 1,
+            group_description_index: 65537,
+        }];
+        let grouped = SampleEncryptionContext {
+            sgpd: Some(&sgpd),
+            sbgp: Some(&sbgp),
+            ..context
+        };
+        assert!(matches!(
+            resolve_implicit_cbcs_samples(&senc, grouped, None, 2),
+            Err(DecryptRewriteError::InvalidLayout { reason }) if reason.contains("KID")
+        ));
     }
 
     #[test]

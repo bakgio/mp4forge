@@ -179,9 +179,9 @@ pub enum ResolveSampleEncryptionError {
         /// Grouping type from `sgpd`.
         actual: FourCc,
     },
-    /// `sbgp` covers more samples than the resolved `senc` contains.
+    /// `sbgp` covers more samples than the resolved layout contains.
     SampleGroupCoverageExceeded {
-        /// Declared sample count from `senc`.
+        /// Sample count from the resolved layout.
         sample_count: u32,
         /// Number of samples that the `sbgp` mapping attempted to cover.
         covered_sample_count: u64,
@@ -337,6 +337,16 @@ pub fn resolve_sample_encryption<'a>(
     senc: &'a Senc,
     context: SampleEncryptionContext<'a>,
 ) -> Result<ResolvedSampleEncryptionInfo<'a>, ResolveSampleEncryptionError> {
+    resolve_sample_encryption_with_implicit_samples(senc, context, 0)
+}
+
+/// Resolves recordless samples after the fragment planner has checked that its layout can use
+/// implicit encryption metadata. A zero implicit count leaves record-based resolution unchanged.
+pub(crate) fn resolve_sample_encryption_with_implicit_samples<'a>(
+    senc: &'a Senc,
+    context: SampleEncryptionContext<'a>,
+    implicit_sample_count: u32,
+) -> Result<ResolvedSampleEncryptionInfo<'a>, ResolveSampleEncryptionError> {
     if senc.version() != 0 {
         return Err(ResolveSampleEncryptionError::UnsupportedSencVersion {
             version: senc.version(),
@@ -356,15 +366,31 @@ pub fn resolve_sample_encryption<'a>(
         });
     }
 
-    validate_saiz_layout(context.saiz, senc.sample_count)?;
+    let sample_count = if senc.sample_count == 0 {
+        implicit_sample_count
+    } else {
+        senc.sample_count
+    };
+    let sample_count_usize = usize::try_from(sample_count).map_err(|_| {
+        ResolveSampleEncryptionError::InvalidConfiguration {
+            source: "sample layout",
+            reason: "sample count does not fit in usize",
+        }
+    })?;
+    validate_saiz_layout(context.saiz, sample_count)?;
     let sample_group_refs =
-        resolve_sample_group_refs(senc.sample_count, &senc.samples, context.sbgp)?;
+        resolve_sample_group_refs(sample_count, sample_count_usize, context.sbgp)?;
     let uses_subsample_encryption = senc.uses_subsample_encryption();
+    static EMPTY_SAMPLE: SencSample = SencSample {
+        initialization_vector: Vec::new(),
+        subsamples: Vec::new(),
+    };
 
-    let mut samples = Vec::with_capacity(senc.samples.len());
-    for (sample_offset, sample) in senc.samples.iter().enumerate() {
+    let mut samples = Vec::with_capacity(sample_count_usize);
+    let records = senc.samples.iter().chain(std::iter::repeat(&EMPTY_SAMPLE));
+    for (sample_offset, sample) in records.take(sample_count_usize).enumerate() {
         let sample_index = (sample_offset as u32) + 1;
-        let defaults = match sample_group_refs[sample_offset] {
+        let defaults = match sample_group_refs.get(sample_offset).copied().flatten() {
             Some(group_ref) => resolve_seig_defaults(sample_index, context.sgpd, group_ref)?,
             None => resolve_tenc_defaults(sample_index, context.tenc)?,
         };
@@ -405,7 +431,7 @@ fn validate_saiz_layout(
 
     if saiz.sample_count != sample_count {
         return Err(ResolveSampleEncryptionError::InvalidSaizLayout {
-            reason: "sample count does not match senc",
+            reason: "sample count does not match the resolved sample layout",
         });
     }
 
@@ -422,12 +448,11 @@ fn validate_saiz_layout(
 
 fn resolve_sample_group_refs(
     sample_count: u32,
-    samples: &[SencSample],
+    sample_count_usize: usize,
     sbgp: Option<&Sbgp>,
 ) -> Result<Vec<Option<SampleGroupDescriptionRef>>, ResolveSampleEncryptionError> {
-    let mut group_refs = vec![None; samples.len()];
     let Some(sbgp) = sbgp else {
-        return Ok(group_refs);
+        return Ok(Vec::new());
     };
 
     if sbgp.grouping_type != SEIG_GROUPING_TYPE_U32 {
@@ -436,6 +461,7 @@ fn resolve_sample_group_refs(
         });
     }
 
+    let mut group_refs = vec![None; sample_count_usize];
     let mut cursor = 0usize;
     for entry in &sbgp.entries {
         let entry_sample_count =

@@ -7,9 +7,9 @@ use mp4forge::boxes::default_registry;
 use mp4forge::boxes::iso23001_7::{
     Pssh, PsshKid, SENC_USE_SUBSAMPLE_ENCRYPTION, Senc, SencSample, SencSubsample, Tenc,
 };
-use mp4forge::codec::{CodecBox, ImmutableBox, MutableBox, marshal, unmarshal, unmarshal_any};
+use mp4forge::codec::{CodecBox, MutableBox, marshal, unmarshal, unmarshal_any};
 #[cfg(feature = "async")]
-use mp4forge::codec::{marshal_async, unmarshal_any_async, unmarshal_async};
+use mp4forge::codec::{ImmutableBox, marshal_async, unmarshal_any_async, unmarshal_async};
 use mp4forge::stringify::stringify;
 
 fn assert_box_roundtrip<T>(src: T, payload: &[u8], expected: &str)
