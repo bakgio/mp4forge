@@ -35,8 +35,9 @@ use crate::boxes::isma_cryp::{Isfm, Islt};
 use crate::boxes::iso14496_12::{
     Co64, Frma, Ftyp, Mfro, Mpod, Saio, Saiz, Sbgp, Schm, Sgpd, Sidx, Stco, Stsc, Stsd, Stsz,
     TFHD_BASE_DATA_OFFSET_PRESENT, TFHD_DEFAULT_BASE_IS_MOOF, TFHD_DEFAULT_SAMPLE_SIZE_PRESENT,
-    TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, TRUN_DATA_OFFSET_PRESENT, TRUN_SAMPLE_SIZE_PRESENT,
-    Tfhd, Tfra, Tkhd, Trex, Trun, UUID_SAMPLE_ENCRYPTION, Uuid, UuidPayload,
+    TFHD_DURATION_IS_EMPTY, TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, TRUN_DATA_OFFSET_PRESENT,
+    TRUN_SAMPLE_SIZE_PRESENT, Tfhd, Tfra, Tkhd, Trex, Trun, UUID_SAMPLE_ENCRYPTION, Uuid,
+    UuidPayload,
 };
 use crate::boxes::iso14496_14::{DescriptorCommand, Iods, parse_descriptor_commands};
 use crate::boxes::iso23001_7::{Senc, Tenc, decode_senc_payload_with_iv_size};
@@ -1130,6 +1131,7 @@ where
 struct InitDecryptContext {
     moov_info: BoxInfo,
     tracks: Vec<ProtectedTrackState>,
+    default_sample_sizes: BTreeMap<u32, u32>,
 }
 
 #[derive(Clone)]
@@ -4318,7 +4320,7 @@ where
                 .map(|bytes| (info.offset(), bytes))
         })
         .transpose()?;
-    let (moof_replacements, mdat_edits) =
+    let (mut moof_replacements, mdat_edits) =
         build_common_encryption_fragment_replacements_from_stream(
             input, root_boxes, &context, keys,
         )?;
@@ -4330,6 +4332,29 @@ where
             .map(|(offset, bytes)| (*offset, bytes.as_slice())),
         &moof_replacements,
     )?;
+
+    if let Some(layout) = FragmentLayout::new(
+        root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(off, b)| (*off, b.as_slice())),
+        &moof_replacements,
+        &extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == MOOF) {
+            let original = if moof_replacements.contains_key(&info.offset()) {
+                Vec::new()
+            } else {
+                read_box_bytes_from_reader(input, info)?
+            };
+            layout.patch_fragment(
+                info,
+                &mut moof_replacements,
+                &original,
+                &context.default_sample_sizes,
+            )?;
+        }
+    }
 
     if let Some(boundaries) = index_boundaries(
         root_boxes,
@@ -4390,7 +4415,7 @@ where
                 .map(|bytes| (info.offset(), bytes))
         })
         .transpose()?;
-    let (moof_replacements, mdat_edits) =
+    let (mut moof_replacements, mdat_edits) =
         build_common_encryption_fragment_replacements_from_async_stream(
             input, root_boxes, &context, keys,
         )
@@ -4404,6 +4429,29 @@ where
         &moof_replacements,
     )
     .await?;
+
+    if let Some(layout) = FragmentLayout::new(
+        root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(off, b)| (*off, b.as_slice())),
+        &moof_replacements,
+        &extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == MOOF) {
+            let original = if moof_replacements.contains_key(&info.offset()) {
+                Vec::new()
+            } else {
+                read_box_bytes_from_async_reader(input, info).await?
+            };
+            layout.patch_fragment(
+                info,
+                &mut moof_replacements,
+                &original,
+                &context.default_sample_sizes,
+            )?;
+        }
+    }
 
     if let Some(boundaries) = index_boundaries(
         root_boxes,
@@ -4520,6 +4568,12 @@ where
                 extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
             let mut reader = Cursor::new(&moof_bytes);
             let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+            if truns.is_empty()
+                && trun_infos.is_empty()
+                && tfhd.flags() & TFHD_DURATION_IS_EMPTY != 0
+            {
+                continue;
+            }
             if truns.is_empty() || truns.len() != trun_infos.len() {
                 return Err(DecryptRewriteError::InvalidLayout {
                     reason: format!(
@@ -4612,7 +4666,6 @@ where
                             moof_info: local_moof_info,
                             traf_info,
                             tfhd_flags: tfhd.flags(),
-                            trun_infos,
                             truns,
                             remove_infos,
                         });
@@ -4651,7 +4704,6 @@ where
                 moof_info: local_moof_info,
                 traf_info,
                 tfhd_flags: tfhd.flags(),
-                trun_infos,
                 truns,
                 remove_infos,
             });
@@ -4690,43 +4742,14 @@ where
 
         let mut traf_edits = Vec::new();
         for plan in moof_plans {
-            let mut child_edits = Vec::new();
-            for (trun_info, trun) in plan.trun_infos.iter().copied().zip(plan.truns.iter()) {
-                let mut patched_trun = trun.clone();
-                if removed_in_moof != 0 {
-                    let removed = i64::try_from(removed_in_moof).map_err(|_| {
-                        DecryptRewriteError::InvalidLayout {
-                            reason: "removed fragment metadata size does not fit in i64 in the stream-first Common Encryption path".to_owned(),
-                        }
-                    })?;
-                    let patched = i64::from(trun.data_offset)
-                        .checked_sub(removed)
-                        .ok_or_else(|| DecryptRewriteError::InvalidLayout {
-                            reason: "patched trun data offset overflowed i64 in the stream-first Common Encryption path".to_owned(),
-                        })?;
-                    patched_trun.data_offset =
-                        i32::try_from(patched).map_err(|_| DecryptRewriteError::InvalidLayout {
-                            reason: format!(
-                                "patched trun data offset for traf at {} does not fit in i32",
-                                plan.traf_info.offset()
-                            ),
-                        })?;
-                }
-                child_edits.push(DirectChildEdit {
-                    child_info: trun_info,
-                    replacement: Some(encode_box_with_children(&patched_trun, &[])?),
-                });
-            }
-            child_edits.extend(
-                plan.remove_infos
-                    .iter()
-                    .copied()
-                    .map(|info| DirectChildEdit {
-                        child_info: info,
-                        replacement: None,
-                    }),
-            );
-
+            let child_edits = plan
+                .remove_infos
+                .iter()
+                .map(|info| DirectChildEdit {
+                    child_info: *info,
+                    replacement: None,
+                })
+                .collect::<Vec<_>>();
             let rebuilt_traf =
                 rebuild_box_with_child_edits(&moof_bytes, plan.traf_info, &child_edits)?;
             if rebuilt_traf != slice_box_bytes(&moof_bytes, plan.traf_info)? {
@@ -4810,6 +4833,12 @@ where
                 extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
             let mut reader = Cursor::new(&moof_bytes);
             let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+            if truns.is_empty()
+                && trun_infos.is_empty()
+                && tfhd.flags() & TFHD_DURATION_IS_EMPTY != 0
+            {
+                continue;
+            }
             if truns.is_empty() || truns.len() != trun_infos.len() {
                 return Err(DecryptRewriteError::InvalidLayout {
                     reason: format!(
@@ -4902,7 +4931,6 @@ where
                             moof_info: local_moof_info,
                             traf_info,
                             tfhd_flags: tfhd.flags(),
-                            trun_infos,
                             truns,
                             remove_infos,
                         });
@@ -4941,7 +4969,6 @@ where
                 moof_info: local_moof_info,
                 traf_info,
                 tfhd_flags: tfhd.flags(),
-                trun_infos,
                 truns,
                 remove_infos,
             });
@@ -4980,43 +5007,14 @@ where
 
         let mut traf_edits = Vec::new();
         for plan in moof_plans {
-            let mut child_edits = Vec::new();
-            for (trun_info, trun) in plan.trun_infos.iter().copied().zip(plan.truns.iter()) {
-                let mut patched_trun = trun.clone();
-                if removed_in_moof != 0 {
-                    let removed = i64::try_from(removed_in_moof).map_err(|_| {
-                        DecryptRewriteError::InvalidLayout {
-                            reason: "removed fragment metadata size does not fit in i64 in the stream-first Common Encryption path".to_owned(),
-                        }
-                    })?;
-                    let patched = i64::from(trun.data_offset)
-                        .checked_sub(removed)
-                        .ok_or_else(|| DecryptRewriteError::InvalidLayout {
-                            reason: "patched trun data offset overflowed i64 in the stream-first Common Encryption path".to_owned(),
-                        })?;
-                    patched_trun.data_offset =
-                        i32::try_from(patched).map_err(|_| DecryptRewriteError::InvalidLayout {
-                            reason: format!(
-                                "patched trun data offset for traf at {} does not fit in i32",
-                                plan.traf_info.offset()
-                            ),
-                        })?;
-                }
-                child_edits.push(DirectChildEdit {
-                    child_info: trun_info,
-                    replacement: Some(encode_box_with_children(&patched_trun, &[])?),
-                });
-            }
-            child_edits.extend(
-                plan.remove_infos
-                    .iter()
-                    .copied()
-                    .map(|info| DirectChildEdit {
-                        child_info: info,
-                        replacement: None,
-                    }),
-            );
-
+            let child_edits = plan
+                .remove_infos
+                .iter()
+                .map(|info| DirectChildEdit {
+                    child_info: *info,
+                    replacement: None,
+                })
+                .collect::<Vec<_>>();
             let rebuilt_traf =
                 rebuild_box_with_child_edits(&moof_bytes, plan.traf_info, &child_edits)?;
             if rebuilt_traf != slice_box_bytes(&moof_bytes, plan.traf_info)? {
@@ -5308,6 +5306,138 @@ where
     }
 
     Ok(replacements)
+}
+
+// Run offsets are relative to a base, while media can be separated from that base
+// by any number of resized root boxes. Relocate both ends after sizes are final.
+struct FragmentLayout {
+    root_offsets: BTreeMap<u64, u64>,
+}
+
+impl FragmentLayout {
+    fn new(
+        roots: &[BoxInfo],
+        moov: Option<(u64, &[u8])>,
+        moofs: &BTreeMap<u64, Vec<u8>>,
+        extras: &BTreeMap<u64, Vec<u8>>,
+    ) -> Result<Option<Self>, DecryptRewriteError> {
+        let root_offsets = compute_rewritten_root_offsets_stream(roots, moov, moofs, extras)?;
+        Ok(root_offsets
+            .iter()
+            .any(|(old, new)| old != new)
+            .then_some(Self { root_offsets }))
+    }
+
+    fn relocate(&self, pos: u64) -> Result<u64, DecryptRewriteError> {
+        let (&old, &new) = self
+            .root_offsets
+            .range(..=pos)
+            .next_back()
+            .ok_or_else(|| invalid_layout("missing fragment offset base"))?;
+        new.checked_add(pos - old)
+            .ok_or_else(|| invalid_layout("relocated fragment offset overflow"))
+    }
+
+    fn patch_fragment(
+        &self,
+        info: BoxInfo,
+        replacements: &mut BTreeMap<u64, Vec<u8>>,
+        original: &[u8],
+        defaults: &BTreeMap<u32, u32>,
+    ) -> Result<(), DecryptRewriteError> {
+        use std::borrow::Cow;
+        let mut bytes = match replacements.remove(&info.offset()) {
+            Some(data) => Cow::Owned(data),
+            None => Cow::Borrowed(original),
+        };
+        let trafs = extract_box(
+            &mut Cursor::new(bytes.as_ref()),
+            None,
+            BoxPath::from([MOOF, TRAF]),
+        )?;
+        let mut previous_end = Some(info.offset());
+        for traf in trafs {
+            let tfhd_info = extract_single_info(
+                &mut Cursor::new(bytes.as_ref()),
+                Some(&traf),
+                BoxPath::from([TFHD]),
+                "tfhd",
+            )?;
+            let tfhd = extract_single_as::<_, Tfhd>(
+                &mut Cursor::new(bytes.as_ref()),
+                Some(&traf),
+                BoxPath::from([TFHD]),
+                "tfhd",
+            )?;
+            let run_infos = extract_box(
+                &mut Cursor::new(bytes.as_ref()),
+                Some(&traf),
+                BoxPath::from([TRUN]),
+            )?;
+            if run_infos.is_empty() {
+                continue;
+            }
+            let base = if tfhd.flags() & TFHD_BASE_DATA_OFFSET_PRESENT != 0 {
+                tfhd.base_data_offset
+            } else if tfhd.flags() & TFHD_DEFAULT_BASE_IS_MOOF != 0 {
+                info.offset()
+            } else {
+                previous_end.ok_or_else(|| {
+                    invalid_layout("missing sample size for inherited fragment base")
+                })?
+            };
+            let new_base = self.relocate(base)?;
+            if tfhd.flags() & TFHD_BASE_DATA_OFFSET_PRESENT != 0 && base != new_base {
+                let field = (tfhd_info.offset() + tfhd_info.header_size() + 8) as usize;
+                bytes.to_mut()[field..field + 8].copy_from_slice(&new_base.to_be_bytes());
+            }
+            let runs = extract_box_as::<_, Trun>(
+                &mut Cursor::new(bytes.as_ref()),
+                Some(&traf),
+                BoxPath::from([TRUN]),
+            )?;
+            let mut end = Some(base);
+            for (run, run_info) in runs.iter().zip(run_infos) {
+                let start = if run.flags() & TRUN_DATA_OFFSET_PRESENT != 0 {
+                    let target = base
+                        .checked_add_signed(i64::from(run.data_offset))
+                        .ok_or_else(|| invalid_layout("invalid run data offset"))?;
+                    let offset =
+                        i32::try_from(i128::from(self.relocate(target)?) - i128::from(new_base))
+                            .map_err(|_| {
+                                invalid_layout("relocated run offset does not fit in i32")
+                            })?;
+                    if offset != run.data_offset {
+                        let field = (run_info.offset() + run_info.header_size() + 8) as usize;
+                        bytes.to_mut()[field..field + 4].copy_from_slice(&offset.to_be_bytes());
+                    }
+                    Some(target)
+                } else {
+                    end
+                };
+                let length = if run.flags() & TRUN_SAMPLE_SIZE_PRESENT != 0 {
+                    Some(run.entries.iter().map(|e| u64::from(e.sample_size)).sum())
+                } else if run.sample_count == 0 {
+                    Some(0)
+                } else {
+                    let size = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_SIZE_PRESENT != 0 {
+                        Some(tfhd.default_sample_size)
+                    } else {
+                        defaults.get(&tfhd.track_id).copied()
+                    };
+                    size.map(|size| u64::from(size) * u64::from(run.sample_count))
+                };
+                end = start
+                    .zip(length)
+                    .and_then(|(start, len)| start.checked_add(len));
+            }
+            previous_end = end;
+        }
+        if let Cow::Owned(bytes) = bytes {
+            replacements.insert(info.offset(), bytes);
+        }
+        Ok(())
+    }
 }
 
 fn compute_rewritten_root_offsets_stream(
@@ -10269,6 +10399,10 @@ fn analyze_init_segment(input: &[u8]) -> Result<InitDecryptContext, DecryptRewri
     Ok(InitDecryptContext {
         moov_info: moovs[0],
         tracks,
+        default_sample_sizes: trex_by_track
+            .into_iter()
+            .map(|(id, trex)| (id, trex.default_sample_size))
+            .collect(),
     })
 }
 
@@ -10697,7 +10831,6 @@ struct TrafRewritePlan {
     moof_info: BoxInfo,
     traf_info: BoxInfo,
     tfhd_flags: u32,
-    trun_infos: Vec<BoxInfo>,
     truns: Vec<Trun>,
     remove_infos: Vec<BoxInfo>,
 }
@@ -10711,12 +10844,19 @@ fn decrypt_media_bytes_with_context(
     if let Some(moof_replacements) =
         build_common_encryption_fragment_replacements(media_segment, &mut decrypted, context, keys)?
     {
-        return rebuild_common_encryption_root_bytes(
+        let extras = build_common_encryption_mfra_replacements(
             media_segment,
             &decrypted,
             None,
             &moof_replacements,
-            &BTreeMap::new(),
+        )?;
+        return rebuild_common_encryption_root_bytes(
+            media_segment,
+            &decrypted,
+            context,
+            None,
+            moof_replacements,
+            &extras,
         );
     }
 
@@ -10755,8 +10895,9 @@ fn try_rebuild_common_encryption_file_bytes(
     Ok(Some(rebuild_common_encryption_root_bytes(
         input,
         &decrypted,
+        context,
         Some((context.moov_info.offset(), rebuilt_moov)),
-        &moof_replacements,
+        moof_replacements,
         &mfra_replacements,
     )?))
 }
@@ -10764,17 +10905,36 @@ fn try_rebuild_common_encryption_file_bytes(
 fn rebuild_common_encryption_root_bytes(
     input: &[u8],
     decrypted: &[u8],
+    context: &InitDecryptContext,
     moov_replacement: Option<(u64, Vec<u8>)>,
-    moof_replacements: &BTreeMap<u64, Vec<u8>>,
+    mut moof_replacements: BTreeMap<u64, Vec<u8>>,
     extra_root_replacements: &BTreeMap<u64, Vec<u8>>,
 ) -> Result<Vec<u8>, DecryptRewriteError> {
     let root_boxes = read_root_box_infos(input)?;
+    if let Some(layout) = FragmentLayout::new(
+        &root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(off, b)| (*off, b.as_slice())),
+        &moof_replacements,
+        extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == MOOF) {
+            let original = slice_box_bytes(input, info)?;
+            layout.patch_fragment(
+                info,
+                &mut moof_replacements,
+                original,
+                &context.default_sample_sizes,
+            )?;
+        }
+    }
     let boundaries = index_boundaries(
         &root_boxes,
         moov_replacement
             .as_ref()
             .map(|(offset, bytes)| (*offset, bytes.as_slice())),
-        moof_replacements,
+        &moof_replacements,
         extra_root_replacements,
     )?;
     let mut output = Vec::with_capacity(decrypted.len());
@@ -10966,6 +11126,9 @@ fn build_common_encryption_fragment_replacements(
             extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
         let mut reader = Cursor::new(input);
         let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+        if truns.is_empty() && trun_infos.is_empty() && tfhd.flags() & TFHD_DURATION_IS_EMPTY != 0 {
+            continue;
+        }
         if truns.is_empty() || truns.len() != trun_infos.len() {
             return Err(invalid_layout(format!(
                 "track {} requires one or more aligned trun boxes",
@@ -11073,7 +11236,6 @@ fn build_common_encryption_fragment_replacements(
                         moof_info,
                         traf_info,
                         tfhd_flags: tfhd.flags(),
-                        trun_infos,
                         truns,
                         remove_infos,
                     });
@@ -11112,7 +11274,6 @@ fn build_common_encryption_fragment_replacements(
             moof_info,
             traf_info,
             tfhd_flags: tfhd.flags(),
-            trun_infos,
             truns,
             remove_infos,
         });
@@ -11151,42 +11312,14 @@ fn build_common_encryption_fragment_replacements(
 
         let mut traf_edits = Vec::new();
         for plan in moof_plans {
-            let mut child_edits = Vec::new();
-            for (trun_info, trun) in plan.trun_infos.iter().copied().zip(plan.truns.iter()) {
-                let mut patched_trun = trun.clone();
-                if removed_in_moof != 0 {
-                    let removed = i64::try_from(removed_in_moof).map_err(|_| {
-                        invalid_layout(
-                            "removed fragment metadata size does not fit in i64".to_owned(),
-                        )
-                    })?;
-                    let patched = i64::from(trun.data_offset)
-                        .checked_sub(removed)
-                        .ok_or_else(|| {
-                            invalid_layout("patched trun data offset overflowed i64".to_owned())
-                        })?;
-                    patched_trun.data_offset = i32::try_from(patched).map_err(|_| {
-                        invalid_layout(format!(
-                            "patched trun data offset for traf at {} does not fit in i32",
-                            plan.traf_info.offset()
-                        ))
-                    })?;
-                }
-                child_edits.push(DirectChildEdit {
-                    child_info: trun_info,
-                    replacement: Some(encode_box_with_children(&patched_trun, &[])?),
-                });
-            }
-            child_edits.extend(
-                plan.remove_infos
-                    .iter()
-                    .copied()
-                    .map(|info| DirectChildEdit {
-                        child_info: info,
-                        replacement: None,
-                    }),
-            );
-
+            let child_edits = plan
+                .remove_infos
+                .iter()
+                .map(|info| DirectChildEdit {
+                    child_info: *info,
+                    replacement: None,
+                })
+                .collect::<Vec<_>>();
             let rebuilt_traf = rebuild_box_with_child_edits(input, plan.traf_info, &child_edits)?;
             if rebuilt_traf != slice_box_bytes(input, plan.traf_info)? {
                 traf_edits.push(DirectChildEdit {
@@ -11434,17 +11567,20 @@ fn decrypt_media_bytes_in_place_legacy(
         let Some(track) = track_by_id.get(&tfhd.track_id).copied() else {
             continue;
         };
+        let mut reader = Cursor::new(input);
+        let truns =
+            extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+        let mut reader = Cursor::new(input);
+        let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+        if truns.is_empty() && trun_infos.is_empty() && tfhd.flags() & TFHD_DURATION_IS_EMPTY != 0 {
+            continue;
+        }
         let sample_description_index = resolve_fragment_sample_description_index(track, &tfhd)?;
         let Some(active) = activate_track_sample_entry(track, sample_description_index, keys)?
         else {
             continue;
         };
 
-        let mut reader = Cursor::new(input);
-        let truns =
-            extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
-        let mut reader = Cursor::new(input);
-        let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
         if truns.is_empty() || truns.len() != trun_infos.len() {
             return Err(invalid_layout(format!(
                 "track {} requires one or more aligned trun boxes",
