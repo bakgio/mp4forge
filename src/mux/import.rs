@@ -13503,7 +13503,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_imported_sample_entry_box_strips_fragmented_layered_hevc_sidecars() {
+    fn normalize_imported_sample_entry_box_keeps_fragmented_multiview_hevc_metadata() {
         let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
         imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
             &crate::boxes::iso14496_12::VisualSampleEntry {
@@ -13543,7 +13543,13 @@ mod tests {
 
         assert_eq!(
             child_types,
-            vec![FourCc::from_bytes(*b"hvcC"), FourCc::from_bytes(*b"colr")]
+            vec![
+                FourCc::from_bytes(*b"hvcC"),
+                FourCc::from_bytes(*b"lhvC"),
+                FourCc::from_bytes(*b"vexu"),
+                FourCc::from_bytes(*b"hfov"),
+                FourCc::from_bytes(*b"colr")
+            ]
         );
     }
 
@@ -16626,7 +16632,7 @@ fn normalize_imported_fragmented_hevc_sample_entry_box(
     let child_boxes =
         super::mp4::visual_sample_entry_immediate_children(&imported_track.sample_entry_box)?;
     let mut normalized_children = Vec::with_capacity(child_boxes.len());
-    let keep_only_primary_layer_children = imported_track_uses_layered_hevc_family(imported_track);
+    let layered_hevc = imported_track_uses_layered_hevc_family(imported_track);
     for child_box in child_boxes {
         let child_type = sample_entry_box_type(&child_box);
         if child_type == Some(FourCc::from_bytes(*b"btrt")) {
@@ -16637,11 +16643,14 @@ fn normalize_imported_fragmented_hevc_sample_entry_box(
         {
             continue;
         }
-        if keep_only_primary_layer_children
+        if layered_hevc
             && !matches!(
                 child_type,
                 Some(value)
                     if value == FourCc::from_bytes(*b"hvcC")
+                        || value == FourCc::from_bytes(*b"lhvC")
+                        || value == FourCc::from_bytes(*b"vexu")
+                        || value == FourCc::from_bytes(*b"hfov")
                         || value == FourCc::from_bytes(*b"colr")
                         || value == FourCc::from_bytes(*b"pasp")
             )
@@ -16654,6 +16663,9 @@ fn normalize_imported_fragmented_hevc_sample_entry_box(
         &normalized_children,
         &[
             FourCc::from_bytes(*b"hvcC"),
+            FourCc::from_bytes(*b"lhvC"),
+            FourCc::from_bytes(*b"vexu"),
+            FourCc::from_bytes(*b"hfov"),
             FourCc::from_bytes(*b"colr"),
             FourCc::from_bytes(*b"pasp"),
         ],

@@ -34,6 +34,23 @@ fn analyze_top_level_sidx_update_prefers_video_over_first_track() {
     let analysis = analyze_top_level_sidx_update_bytes(&input).unwrap();
 
     assert_eq!(analysis.timing_track.track_id, 2);
+    let plan = plan_top_level_sidx_update_bytes(
+        &input,
+        TopLevelSidxPlanOptions {
+            add_if_not_exists: true,
+            non_zero_ept: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let output = apply_top_level_sidx_plan_bytes(&input, &plan).unwrap();
+    let indexes = extract_box_as::<_, Sidx>(
+        &mut Cursor::new(output),
+        None,
+        BoxPath::from([fourcc("sidx")]),
+    )
+    .unwrap();
+    assert_eq!(indexes[0].reference_id, 2);
     assert_eq!(analysis.timing_track.handler_type, Some(fourcc("vide")));
     assert_eq!(analysis.timing_track.timescale, 1_000);
     assert!(analysis.placement.existing_top_level_sidxs.is_empty());
@@ -465,7 +482,7 @@ fn plan_top_level_sidx_update_matches_interleaved_fixture_payload() {
         .segments
         .iter()
         .filter(|segment| segment.track_id == 1)
-        .map(|segment| u64::from(segment.duration))
+        .map(|segment| segment.duration)
         .sum::<u64>();
 
     assert_eq!(plan.action, TopLevelSidxPlanAction::Insert);

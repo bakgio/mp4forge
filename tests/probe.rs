@@ -2252,6 +2252,100 @@ fn build_prft_box_v0(reference_track_id: u32, ntp_timestamp: u64, media_time_v0:
     encode_supported_box(&prft, &[])
 }
 
+fn multiplexed_probe_input() -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{Mvex, Trex};
+    let mut defaults = Trex::default();
+    defaults.track_id = 1;
+    defaults.default_sample_duration = 500;
+    defaults.default_sample_size = 7;
+    let init = encode_supported_box(
+        &Moov,
+        &encode_supported_box(&Mvex, &encode_supported_box(&defaults, &[])),
+    );
+    let mut header = Tfhd::default();
+    header.track_id = 1;
+    let mut run = Trun::default();
+    run.sample_count = 3;
+    let implicit = encode_supported_box(&run, &[]);
+    let mut explicit = Trun::default();
+    explicit.set_flags(
+        TRUN_SAMPLE_DURATION_PRESENT
+            | TRUN_SAMPLE_SIZE_PRESENT
+            | TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT,
+    );
+    explicit.set_version(1);
+    explicit.sample_count = 1;
+    explicit.entries = vec![TrunEntry {
+        sample_size: 30,
+        sample_duration: 2000,
+        sample_composition_time_offset_v1: -1600,
+        ..Default::default()
+    }];
+    let first = encode_supported_box(
+        &Traf,
+        &[
+            encode_supported_box(&header, &[]),
+            implicit.clone(),
+            encode_supported_box(&explicit, &[]),
+            encode_supported_box(&Trun::default(), &[]),
+        ]
+        .concat(),
+    );
+    header.track_id = 2;
+    header.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT);
+    header.default_sample_duration = 2_000_000_000;
+    header.default_sample_size = 1_500_000_000;
+    let second = encode_supported_box(
+        &Traf,
+        &[encode_supported_box(&header, &[]), implicit].concat(),
+    );
+    [init, encode_supported_box(&Moof, &[first, second].concat())].concat()
+}
+
+#[test]
+fn probe_keeps_track_boundaries_defaults_and_run_timeline() {
+    let bytes = multiplexed_probe_input();
+    let info = probe_bytes(&bytes).unwrap();
+    assert_eq!(info.segments.len(), 2);
+    let a = &info.segments[0];
+    let b = &info.segments[1];
+    assert_eq!(
+        (
+            a.track_id,
+            a.sample_count,
+            a.duration,
+            a.size,
+            a.composition_time_offset
+        ),
+        (1, 4, 3500, 51, -100)
+    );
+    assert_eq!(
+        (b.track_id, b.sample_count, b.duration, b.size),
+        (2, 3, 6_000_000_000, 4_500_000_000)
+    );
+    assert_eq!(a.moof_offset, b.moof_offset);
+    assert_eq!(
+        probe_media_characteristics_bytes(&bytes).unwrap().segments,
+        info.segments
+    );
+    assert_eq!(
+        probe_extended_media_characteristics_bytes(&bytes)
+            .unwrap()
+            .segments,
+        info.segments
+    );
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_probe_keeps_track_boundaries_defaults_and_run_timeline() {
+    let bytes = multiplexed_probe_input();
+    assert_eq!(
+        probe_async(&mut Cursor::new(&bytes)).await.unwrap(),
+        probe_bytes(&bytes).unwrap()
+    );
+}
+
 fn build_fragment_moof_one() -> Vec<u8> {
     let tfhd = {
         let mut tfhd = Tfhd::default();
@@ -3538,7 +3632,7 @@ fn sample_info(
     }
 }
 
-fn segment_info(track_id: u32, size: u32, duration: u32) -> mp4forge::probe::SegmentInfo {
+fn segment_info(track_id: u32, size: u64, duration: u64) -> mp4forge::probe::SegmentInfo {
     mp4forge::probe::SegmentInfo {
         track_id,
         size,

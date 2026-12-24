@@ -4560,6 +4560,32 @@ pub struct RetainedDecryptFileFixture {
 }
 
 #[cfg(feature = "decrypt")]
+impl RetainedFragmentedDecryptFixture {
+    pub fn expected_segment(&self) -> Vec<u8> {
+        let mut bytes = fs::read(&self.clear_segment_path).unwrap();
+        if self
+            .clear_segment_path
+            .extension()
+            .is_some_and(|s| s == "m4s")
+        {
+            // The retained reference has a single direct index entry sized for the encrypted fragment.
+            let start = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+            assert_eq!(&bytes[start..start + 8], b"\x00\x00\x00,sidx");
+            assert_eq!(bytes[start + 8], 0);
+            assert_eq!(&bytes[start + 24..start + 32], &[0, 0, 0, 0, 0, 0, 0, 1]);
+            let old = u32::from_be_bytes(bytes[start + 32..start + 36].try_into().unwrap());
+            assert_eq!(
+                u64::from(old) + (start + 44) as u64,
+                fs::metadata(&self.encrypted_segment_path).unwrap().len()
+            );
+            let actual = u32::try_from(bytes.len() - start - 44).unwrap();
+            bytes[start + 32..start + 36].copy_from_slice(&actual.to_be_bytes());
+        }
+        bytes
+    }
+}
+
+#[cfg(feature = "decrypt")]
 pub struct RetainedFragmentedDecryptFixture {
     pub fragments_info_path: StdPathBuf,
     pub encrypted_segment_path: StdPathBuf,

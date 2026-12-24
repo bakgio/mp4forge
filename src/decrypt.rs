@@ -58,14 +58,11 @@ use crate::encryption::{
 use crate::extract::{ExtractError, extract_box, extract_box_as, extract_box_payload_bytes};
 #[cfg(feature = "async")]
 use crate::extract::{extract_box_as_async, extract_box_async};
+use crate::pending_output::PendingOutput;
 use crate::queue::{
     DecryptorReuseCache, DecryptorReuseKey, OrderedWorkQueue, QueueAuxiliaryInfoSpan,
     QueueRangeWorkItem, QueueWorkItem, RangeQueueParser, RangeQueueParserStage, RawOffsetQueue,
     RawOffsetQueueError,
-};
-use crate::sidx::{
-    TopLevelSidxPlan, TopLevelSidxPlanAction, TopLevelSidxPlanOptions,
-    apply_top_level_sidx_plan_bytes, plan_top_level_sidx_update_bytes,
 };
 use crate::walk::BoxPath;
 
@@ -79,6 +76,7 @@ const FREE: FourCc = FourCc::from_bytes(*b"free");
 const FTYP: FourCc = FourCc::from_bytes(*b"ftyp");
 const IODS: FourCc = FourCc::from_bytes(*b"iods");
 const MDAT: FourCc = FourCc::from_bytes(*b"mdat");
+const SIDX: FourCc = FourCc::from_bytes(*b"sidx");
 const MFRA: FourCc = FourCc::from_bytes(*b"mfra");
 const MFRO: FourCc = FourCc::from_bytes(*b"mfro");
 const MOOF: FourCc = FourCc::from_bytes(*b"moof");
@@ -1011,12 +1009,12 @@ pub fn decrypt_common_encryption_file_bytes(
 ) -> Result<Vec<u8>, DecryptRewriteError> {
     let context = analyze_init_segment(input)?;
     if let Some(output) = try_rebuild_common_encryption_file_bytes(input, &context, keys)? {
-        return refresh_fragmented_top_level_sidx(output);
+        return Ok(output);
     }
 
     let mut output = decrypt_common_encryption_init_bytes_legacy(input, keys)?;
     decrypt_media_bytes_in_place_legacy(input, &mut output, &context, keys)?;
-    refresh_fragmented_top_level_sidx(output)
+    Ok(output)
 }
 
 /// Decrypts one encrypted byte slice through the additive synchronous library surface.
@@ -4140,9 +4138,11 @@ where
 
     // Keep the externally visible progress phase order stable while the file-backed path moves
     // onto the stream-first core internally.
-    let mut output = fs::File::create(output_path)
+    let mut inputs = vec![input_path];
+    inputs.extend(fragments_info_path);
+    let (pending, mut output) = PendingOutput::create(output_path, &inputs)
         .map_err(|error| decrypt_io_at_path("create decrypt output", output_path, error))?;
-    if let Err(error) = decrypt_sync_stream_with_optional_progress(
+    decrypt_sync_stream_with_optional_progress(
         &mut input,
         &mut output,
         fragments_info
@@ -4150,16 +4150,16 @@ where
             .map(|file| file as &mut dyn SyncReadSeek),
         options,
         &mut reporter,
-    ) {
-        drop(output);
-        let _ = fs::remove_file(output_path);
-        return Err(error);
-    }
+    )?;
 
     reporter.report(DecryptProgressPhase::OpenOutput, 0, Some(1));
     output.flush()?;
     reporter.report(DecryptProgressPhase::OpenOutput, 1, Some(1));
     reporter.report(DecryptProgressPhase::FinalizeOutput, 0, Some(1));
+    drop(output);
+    pending
+        .finish()
+        .map_err(|error| decrypt_io_at_path("finalize decrypt output", output_path, error))?;
     reporter.report(DecryptProgressPhase::FinalizeOutput, 1, Some(1));
     Ok(())
 }
@@ -4182,26 +4182,38 @@ where
         .map_err(|error| decrypt_io_at_path("open decrypt input", input_path, error))?;
     reporter.report(DecryptProgressPhase::OpenInput, 1, Some(1));
 
-    let mut output = tokio_fs::File::create(output_path)
-        .await
-        .map_err(|error| decrypt_io_at_path("create decrypt output", output_path, error))?;
-    if let Err(error) = decrypt_async_stream_with_optional_progress(
+    let destination = output_path.to_owned();
+    let source = input_path.to_owned();
+    let (pending, file) =
+        tokio::task::spawn_blocking(move || PendingOutput::create(&destination, &[&source]))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(|error| decrypt_io_at_path("create decrypt output", output_path, error))?;
+    let mut output = tokio_fs::File::from_std(file);
+    let result = decrypt_async_stream_with_optional_progress(
         &mut input,
         &mut output,
         None,
         options,
         &mut reporter,
     )
-    .await
-    {
+    .await;
+    if let Err(error) = result {
         drop(output);
-        let _ = tokio_fs::remove_file(output_path).await;
+        tokio::task::spawn_blocking(move || drop(pending))
+            .await
+            .map_err(io::Error::other)?;
         return Err(error);
     }
     reporter.report(DecryptProgressPhase::OpenOutput, 0, Some(1));
     output.flush().await?;
     reporter.report(DecryptProgressPhase::OpenOutput, 1, Some(1));
     reporter.report(DecryptProgressPhase::FinalizeOutput, 0, Some(1));
+    drop(output);
+    tokio::task::spawn_blocking(move || pending.finish())
+        .await
+        .map_err(io::Error::other)?
+        .map_err(|error| decrypt_io_at_path("finalize decrypt output", output_path, error))?;
     reporter.report(DecryptProgressPhase::FinalizeOutput, 1, Some(1));
     Ok(())
 }
@@ -4310,7 +4322,7 @@ where
         build_common_encryption_fragment_replacements_from_stream(
             input, root_boxes, &context, keys,
         )?;
-    let extra_root_replacements = build_common_encryption_mfra_replacements_from_stream(
+    let mut extra_root_replacements = build_common_encryption_mfra_replacements_from_stream(
         input,
         root_boxes,
         moov_replacement
@@ -4318,6 +4330,21 @@ where
             .map(|(offset, bytes)| (*offset, bytes.as_slice())),
         &moof_replacements,
     )?;
+
+    if let Some(boundaries) = index_boundaries(
+        root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(offset, bytes)| (*offset, bytes.as_slice())),
+        &moof_replacements,
+        &extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == SIDX) {
+            let mut bytes = read_box_bytes_from_reader(input, info)?;
+            remap_segment_index(&mut bytes, info, &boundaries)?;
+            extra_root_replacements.insert(info.offset(), bytes);
+        }
+    }
 
     Ok(CommonEncryptionStreamPlan {
         root_boxes: root_boxes.to_vec(),
@@ -4368,7 +4395,7 @@ where
             input, root_boxes, &context, keys,
         )
         .await?;
-    let extra_root_replacements = build_common_encryption_mfra_replacements_from_async_stream(
+    let mut extra_root_replacements = build_common_encryption_mfra_replacements_from_async_stream(
         input,
         root_boxes,
         moov_replacement
@@ -4377,6 +4404,21 @@ where
         &moof_replacements,
     )
     .await?;
+
+    if let Some(boundaries) = index_boundaries(
+        root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(offset, bytes)| (*offset, bytes.as_slice())),
+        &moof_replacements,
+        &extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == SIDX) {
+            let mut bytes = read_box_bytes_from_async_reader(input, info).await?;
+            remap_segment_index(&mut bytes, info, &boundaries)?;
+            extra_root_replacements.insert(info.offset(), bytes);
+        }
+    }
 
     Ok(CommonEncryptionStreamPlan {
         root_boxes: root_boxes.to_vec(),
@@ -10727,8 +10769,24 @@ fn rebuild_common_encryption_root_bytes(
     extra_root_replacements: &BTreeMap<u64, Vec<u8>>,
 ) -> Result<Vec<u8>, DecryptRewriteError> {
     let root_boxes = read_root_box_infos(input)?;
+    let boundaries = index_boundaries(
+        &root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(offset, bytes)| (*offset, bytes.as_slice())),
+        moof_replacements,
+        extra_root_replacements,
+    )?;
     let mut output = Vec::with_capacity(decrypted.len());
     for info in root_boxes {
+        if info.box_type() == SIDX
+            && let Some(boundaries) = &boundaries
+        {
+            let offset = output.len();
+            output.extend_from_slice(slice_box_bytes(input, info)?);
+            remap_segment_index(&mut output[offset..], info, boundaries)?;
+            continue;
+        }
         if let Some((moov_offset, replacement)) = &moov_replacement
             && info.offset() == *moov_offset
         {
@@ -10752,87 +10810,100 @@ fn rebuild_common_encryption_root_bytes(
     Ok(output)
 }
 
-fn refresh_fragmented_top_level_sidx(bytes: Vec<u8>) -> Result<Vec<u8>, DecryptRewriteError> {
-    let Some(mut plan) =
-        plan_top_level_sidx_update_bytes(&bytes, TopLevelSidxPlanOptions::default()).map_err(
-            |error| {
-                invalid_layout(format!(
-                    "failed to refresh top-level sidx after decrypt rewrite: {error}"
-                ))
-            },
-        )?
-    else {
-        return Ok(bytes);
-    };
-    preserve_existing_top_level_sidx_version(&bytes, &mut plan)?;
-
-    apply_top_level_sidx_plan_bytes(&bytes, &plan).map_err(|error| {
-        invalid_layout(format!(
-            "failed to apply refreshed top-level sidx after decrypt rewrite: {error}"
-        ))
-    })
+// Keep index boundaries in the original coordinate system until all root sizes are known.
+// Index fields are fixed width, so their updates cannot shift any later box.
+fn index_boundaries(
+    roots: &[BoxInfo],
+    moov: Option<(u64, &[u8])>,
+    moofs: &BTreeMap<u64, Vec<u8>>,
+    extras: &BTreeMap<u64, Vec<u8>>,
+) -> Result<Option<BTreeMap<u64, u64>>, DecryptRewriteError> {
+    if !roots.iter().any(|b| b.box_type() == SIDX) {
+        return Ok(None);
+    }
+    let mut boundaries = compute_rewritten_root_offsets_stream(roots, moov, moofs, extras)?;
+    let last = *roots.last().unwrap();
+    let end = last
+        .offset()
+        .checked_add(last.size())
+        .ok_or_else(|| invalid_layout("input end overflow".to_owned()))?;
+    let size = rewritten_root_box_size_stream(last, moov, moofs, extras)?;
+    let new_end = boundaries[&last.offset()]
+        .checked_add(size)
+        .ok_or_else(|| invalid_layout("output end overflow".to_owned()))?;
+    boundaries.insert(end, new_end);
+    Ok(boundaries
+        .iter()
+        .any(|(old, new)| old != new)
+        .then_some(boundaries))
 }
 
-fn preserve_existing_top_level_sidx_version(
-    bytes: &[u8],
-    plan: &mut TopLevelSidxPlan,
-) -> Result<(), DecryptRewriteError> {
-    let existing = match &plan.action {
-        TopLevelSidxPlanAction::Replace { existing } => existing,
-        TopLevelSidxPlanAction::Insert => return Ok(()),
-    };
-    let existing_sidx = decode_existing_top_level_sidx(bytes, existing.info)?;
-    if existing_sidx.version() != 0 {
-        return Ok(());
-    }
-
-    let earliest_presentation_time = plan.sidx.earliest_presentation_time();
-    if earliest_presentation_time > u64::from(u32::MAX) {
-        return Ok(());
-    }
-
-    plan.sidx.set_version(0);
-    plan.sidx.set_flags(existing_sidx.flags());
-    plan.sidx.earliest_presentation_time_v0 =
-        u32::try_from(earliest_presentation_time).map_err(|_| {
-            invalid_layout(
-                "top-level sidx earliest presentation time does not fit version 0".to_owned(),
-            )
-        })?;
-    plan.sidx.first_offset_v0 = 0;
-    Ok(())
-}
-
-fn decode_existing_top_level_sidx(
-    bytes: &[u8],
+fn remap_segment_index(
+    bytes: &mut [u8],
     info: BoxInfo,
-) -> Result<Sidx, DecryptRewriteError> {
-    let box_bytes = slice_box_bytes(bytes, info)?;
-    let header_size = usize::try_from(info.header_size()).map_err(|_| {
-        invalid_layout("existing top-level sidx header size does not fit usize".to_owned())
-    })?;
-    let payload = box_bytes.get(header_size..).ok_or_else(|| {
-        invalid_layout(
-            "existing top-level sidx payload does not fit within the input bytes".to_owned(),
-        )
-    })?;
-    let mut decoded = Sidx::default();
-    unmarshal(
-        &mut Cursor::new(payload),
-        info.payload_size().map_err(|error| {
+    boundaries: &BTreeMap<u64, u64>,
+) -> Result<(), DecryptRewriteError> {
+    let overflow = || invalid_layout("segment index range overflow".to_owned());
+    let boundary = |pos: u64| {
+        boundaries.get(&pos).copied().ok_or_else(|| {
             invalid_layout(format!(
-                "failed to read existing top-level sidx payload size before refresh: {error}"
+                "sidx at {} references position {pos} outside a root box boundary",
+                info.offset()
             ))
-        })?,
-        &mut decoded,
+        })
+    };
+    let header = usize::try_from(info.header_size()).map_err(|_| overflow())?;
+    let payload = bytes.get_mut(header..).ok_or_else(overflow)?;
+    let mut index = Sidx::default();
+    unmarshal(
+        &mut Cursor::new(&*payload),
+        payload.len() as u64,
+        &mut index,
         None,
     )
-    .map_err(|error| {
-        invalid_layout(format!(
-            "failed to decode existing top-level sidx before refresh: {error}"
-        ))
-    })?;
-    Ok(decoded)
+    .map_err(|e| invalid_layout(format!("invalid segment index: {e}")))?;
+    if index.references.is_empty() {
+        return Ok(());
+    }
+    let end = info
+        .offset()
+        .checked_add(info.size())
+        .ok_or_else(overflow)?;
+    let mut start = end.checked_add(index.first_offset()).ok_or_else(overflow)?;
+    let mut new_start = boundary(start)?;
+    let first = new_start.checked_sub(boundary(end)?).ok_or_else(overflow)?;
+    // Patch only offsets and sizes. Preserve version, timescale, timing, SAP and reserved bits.
+    let mut entry = match index.version() {
+        0 => {
+            payload[16..20]
+                .copy_from_slice(&u32::try_from(first).map_err(|_| overflow())?.to_be_bytes());
+            24
+        }
+        1 => {
+            payload[20..28].copy_from_slice(&first.to_be_bytes());
+            32
+        }
+        _ => return Err(invalid_layout("unsupported sidx version".to_owned())),
+    };
+    for reference in index.references {
+        let stop = start
+            .checked_add(u64::from(reference.referenced_size))
+            .ok_or_else(overflow)?;
+        let new_stop = boundary(stop)?;
+        let size = new_stop
+            .checked_sub(new_start)
+            .filter(|n| *n <= 0x7fff_ffff)
+            .ok_or_else(overflow)?;
+        let field = (size as u32) | (u32::from(reference.reference_type) << 31);
+        payload
+            .get_mut(entry..entry + 4)
+            .ok_or_else(overflow)?
+            .copy_from_slice(&field.to_be_bytes());
+        entry += 12;
+        start = stop;
+        new_start = new_stop;
+    }
+    Ok(())
 }
 
 fn build_common_encryption_fragment_replacements(
@@ -12651,7 +12722,7 @@ mod tests {
     fn sync_stream_core_decrypts_retained_standalone_fragment_with_seekable_fragments_info() {
         let fixture = common_encryption_fragment_fixture("cenc-single", "video");
         let encrypted = fs::read(&fixture.encrypted_segment_path).unwrap();
-        let expected = fs::read(&fixture.clear_segment_path).unwrap();
+        let expected = fixture.expected_segment();
         let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
 
         let output = decrypt_stream_to_bytes(
@@ -12668,7 +12739,7 @@ mod tests {
     fn sync_stream_core_only_reads_init_boxes_from_seekable_fragments_info_reader() {
         let fixture = common_encryption_fragment_fixture("cenc-single", "video");
         let encrypted = fs::read(&fixture.encrypted_segment_path).unwrap();
-        let expected = fs::read(&fixture.clear_segment_path).unwrap();
+        let expected = fixture.expected_segment();
         let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
         let mut fragments_reader = LimitedReadCursor::with_unreadable_trailing_box(&fragments_info);
 
@@ -12687,7 +12758,7 @@ mod tests {
     async fn async_stream_core_decrypts_retained_standalone_fragment_from_non_seekable_input() {
         let fixture = common_encryption_fragment_fixture("cenc-single", "video");
         let encrypted = fs::read(&fixture.encrypted_segment_path).unwrap();
-        let expected = fs::read(&fixture.clear_segment_path).unwrap();
+        let expected = fixture.expected_segment();
         let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
 
         let output = decrypt_stream_to_bytes_non_seekable_async(
@@ -12706,7 +12777,7 @@ mod tests {
     async fn async_stream_core_only_reads_init_boxes_from_seekable_fragments_info_reader() {
         let fixture = common_encryption_fragment_fixture("cenc-single", "video");
         let encrypted = fs::read(&fixture.encrypted_segment_path).unwrap();
-        let expected = fs::read(&fixture.clear_segment_path).unwrap();
+        let expected = fixture.expected_segment();
         let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
         let mut fragments_reader = LimitedReadCursor::with_unreadable_trailing_box(&fragments_info);
 

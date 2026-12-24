@@ -927,7 +927,7 @@ pub fn build_top_level_sidx_plan(
 
     let mut sidx = Sidx::default();
     sidx.set_version(1);
-    sidx.reference_id = 1;
+    sidx.reference_id = analysis.timing_track.track_id;
     sidx.timescale = analysis.timing_track.timescale;
     sidx.earliest_presentation_time_v1 = if options.non_zero_ept {
         analysis.segments[0].presentation_time
@@ -1652,14 +1652,13 @@ fn should_start_segment(
         return segment_count == 0;
     }
 
-    let mut next_segment_index = 0usize;
+    let mut index = segment_count;
     for sidx in existing_top_level_sidxs {
-        for segment_start in &sidx.public.segment_starts {
-            if next_segment_index == segment_count {
-                return box_offset == *segment_start;
-            }
-            next_segment_index += 1;
+        let starts = &sidx.public.segment_starts;
+        if let Some(start) = starts.get(index) {
+            return box_offset == *start;
         }
+        index -= starts.len();
     }
 
     false

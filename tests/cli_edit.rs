@@ -354,3 +354,30 @@ fn build_edit_scoped_input_file() -> Vec<u8> {
 
     [ftyp, moof, meta, mdat].concat()
 }
+
+#[test]
+fn edit_rejects_input_alias_and_preserves_output_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mp4");
+    let output = dir.path().join("output.mp4");
+    let bytes = build_edit_input_file();
+    fs::write(&input, &bytes).unwrap();
+    fs::write(&output, b"keep me").unwrap();
+    let alias = vec![
+        input.display().to_string(),
+        dir.path().join("./input.mp4").display().to_string(),
+    ];
+    assert_ne!(edit::run(&alias, &mut Vec::new()), 0);
+    let args = vec![
+        "-path".to_owned(),
+        "moof/traf/tfhd".to_owned(),
+        "-base_media_decode_time".to_owned(),
+        "12345".to_owned(),
+        input.display().to_string(),
+        output.display().to_string(),
+    ];
+    assert_ne!(edit::run(&args, &mut Vec::new()), 0);
+    assert_eq!(fs::read(input).unwrap(), bytes);
+    assert_eq!(fs::read(output).unwrap(), b"keep me");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}

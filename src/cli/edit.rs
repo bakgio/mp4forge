@@ -105,12 +105,19 @@ where
 fn run_inner(args: &[String]) -> Result<(), EditCliError> {
     let parsed = parse_args(args)?;
     let mut input = File::open(parsed.input_path)?;
-    let output = File::create(parsed.output_path)?;
+    let (pending, mut output) = crate::pending_output::PendingOutput::create(
+        parsed.output_path.as_ref(),
+        &[parsed.input_path.as_ref()],
+    )?;
     if parsed.paths.is_empty() {
-        return edit_reader(&mut input, output, &parsed.options).map_err(EditCliError::Edit);
+        edit_reader(&mut input, &mut output, &parsed.options).map_err(EditCliError::Edit)?;
+    } else {
+        edit_reader_scoped_paths(&mut input, &mut output, &parsed.options, &parsed.paths)?;
     }
-
-    edit_reader_scoped_paths(&mut input, output, &parsed.options, &parsed.paths)
+    output.flush()?;
+    drop(output);
+    pending.finish()?;
+    Ok(())
 }
 
 #[derive(Debug)]

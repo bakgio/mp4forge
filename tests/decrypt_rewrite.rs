@@ -443,7 +443,7 @@ fn decrypt_common_encryption_media_segment_bytes_supports_piff_uuid_sample_encry
     for fixture in [piff_ctr_segment_fixture(), piff_cbc_segment_fixture()] {
         let init_segment = fs::read(&fixture.fragments_info_path).unwrap();
         let encrypted_media_segment = fs::read(&fixture.encrypted_segment_path).unwrap();
-        let clear_media_segment = fs::read(&fixture.clear_segment_path).unwrap();
+        let clear_media_segment = fixture.expected_segment();
         let output = decrypt_common_encryption_media_segment_bytes(
             &init_segment,
             &encrypted_media_segment,
@@ -659,4 +659,83 @@ fn assert_retained_piff_file_fixture_decrypts(fixture: &RetainedDecryptFileFixtu
         .len(),
         1
     );
+}
+
+#[test]
+fn segment_rewrite_updates_only_index_ranges_across_runs() {
+    use mp4forge::boxes::iso14496_12::{Sidx, SidxReference};
+    let fixture = build_decrypt_rewrite_fixture();
+    let media = &fixture.media_segment;
+    let clear = decrypt_common_encryption_media_segment_bytes(
+        &fixture.init_segment,
+        media,
+        &fixture.all_keys,
+    )
+    .unwrap();
+    assert!(clear.len() < media.len());
+    let gap = support::encode_raw_box(fourcc("free"), b"gap");
+    for version in [0, 1] {
+        let mut index = Sidx::default();
+        index.set_version(version);
+        index.reference_id = 2;
+        index.timescale = 48000;
+        index.earliest_presentation_time_v0 = 7654;
+        index.earliest_presentation_time_v1 = 1 << 35;
+        index.first_offset_v0 = gap.len() as u32;
+        index.first_offset_v1 = gap.len() as u64;
+        index.reference_count = 2;
+        index.references = vec![
+            SidxReference {
+                referenced_size: media.len() as u32,
+                subsegment_duration: 1024,
+                sap_type: 2,
+                sap_delta_time: 33,
+                ..Default::default()
+            };
+            2
+        ];
+        let input = [
+            support::encode_supported_box(&index, &[]),
+            gap.clone(),
+            media.clone(),
+            media.clone(),
+        ]
+        .concat();
+        for r in &mut index.references {
+            r.referenced_size = clear.len() as u32;
+        }
+        let expected = [
+            support::encode_supported_box(&index, &[]),
+            gap.clone(),
+            clear.clone(),
+            clear.clone(),
+        ]
+        .concat();
+        let mut options = DecryptOptions::new().with_fragments_info_bytes(&fixture.init_segment);
+        for key in &fixture.all_keys {
+            options = options.with_key(*key);
+        }
+        assert_eq!(decrypt_bytes(&input, &options).unwrap(), expected);
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("input.m4s");
+        let dst = dir.path().join("output.m4s");
+        fs::write(&src, &input).unwrap();
+        decrypt_file(&src, &dst, &options).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), expected);
+        #[cfg(feature = "async")]
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                decrypt_file_async(&src, &dst, &options).await.unwrap();
+                assert_eq!(fs::read(&dst).unwrap(), expected);
+            });
+        let file = [fixture.init_segment.clone(), input].concat();
+        let clear_init =
+            decrypt_common_encryption_init_bytes(&fixture.init_segment, &fixture.all_keys).unwrap();
+        assert_eq!(
+            decrypt_common_encryption_file_bytes(&file, &fixture.all_keys).unwrap(),
+            [clear_init, expected].concat()
+        );
+    }
 }

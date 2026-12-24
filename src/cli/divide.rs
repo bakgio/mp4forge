@@ -2587,7 +2587,7 @@ fn collect_fragmented_probe_warnings(
     for track in &summary.tracks {
         let track_id = track.summary.track_id;
         let mut average_duration_changes = 0usize;
-        let mut previous_average = None::<(u32, u32)>;
+        let mut previous_average = None::<(u64, u32)>;
         let mut average_duration_min = None::<f64>;
         let mut average_duration_max = None::<f64>;
         let mut empty_segments = 0usize;
@@ -2619,7 +2619,7 @@ fn collect_fragmented_probe_warnings(
                 let average_duration_seconds = if track.summary.timescale == 0 {
                     0.0
                 } else {
-                    f64::from(segment.duration)
+                    segment.duration as f64
                         / f64::from(segment.sample_count)
                         / f64::from(track.summary.timescale)
                 };
@@ -2654,7 +2654,7 @@ fn collect_fragmented_probe_warnings(
             previous_end_decode_time = Some(
                 segment
                     .base_media_decode_time
-                    .saturating_add(u64::from(segment.duration)),
+                    .saturating_add(segment.duration),
             );
         }
 

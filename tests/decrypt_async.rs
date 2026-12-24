@@ -283,7 +283,7 @@ async fn assert_retained_fragmented_fixture_decrypts_async(
     temp_prefix: &str,
 ) {
     let output_path = write_temp_file(temp_prefix, &[]);
-    let expected = fs::read(&fixture.clear_segment_path).unwrap();
+    let expected = fixture.expected_segment();
     let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
     let options = options_with_keys(&fixture.keys).with_fragments_info_bytes(fragments_info);
 
@@ -300,7 +300,7 @@ async fn assert_retained_fragmented_fixture_decrypts_async_with_progress(
     temp_prefix: &str,
 ) {
     let output_path = write_temp_file(temp_prefix, &[]);
-    let expected = fs::read(&fixture.clear_segment_path).unwrap();
+    let expected = fixture.expected_segment();
     let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
     let options = options_with_keys(&fixture.keys).with_fragments_info_bytes(fragments_info);
     let mut progress = Vec::new();
@@ -711,4 +711,20 @@ fn expected_file_fragment_progress_phases() -> Vec<DecryptProgressPhase> {
         DecryptProgressPhase::FinalizeOutput,
         DecryptProgressPhase::FinalizeOutput,
     ]
+}
+
+#[tokio::test]
+async fn failed_decrypt_preserves_existing_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.m4s");
+    let output = dir.path().join("output.m4s");
+    fs::write(&input, build_decrypt_rewrite_fixture().media_segment).unwrap();
+    fs::write(&output, b"keep me").unwrap();
+    assert!(
+        decrypt_file_async(&input, &output, &DecryptOptions::new())
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"keep me");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }

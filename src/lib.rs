@@ -73,6 +73,7 @@ pub mod header;
 #[cfg_attr(docsrs, doc(cfg(feature = "mux")))]
 pub mod mux;
 /// File-summary helpers built on the extraction and box layers.
+mod pending_output;
 pub mod probe;
 #[cfg(any(feature = "decrypt", feature = "mux"))]
 pub(crate) mod queue;

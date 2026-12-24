@@ -16,8 +16,10 @@ use crate::boxes::etsi_ts_102_366::Dac3;
 use crate::boxes::iso14496_12::{
     AVCDecoderConfiguration, AudioSampleEntry, Btrt, Clap, Co64, CoLL, Colr, Ctts, Elng,
     EventMessageSampleEntry, Fiel, GenericMediaSampleEntry, HEVCDecoderConfiguration, Mvhd, Pasp,
-    SmDm, Stco, Stsc, Stsz, Stts, TextSubtitleSampleEntry, Tfdt, Tfhd, Tkhd, Trun,
-    VisualSampleEntry, XMLSubtitleSampleEntry,
+    SmDm, Stco, Stsc, Stsz, Stts, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
+    TFHD_DEFAULT_SAMPLE_SIZE_PRESENT, TRUN_SAMPLE_DURATION_PRESENT, TRUN_SAMPLE_SIZE_PRESENT,
+    TextSubtitleSampleEntry, Tfdt, Tfhd, Tkhd, Trex, Trun, VisualSampleEntry,
+    XMLSubtitleSampleEntry,
 };
 use crate::boxes::iso14496_12::{Frma, Hdlr, Schm};
 use crate::boxes::iso14496_14::Esds;
@@ -45,6 +47,8 @@ const CMVD: FourCc = FourCc::from_bytes(*b"cmvd");
 const ZLIB: FourCc = FourCc::from_bytes(*b"zlib");
 const MVHD: FourCc = FourCc::from_bytes(*b"mvhd");
 const TRAK: FourCc = FourCc::from_bytes(*b"trak");
+const MVEX: FourCc = FourCc::from_bytes(*b"mvex");
+const TREX: FourCc = FourCc::from_bytes(*b"trex");
 const MOOF: FourCc = FourCc::from_bytes(*b"moof");
 const MDAT: FourCc = FourCc::from_bytes(*b"mdat");
 const TKHD: FourCc = FourCc::from_bytes(*b"tkhd");
@@ -1104,16 +1108,16 @@ pub struct SegmentInfo {
     pub moof_offset: u64,
     /// Base media decode time from `tfdt`.
     pub base_media_decode_time: u64,
-    /// Default sample duration from `tfhd`.
+    /// Effective sample duration default from `tfhd` or `trex`.
     pub default_sample_duration: u32,
-    /// Number of samples described by `trun`.
+    /// Number of samples across all runs in this track fragment.
     pub sample_count: u32,
     /// Segment duration in the track timescale.
-    pub duration: u32,
-    /// Minimum composition-time offset observed across the run.
-    pub composition_time_offset: i32,
+    pub duration: u64,
+    /// Minimum composition-time offset observed across all runs.
+    pub composition_time_offset: i64,
     /// Total sample payload size in bytes.
-    pub size: u32,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1276,6 +1280,7 @@ where
 
     let mut summary = CodecDetailedProbeInfo::default();
     let mut mdat_appeared = false;
+    let mut defaults = BTreeMap::new();
 
     for info in infos {
         match info.box_type() {
@@ -1298,8 +1303,16 @@ where
                     .tracks
                     .push(probe_trak_codec_detailed(reader, &info, options)?);
             }
+            TREX => {
+                let trex = read_payload_as::<_, Trex>(reader, &info)?;
+                defaults.insert(trex.track_id, trex);
+            }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof(reader, &info)?);
+                summary.segments.extend(
+                    probe_moof(reader, &info, &defaults)?
+                        .into_iter()
+                        .map(|parsed| parsed.summary),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
@@ -1757,6 +1770,7 @@ where
 
     let mut summary = CodecDetailedProbeInfo::default();
     let mut mdat_appeared = false;
+    let mut defaults = BTreeMap::new();
 
     for info in infos {
         match info.box_type() {
@@ -1781,8 +1795,17 @@ where
                     .tracks
                     .push(probe_trak_codec_detailed_async(reader, info, options).await?);
             }
+            TREX => {
+                let trex = read_payload_as_async::<_, Trex>(reader, info).await?;
+                defaults.insert(trex.track_id, trex);
+            }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof_async(reader, info).await?);
+                summary.segments.extend(
+                    probe_moof_async(reader, info, &defaults)
+                        .await?
+                        .into_iter()
+                        .map(|parsed| parsed.summary),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
@@ -1840,6 +1863,7 @@ where
 
     let mut summary = MediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
+    let mut defaults = BTreeMap::new();
 
     for info in infos {
         match info.box_type() {
@@ -1862,8 +1886,16 @@ where
                     .tracks
                     .push(probe_trak_media_characteristics(reader, &info, options)?);
             }
+            TREX => {
+                let trex = read_payload_as::<_, Trex>(reader, &info)?;
+                defaults.insert(trex.track_id, trex);
+            }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof(reader, &info)?);
+                summary.segments.extend(
+                    probe_moof(reader, &info, &defaults)?
+                        .into_iter()
+                        .map(|parsed| parsed.summary),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
@@ -1891,6 +1923,7 @@ where
 
     let mut summary = MediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
+    let mut defaults = BTreeMap::new();
 
     for info in infos {
         match info.box_type() {
@@ -1915,8 +1948,17 @@ where
                     .tracks
                     .push(probe_trak_media_characteristics_async(reader, info, options).await?);
             }
+            TREX => {
+                let trex = read_payload_as_async::<_, Trex>(reader, info).await?;
+                defaults.insert(trex.track_id, trex);
+            }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof_async(reader, info).await?);
+                summary.segments.extend(
+                    probe_moof_async(reader, info, &defaults)
+                        .await?
+                        .into_iter()
+                        .map(|parsed| parsed.summary),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
@@ -1966,6 +2008,7 @@ where
 
     let mut summary = ExtendedMediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
+    let mut defaults = BTreeMap::new();
 
     for info in infos {
         match info.box_type() {
@@ -1990,8 +2033,16 @@ where
                         reader, &info, options,
                     )?);
             }
+            TREX => {
+                let trex = read_payload_as::<_, Trex>(reader, &info)?;
+                defaults.insert(trex.track_id, trex);
+            }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof(reader, &info)?);
+                summary.segments.extend(
+                    probe_moof(reader, &info, &defaults)?
+                        .into_iter()
+                        .map(|parsed| parsed.summary),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
@@ -2019,6 +2070,7 @@ where
 
     let mut summary = ExtendedMediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
+    let mut defaults = BTreeMap::new();
 
     for info in infos {
         match info.box_type() {
@@ -2043,8 +2095,17 @@ where
                     probe_trak_extended_media_characteristics_async(reader, info, options).await?,
                 );
             }
+            TREX => {
+                let trex = read_payload_as_async::<_, Trex>(reader, info).await?;
+                defaults.insert(trex.track_id, trex);
+            }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof_async(reader, info).await?);
+                summary.segments.extend(
+                    probe_moof_async(reader, info, &defaults)
+                        .await?
+                        .into_iter()
+                        .map(|parsed| parsed.summary),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
@@ -2081,40 +2142,50 @@ pub(crate) fn fragmented_track_warning_diagnostics<R>(
 where
     R: Read + Seek,
 {
-    let infos = extract_boxes(reader, None, &[BoxPath::from([MOOF])])?;
+    let infos = extract_boxes(
+        reader,
+        None,
+        &[BoxPath::from([MOOV, MVEX, TREX]), BoxPath::from([MOOF])],
+    )?;
     let mut diagnostics = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
 
     for info in infos {
-        let parsed = probe_moof_parsed(reader, &info)?;
-        let entry = diagnostics
-            .entry(parsed.summary.track_id)
-            .or_insert_with(FragmentedTrackWarningDiagnostics::default);
-        entry.zero_duration_sample_count += u64::from(parsed.zero_duration_sample_count);
+        if info.box_type() == TREX {
+            let trex = read_payload_as::<_, Trex>(reader, &info)?;
+            defaults.insert(trex.track_id, trex);
+            continue;
+        }
+        for parsed in probe_moof(reader, &info, &defaults)? {
+            let entry = diagnostics
+                .entry(parsed.summary.track_id)
+                .or_insert_with(FragmentedTrackWarningDiagnostics::default);
+            entry.zero_duration_sample_count += u64::from(parsed.zero_duration_sample_count);
 
-        for sample_duration in parsed.sample_durations {
-            if sample_duration == 0 {
-                continue;
-            }
+            for sample_duration in parsed.sample_durations {
+                if sample_duration == 0 {
+                    continue;
+                }
 
-            if let Some(previous_duration) = entry.last_non_zero_sample_duration
-                && previous_duration != sample_duration
-            {
-                entry.sample_duration_change_count += 1;
+                if let Some(previous_duration) = entry.last_non_zero_sample_duration
+                    && previous_duration != sample_duration
+                {
+                    entry.sample_duration_change_count += 1;
+                }
+                entry.last_non_zero_sample_duration = Some(sample_duration);
+                entry.min_non_zero_sample_duration = Some(
+                    entry
+                        .min_non_zero_sample_duration
+                        .map_or(sample_duration, |value| value.min(sample_duration)),
+                );
+                entry.max_non_zero_sample_duration = Some(
+                    entry
+                        .max_non_zero_sample_duration
+                        .map_or(sample_duration, |value| value.max(sample_duration)),
+                );
             }
-            entry.last_non_zero_sample_duration = Some(sample_duration);
-            entry.min_non_zero_sample_duration = Some(
-                entry
-                    .min_non_zero_sample_duration
-                    .map_or(sample_duration, |value| value.min(sample_duration)),
-            );
-            entry.max_non_zero_sample_duration = Some(
-                entry
-                    .max_non_zero_sample_duration
-                    .map_or(sample_duration, |value| value.max(sample_duration)),
-            );
         }
     }
-
     Ok(diagnostics)
 }
 
@@ -2698,19 +2769,20 @@ pub fn max_sample_bitrate(samples: &[SampleInfo], timescale: u32, window_time_de
 
 /// Returns the average bitrate implied by `segments` for `track_id`.
 pub fn average_segment_bitrate(segments: &[SegmentInfo], track_id: u32, timescale: u32) -> u64 {
-    let mut total_size = 0_u64;
-    let mut total_duration = 0_u64;
+    let mut total_size = 0_u128;
+    let mut total_duration = 0_u128;
     for segment in segments {
         if segment.track_id == track_id {
-            total_size += u64::from(segment.size);
-            total_duration += u64::from(segment.duration);
+            total_size += u128::from(segment.size);
+            total_duration += u128::from(segment.duration);
         }
     }
     if total_duration == 0 {
         return 0;
     }
 
-    8 * total_size * u64::from(timescale) / total_duration
+    u64::try_from(total_size.saturating_mul(8 * u128::from(timescale)) / total_duration)
+        .unwrap_or(u64::MAX)
 }
 
 /// Returns the maximum per-segment bitrate implied by `segments` for `track_id`.
@@ -2719,8 +2791,8 @@ pub fn max_segment_bitrate(segments: &[SegmentInfo], track_id: u32, timescale: u
     for segment in segments {
         if segment.track_id == track_id && segment.duration != 0 {
             let bitrate =
-                8 * u64::from(segment.size) * u64::from(timescale) / u64::from(segment.duration);
-            max_bitrate = max_bitrate.max(bitrate);
+                8 * u128::from(segment.size) * u128::from(timescale) / u128::from(segment.duration);
+            max_bitrate = max_bitrate.max(u64::try_from(bitrate).unwrap_or(u64::MAX));
         }
     }
     max_bitrate
@@ -2769,6 +2841,7 @@ fn root_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDAT]),
     ];
     if options.include_segments {
+        paths.push(BoxPath::from([MOOV, MVEX, TREX]));
         paths.push(BoxPath::from([MOOF]));
     }
     paths
@@ -3981,145 +4054,133 @@ fn decode_language(language: [u8; 3]) -> String {
         .collect()
 }
 
-fn probe_moof<R>(reader: &mut R, parent: &BoxInfo) -> Result<SegmentInfo, ProbeError>
-where
-    R: Read + Seek,
-{
-    Ok(probe_moof_parsed(reader, parent)?.summary)
+fn track_fragment_paths() -> [BoxPath; 3] {
+    [
+        BoxPath::from([TFHD]),
+        BoxPath::from([TFDT]),
+        BoxPath::from([TRUN]),
+    ]
+}
+
+fn probe_moof<R: Read + Seek>(
+    reader: &mut R,
+    parent: &BoxInfo,
+    defaults: &BTreeMap<u32, Trex>,
+) -> Result<Vec<ParsedMoofSegment>, ProbeError> {
+    let trafs = extract_boxes(reader, Some(parent), &[BoxPath::from([TRAF])])?;
+    let mut segments = Vec::with_capacity(trafs.len());
+    for traf in trafs {
+        let boxes = extract_boxes_with_payload(reader, Some(&traf), &track_fragment_paths())?;
+        segments.push(parse_track_fragment(boxes, parent.offset(), defaults)?);
+    }
+    Ok(segments)
 }
 
 #[cfg(feature = "async")]
-async fn probe_moof_async<R>(reader: &mut R, parent: BoxInfo) -> Result<SegmentInfo, ProbeError>
-where
-    R: AsyncReadSeek,
-{
-    let boxes = extract_boxes_with_payload_async(
-        reader,
-        Some(&parent),
-        &[
-            BoxPath::from([TRAF, TFHD]),
-            BoxPath::from([TRAF, TFDT]),
-            BoxPath::from([TRAF, TRUN]),
-        ],
-    )
-    .await?;
-    Ok(parse_moof_segment(boxes, parent.offset())?.summary)
+async fn probe_moof_async<R: AsyncReadSeek>(
+    reader: &mut R,
+    parent: BoxInfo,
+    defaults: &BTreeMap<u32, Trex>,
+) -> Result<Vec<ParsedMoofSegment>, ProbeError> {
+    let trafs = extract_boxes_async(reader, Some(&parent), &[BoxPath::from([TRAF])]).await?;
+    let mut segments = Vec::with_capacity(trafs.len());
+    for traf in trafs {
+        let boxes =
+            extract_boxes_with_payload_async(reader, Some(&traf), &track_fragment_paths()).await?;
+        segments.push(parse_track_fragment(boxes, parent.offset(), defaults)?);
+    }
+    Ok(segments)
 }
 
-fn probe_moof_parsed<R>(reader: &mut R, parent: &BoxInfo) -> Result<ParsedMoofSegment, ProbeError>
-where
-    R: Read + Seek,
-{
-    let boxes = extract_boxes_with_payload(
-        reader,
-        Some(parent),
-        &[
-            BoxPath::from([TRAF, TFHD]),
-            BoxPath::from([TRAF, TFDT]),
-            BoxPath::from([TRAF, TRUN]),
-        ],
-    )?;
-    parse_moof_segment(boxes, parent.offset())
-}
-
-fn parse_moof_segment(
+fn parse_track_fragment(
     boxes: Vec<ExtractedBox>,
     moof_offset: u64,
+    defaults: &BTreeMap<u32, Trex>,
 ) -> Result<ParsedMoofSegment, ProbeError> {
-    let mut tfhd = None;
-    let mut tfdt = None;
-    let mut trun = None;
-    for extracted in boxes {
-        match extracted.info.box_type() {
-            TFHD => tfhd = Some(downcast_clone::<Tfhd>(&extracted)?),
-            TFDT => tfdt = Some(downcast_clone::<Tfdt>(&extracted)?),
-            TRUN => trun = Some(downcast_clone::<Trun>(&extracted)?),
-            _ => {}
-        }
-    }
-
-    let tfhd = tfhd.ok_or(ProbeError::MissingRequiredBox("tfhd"))?;
-    let mut parsed = ParsedMoofSegment {
-        summary: SegmentInfo {
-            track_id: tfhd.track_id,
-            moof_offset,
-            default_sample_duration: tfhd.default_sample_duration,
-            ..SegmentInfo::default()
-        },
-        ..ParsedMoofSegment::default()
+    let header = boxes
+        .iter()
+        .find(|b| b.info.box_type() == TFHD)
+        .ok_or(ProbeError::MissingRequiredBox("tfhd"))?;
+    let tfhd = downcast_clone::<Tfhd>(header)?;
+    let trex = defaults.get(&tfhd.track_id);
+    let default_sample_duration = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_DURATION_PRESENT != 0 {
+        tfhd.default_sample_duration
+    } else {
+        trex.map_or(0, |t| t.default_sample_duration)
     };
-
-    if let Some(tfdt) = tfdt.as_ref() {
-        parsed.summary.base_media_decode_time = tfdt.base_media_decode_time();
-    }
-
-    if let Some(trun) = trun.as_ref() {
-        parsed.summary.sample_count = trun.sample_count;
-
-        if trun.flags() & crate::boxes::iso14496_12::TRUN_SAMPLE_DURATION_PRESENT != 0 {
-            parsed.sample_durations = trun
-                .entries
-                .iter()
-                .map(|entry| entry.sample_duration)
-                .collect();
-            parsed.summary.duration = trun
-                .entries
-                .iter()
-                .map(|entry| entry.sample_duration)
-                .sum::<u32>();
-            parsed.zero_duration_sample_count = parsed
-                .sample_durations
-                .iter()
-                .filter(|sample_duration| **sample_duration == 0)
-                .count()
-                .try_into()
-                .map_err(|_| ProbeError::NumericOverflow {
-                    field_name: "segment zero-duration sample count",
-                })?;
-        } else {
-            parsed.sample_durations =
-                vec![tfhd.default_sample_duration; parsed.summary.sample_count as usize];
-            parsed.summary.duration = tfhd
-                .default_sample_duration
-                .saturating_mul(parsed.summary.sample_count);
-            if tfhd.default_sample_duration == 0 {
-                parsed.zero_duration_sample_count = parsed.summary.sample_count;
+    let default_size = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_SIZE_PRESENT != 0 {
+        tfhd.default_sample_size
+    } else {
+        trex.map_or(0, |t| t.default_sample_size)
+    };
+    let mut parsed = ParsedMoofSegment::default();
+    let summary = &mut parsed.summary;
+    summary.moof_offset = moof_offset;
+    summary.track_id = tfhd.track_id;
+    summary.default_sample_duration = default_sample_duration;
+    let mut earliest = None::<i128>;
+    for extracted in boxes {
+        if extracted.info.box_type() == TFDT {
+            summary.base_media_decode_time =
+                downcast_clone::<Tfdt>(&extracted)?.base_media_decode_time();
+            continue;
+        }
+        if extracted.info.box_type() != TRUN {
+            continue;
+        }
+        let run = extracted
+            .payload
+            .as_ref()
+            .as_any()
+            .downcast_ref::<Trun>()
+            .ok_or(ProbeError::UnexpectedPayloadType { box_type: TRUN })?;
+        // A checked u32 total bounds the sum of any u32 sample sizes or durations to u64.
+        summary.sample_count = summary.sample_count.checked_add(run.sample_count).ok_or(
+            ProbeError::NumericOverflow {
+                field_name: "segment sample count",
+            },
+        )?;
+        // A run with no per-sample fields has a count but no decoded entries.
+        if run.entries.is_empty() && run.sample_count != 0 {
+            let start = i128::from(summary.duration);
+            earliest = Some(earliest.map_or(start, |prev| prev.min(start)));
+            summary.duration += u64::from(default_sample_duration) * u64::from(run.sample_count);
+            summary.size += u64::from(default_size) * u64::from(run.sample_count);
+            if default_sample_duration == 0 {
+                parsed.zero_duration_sample_count += run.sample_count;
+            } else if parsed.sample_durations.last() != Some(&default_sample_duration) {
+                parsed.sample_durations.push(default_sample_duration);
+            }
+            continue;
+        }
+        let has_duration = run.flags() & TRUN_SAMPLE_DURATION_PRESENT != 0;
+        let has_size = run.flags() & TRUN_SAMPLE_SIZE_PRESENT != 0;
+        for (index, entry) in run.entries.iter().enumerate() {
+            let offset = i128::from(summary.duration)
+                + i128::from(run.sample_composition_time_offset(index));
+            earliest = Some(earliest.map_or(offset, |prev| prev.min(offset)));
+            let duration = if has_duration {
+                entry.sample_duration
+            } else {
+                default_sample_duration
+            };
+            summary.duration += u64::from(duration);
+            summary.size += u64::from(if has_size {
+                entry.sample_size
+            } else {
+                default_size
+            });
+            if duration == 0 {
+                parsed.zero_duration_sample_count += 1;
+            } else if parsed.sample_durations.last() != Some(&duration) {
+                parsed.sample_durations.push(duration);
             }
         }
-
-        if trun.flags() & crate::boxes::iso14496_12::TRUN_SAMPLE_SIZE_PRESENT != 0 {
-            parsed.summary.size = trun
-                .entries
-                .iter()
-                .map(|entry| entry.sample_size)
-                .sum::<u32>();
-        } else {
-            parsed.summary.size = tfhd
-                .default_sample_size
-                .saturating_mul(parsed.summary.sample_count);
-        }
-
-        let mut duration = 0_u32;
-        let mut min_offset = None;
-        for (index, entry) in trun.entries.iter().enumerate() {
-            let offset = i64::from(duration) + trun.sample_composition_time_offset(index);
-            min_offset = Some(min_offset.map_or(offset, |current: i64| current.min(offset)));
-            duration = duration.saturating_add(
-                if trun.flags() & crate::boxes::iso14496_12::TRUN_SAMPLE_DURATION_PRESENT != 0 {
-                    entry.sample_duration
-                } else {
-                    tfhd.default_sample_duration
-                },
-            );
-        }
-        if let Some(offset) = min_offset {
-            parsed.summary.composition_time_offset =
-                offset.try_into().map_err(|_| ProbeError::NumericOverflow {
-                    field_name: "segment composition time offset",
-                })?;
-        }
     }
-
+    summary.composition_time_offset =
+        i64::try_from(earliest.unwrap_or_default()).map_err(|_| ProbeError::NumericOverflow {
+            field_name: "segment composition time offset",
+        })?;
     Ok(parsed)
 }
 
