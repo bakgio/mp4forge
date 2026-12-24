@@ -1177,31 +1177,6 @@ fn build_eac3_btrt(samples: &[StagedSample], sample_rate: u32) -> Result<Btrt, M
     })
 }
 
-#[cfg(test)]
-#[allow(clippy::items_after_test_module)]
-mod tests {
-    use super::{Eac3DecoderConfig, eac3_dec3_reserved_bytes};
-
-    #[test]
-    fn eac3_dec3_reserved_bytes_omit_trailing_zero_complexity_byte() {
-        let config = Eac3DecoderConfig {
-            sample_rate: 48_000,
-            channel_count: 2,
-            fscod: 0,
-            bsid: 16,
-            bsmod: 0,
-            acmod: 2,
-            lfe_on: 0,
-            num_dep_sub: 0,
-            chan_loc: 0,
-            atmos_ec3_ext: 1,
-            complexity_index_type: 0,
-        };
-
-        assert_eq!(eac3_dec3_reserved_bytes(&config), vec![1]);
-    }
-}
-
 const fn ac3_sample_rate(fscod: u8) -> Option<u32> {
     match fscod {
         0 => Some(48_000),
@@ -1321,3 +1296,7 @@ fn eac3_num_blocks(numblkscod: u8) -> Result<u8, MuxError> {
         }),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/mux/demux/eac3.rs"]
+mod tests;
