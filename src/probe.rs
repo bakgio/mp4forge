@@ -2710,7 +2710,7 @@ where
     Ok(indices)
 }
 
-fn bitrate_from_totals(size: u128, duration: u128, timescale: u32) -> u64 {
+pub(crate) fn bitrate_from_totals(size: u128, duration: u128, timescale: u32) -> u64 {
     if duration == 0 {
         return 0;
     }
@@ -3136,7 +3136,13 @@ where
 {
     let paths = track_probe_box_paths(options);
     let boxes = extract_boxes_with_payload(reader, Some(parent), &paths)?;
-    parse_trak_rich_details(boxes, options)
+    let compact = if options.expand_samples && !boxes.iter().any(|b| b.info.box_type() == STSZ) {
+        let path = BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"stz2")]);
+        crate::extract::extract_box_payload_bytes(reader, Some(parent), path)?
+    } else {
+        Vec::new()
+    };
+    parse_trak_rich_details(boxes, options, &compact)
 }
 
 #[cfg(feature = "async")]
@@ -3150,12 +3156,19 @@ where
 {
     let paths = track_probe_box_paths(options);
     let boxes = extract_boxes_with_payload_async(reader, Some(&parent), &paths).await?;
-    parse_trak_rich_details(boxes, options)
+    let compact = if options.expand_samples && !boxes.iter().any(|b| b.info.box_type() == STSZ) {
+        let path = BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"stz2")]);
+        crate::extract::extract_box_payload_bytes_async(reader, Some(&parent), path).await?
+    } else {
+        Vec::new()
+    };
+    parse_trak_rich_details(boxes, options, &compact)
 }
 
 fn parse_trak_rich_details(
     boxes: Vec<ExtractedBox>,
     options: ProbeOptions,
+    compact: &[Vec<u8>],
 ) -> Result<ParsedRichTrackInfo, ProbeError> {
     let mut track = DetailedTrackInfo::default();
     let mut tkhd = None;
@@ -3696,6 +3709,25 @@ fn parse_trak_rich_details(
                             })?;
                 }
             }
+        } else if let [payload] = compact {
+            let sizes = crate::sample_size::decode_compact_sizes(payload)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+            if sizes.len() != track.summary.samples.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stz2 and stts sample counts differ",
+                )
+                .into());
+            }
+            for (sample, size) in track.summary.samples.iter_mut().zip(sizes) {
+                sample.size = size;
+            }
+        } else if !compact.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "multiple stz2 sample size tables",
+            )
+            .into());
         }
     }
     let codec_details = build_track_codec_details(

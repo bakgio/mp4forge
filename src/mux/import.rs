@@ -5709,7 +5709,11 @@ where
             trak_info,
             BoxPath::from([MDIA, MINF, STBL, STSZ]),
         )?;
-        let stz2_boxes = extract_box_bytes(reader, Some(&stbl_info), BoxPath::from([STZ2]))?;
+        let stz2_boxes = crate::extract::extract_box_payload_bytes(
+            reader,
+            Some(&stbl_info),
+            BoxPath::from([STZ2]),
+        )?;
         let sample_sizes = initial_sample_sizes(path, tkhd.track_id, stsz, &stz2_boxes)?;
         (
             Some(extract_required_single_as_sync::<_, Stts>(
@@ -5889,8 +5893,12 @@ where
             BoxPath::from([MDIA, MINF, STBL, STSZ]),
         )
         .await?;
-        let stz2_boxes =
-            extract_box_bytes_async(reader, Some(&stbl_info), BoxPath::from([STZ2])).await?;
+        let stz2_boxes = crate::extract::extract_box_payload_bytes_async(
+            reader,
+            Some(&stbl_info),
+            BoxPath::from([STZ2]),
+        )
+        .await?;
         let sample_sizes = initial_sample_sizes(path, tkhd.track_id, stsz, &stz2_boxes)?;
         (
             Some(
@@ -7789,29 +7797,29 @@ fn preserved_flat_edts_has_material_timing(
     let [elst] = elst_boxes.as_slice() else {
         return true;
     };
-    preserved_flat_elst_has_material_timing(
-        elst,
-        imported_track
-            .mux_policy
-            .header_policy()
-            .and_then(|policy| policy.source_media_duration),
-    )
-}
-
-fn preserved_flat_elst_has_material_timing(
-    elst: &Elst,
-    source_media_duration: Option<u64>,
-) -> bool {
     if elst.entry_count == 1 && elst.segment_duration(0) == 0 {
         return false;
     }
-    !preserved_flat_elst_is_identity(elst, source_media_duration)
+    let Some(policy) = imported_track.mux_policy.header_policy() else {
+        return true;
+    };
+    let (Some(media_duration), Some(movie_scale)) =
+        (policy.source_media_duration, policy.source_movie_timescale)
+    else {
+        return true;
+    };
+    !preserved_flat_elst_is_identity(elst, media_duration, imported_track.timescale, movie_scale)
 }
 
-fn preserved_flat_elst_is_identity(elst: &Elst, source_media_duration: Option<u64>) -> bool {
-    let Some(source_media_duration) = source_media_duration else {
+fn preserved_flat_elst_is_identity(
+    elst: &Elst,
+    media_duration: u64,
+    media_scale: u32,
+    movie_scale: u32,
+) -> bool {
+    if media_scale == 0 || movie_scale == 0 {
         return false;
-    };
+    }
     let Ok(entry_count) = usize::try_from(elst.entry_count) else {
         return false;
     };
@@ -7828,7 +7836,8 @@ fn preserved_flat_elst_is_identity(elst: &Elst, source_media_duration: Option<u6
         }
         if media_time != 0
             || elst.entries[index].media_rate_integer != 1
-            || segment_duration != source_media_duration
+            || u128::from(segment_duration) * u128::from(media_scale)
+                != u128::from(media_duration) * u128::from(movie_scale)
         {
             return false;
         }
@@ -16109,7 +16118,12 @@ fn initial_sample_sizes(
 ) -> Result<Vec<u32>, MuxError> {
     match (stsz, compact) {
         (Some(stsz), []) => expand_sample_sizes(&stsz, path, track_id),
-        (None, [bytes]) => parse_compact_sample_sizes(bytes, path, track_id),
+        (None, [bytes]) => crate::sample_size::decode_compact_sizes(bytes).map_err(|message| {
+            MuxError::UnsupportedTrackImport {
+                spec: path.display().to_string(),
+                message: format!("track {track_id} {message}"),
+            }
+        }),
         (stsz, compact) => Err(MuxError::UnsupportedTrackImport {
             spec: path.display().to_string(),
             message: match (stsz, compact.len()) {
@@ -16149,153 +16163,6 @@ fn expand_sample_sizes(stsz: &Stsz, path: &Path, track_id: u32) -> Result<Vec<u3
             })
         })
         .collect()
-}
-
-fn parse_compact_sample_sizes(
-    stz2_bytes: &[u8],
-    path: &Path,
-    track_id: u32,
-) -> Result<Vec<u32>, MuxError> {
-    let payload = compact_sample_size_payload(stz2_bytes, path, track_id)?;
-    if payload.len() < 12 {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has a truncated stz2 sample size table"),
-        });
-    }
-    if payload[0] != 0 {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!(
-                "track {track_id} uses unsupported stz2 version {}",
-                payload[0]
-            ),
-        });
-    }
-    let field_size = payload[7];
-    let sample_count = usize::try_from(u32::from_be_bytes([
-        payload[8],
-        payload[9],
-        payload[10],
-        payload[11],
-    ]))
-    .map_err(|_| MuxError::LayoutOverflow("compact sample size count"))?;
-    let data = &payload[12..];
-    let expected_data_len = compact_sample_size_data_len(field_size, sample_count, path, track_id)?;
-    if data.len() != expected_data_len {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!(
-                "track {track_id} has stz2 sample_count {sample_count} with {} size bytes",
-                data.len()
-            ),
-        });
-    }
-
-    let mut sample_sizes = Vec::with_capacity(sample_count);
-    match field_size {
-        4 => {
-            for (index, byte) in data.iter().copied().enumerate() {
-                if sample_sizes.len() == sample_count {
-                    break;
-                }
-                sample_sizes.push(u32::from(byte >> 4));
-                if sample_sizes.len() != sample_count {
-                    sample_sizes.push(u32::from(byte & 0x0F));
-                } else if byte & 0x0F != 0 {
-                    return Err(MuxError::UnsupportedTrackImport {
-                        spec: path.display().to_string(),
-                        message: format!(
-                            "track {track_id} has a non-zero unused stz2 nibble at byte {index}"
-                        ),
-                    });
-                }
-            }
-        }
-        8 => sample_sizes.extend(data.iter().map(|size| u32::from(*size))),
-        16 => {
-            for bytes in data.chunks_exact(2) {
-                sample_sizes.push(u32::from(u16::from_be_bytes([bytes[0], bytes[1]])));
-            }
-        }
-        _ => unreachable!(),
-    }
-    Ok(sample_sizes)
-}
-
-fn compact_sample_size_payload<'a>(
-    stz2_bytes: &'a [u8],
-    path: &Path,
-    track_id: u32,
-) -> Result<&'a [u8], MuxError> {
-    if stz2_bytes.len() < 8 {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has a truncated stz2 box header"),
-        });
-    }
-    let box_size = u32::from_be_bytes([stz2_bytes[0], stz2_bytes[1], stz2_bytes[2], stz2_bytes[3]]);
-    if stz2_bytes[4..8] != *b"stz2" {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has a malformed stz2 sample size table"),
-        });
-    }
-    let (declared_size, payload_offset) = if box_size == 1 {
-        if stz2_bytes.len() < 16 {
-            return Err(MuxError::UnsupportedTrackImport {
-                spec: path.display().to_string(),
-                message: format!("track {track_id} has a truncated largesize stz2 header"),
-            });
-        }
-        (
-            u64::from_be_bytes([
-                stz2_bytes[8],
-                stz2_bytes[9],
-                stz2_bytes[10],
-                stz2_bytes[11],
-                stz2_bytes[12],
-                stz2_bytes[13],
-                stz2_bytes[14],
-                stz2_bytes[15],
-            ]),
-            16,
-        )
-    } else {
-        (u64::from(box_size), 8)
-    };
-    if declared_size != u64::try_from(stz2_bytes.len()).unwrap_or(u64::MAX) {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has an inconsistent stz2 box size"),
-        });
-    }
-    if declared_size < u64::try_from(payload_offset).unwrap_or(u64::MAX) {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has an invalid stz2 box size"),
-        });
-    }
-    Ok(&stz2_bytes[payload_offset..])
-}
-
-fn compact_sample_size_data_len(
-    field_size: u8,
-    sample_count: usize,
-    path: &Path,
-    track_id: u32,
-) -> Result<usize, MuxError> {
-    match field_size {
-        4 => Ok(sample_count.div_ceil(2)),
-        8 => Ok(sample_count),
-        16 => sample_count
-            .checked_mul(2)
-            .ok_or(MuxError::LayoutOverflow("compact sample size payload")),
-        _ => Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} uses unsupported stz2 field size {field_size}"),
-        }),
-    }
 }
 
 fn expand_sample_durations(

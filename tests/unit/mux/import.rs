@@ -788,9 +788,8 @@ fn preserved_flat_elst_has_material_timing_drops_identity_multi_entry_edit_list(
         },
     ];
 
-    assert!(!super::preserved_flat_elst_has_material_timing(
-        &elst,
-        Some(24_978)
+    assert!(super::preserved_flat_elst_is_identity(
+        &elst, 24_978, 48_000, 48_000
     ));
 }
 
@@ -813,9 +812,8 @@ fn preserved_flat_elst_has_material_timing_keeps_leading_empty_offset() {
         },
     ];
 
-    assert!(super::preserved_flat_elst_has_material_timing(
-        &elst,
-        Some(20)
+    assert!(!super::preserved_flat_elst_is_identity(
+        &elst, 20, 1_000, 1_000
     ));
 }
 

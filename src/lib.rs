@@ -79,6 +79,7 @@ pub mod probe;
 pub(crate) mod queue;
 /// Path-based typed payload rewrite helpers built on the writer layer.
 pub mod rewrite;
+mod sample_size;
 /// Fragmented top-level `sidx` analysis, planning, and rewrite helpers.
 pub mod sidx;
 /// Stable field-order string rendering for descriptor-backed boxes.

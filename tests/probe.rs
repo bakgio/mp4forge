@@ -171,6 +171,76 @@ fn probe_summarizes_movie_tracks_samples_and_codecs() {
 }
 
 #[test]
+fn compact_video_sizes_drive_bitrate_and_idr_scanning() {
+    let mut movie = build_movie_file();
+    let path = mp4forge::walk::BoxPath::from([
+        fourcc("moov"),
+        fourcc("trak"),
+        fourcc("mdia"),
+        fourcc("minf"),
+        fourcc("stbl"),
+        fourcc("stsz"),
+    ]);
+    let table = mp4forge::extract::extract_box(&mut Cursor::new(&movie), None, path).unwrap()[0];
+    let compact = encode_raw_box(
+        fourcc("stz2"),
+        &[0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3, 0x55, 0x50],
+    );
+    let padding = encode_raw_box(fourcc("free"), &[0; 2]);
+    let start = table.offset() as usize;
+    movie[start..start + table.size() as usize].copy_from_slice(&[compact, padding].concat());
+
+    let info = probe_bytes(&movie).unwrap();
+    let video = &info.tracks[0];
+    assert_eq!(
+        video.samples.iter().map(|s| s.size).collect::<Vec<_>>(),
+        [5, 5, 5]
+    );
+    assert_eq!(
+        average_sample_bitrate(&video.samples, video.timescale),
+        3_515
+    );
+    assert_eq!(
+        find_idr_frames(&mut Cursor::new(&movie), video).unwrap(),
+        [0]
+    );
+    #[cfg(feature = "async")]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(
+            runtime
+                .block_on(probe_async(&mut Cursor::new(&movie)))
+                .unwrap(),
+            info
+        );
+    }
+}
+
+#[test]
+fn report_combines_initial_samples_and_fragments_for_the_same_track() {
+    use mp4forge::cli::probe::{build_media_characteristics_report, build_report};
+
+    let mut movie = build_movie_file();
+    movie.extend(build_fragment_moof_one(1));
+    movie.extend(encode_raw_box(fourcc("mdat"), &[0; 10]));
+    let report = build_report(&mut Cursor::new(&movie)).unwrap();
+    let video = &report.tracks[0];
+    // Three 5-byte samples precede two fragmented samples of 4 and 6 bytes.
+    assert_eq!(video.sample_num, Some(5));
+    assert_eq!(video.bitrate, Some(25 * 8 * 90_000 / (3_072 + 3_000)));
+    assert_eq!(video.max_bitrate, Some(15 * 8 * 90_000 / 3_072));
+    assert_eq!(video.idr_frame_num, None);
+    assert_eq!(report.tracks[1].sample_num, Some(2));
+    assert_eq!(report.tracks[1].bitrate, Some(7 * 8 * 48_000 / 2_048));
+
+    let detailed = build_media_characteristics_report(&mut Cursor::new(&movie)).unwrap();
+    assert_eq!(detailed.tracks[0].sample_num, video.sample_num);
+    assert_eq!(detailed.tracks[0].bitrate, video.bitrate);
+}
+
+#[test]
 fn probe_rejects_declared_root_box_past_input_without_large_allocation() {
     let mut file = include_bytes!("fixtures/av1_opus.mp4").to_vec();
     file[0] = file[10];
@@ -644,7 +714,7 @@ fn probe_and_probe_fra_summarize_fragment_runs() {
     assert_eq!(second.track_id, 7);
     assert_eq!(
         second.moof_offset,
-        24 + build_fragment_moof_one().len() as u64
+        24 + build_fragment_moof_one(7).len() as u64
     );
     assert_eq!(second.base_media_decode_time, 12_000);
     assert_eq!(second.default_sample_duration, 1_024);
@@ -684,7 +754,7 @@ fn probe_fragment_summary_stays_stable_when_prft_precedes_each_moof() {
     assert_eq!(second.track_id, 7);
     assert_eq!(
         second.moof_offset,
-        24 + prft_size + build_fragment_moof_one().len() as u64 + prft_size
+        24 + prft_size + build_fragment_moof_one(7).len() as u64 + prft_size
     );
     assert_eq!(second.base_media_decode_time, 12_000);
     assert_eq!(second.default_sample_duration, 1_024);
@@ -2253,7 +2323,7 @@ fn build_fragment_file() -> Vec<u8> {
         },
         &[],
     );
-    let moof_one = build_fragment_moof_one();
+    let moof_one = build_fragment_moof_one(7);
     let moof_two = build_fragment_moof_two();
     [ftyp, moof_one, moof_two].concat()
 }
@@ -2269,7 +2339,7 @@ fn build_fragment_file_with_prft() -> Vec<u8> {
     );
     let prft_one = build_prft_box_v0(7, 0x0000_0001_0203_0405, 9_000);
     let prft_two = build_prft_box_v0(7, 0x0000_0006_0708_090a, 12_000);
-    let moof_one = build_fragment_moof_one();
+    let moof_one = build_fragment_moof_one(7);
     let moof_two = build_fragment_moof_two();
     [ftyp, prft_one, moof_one, prft_two, moof_two].concat()
 }
@@ -2376,10 +2446,10 @@ async fn async_probe_keeps_track_boundaries_defaults_and_run_timeline() {
     );
 }
 
-fn build_fragment_moof_one() -> Vec<u8> {
+fn build_fragment_moof_one(track_id: u32) -> Vec<u8> {
     let tfhd = {
         let mut tfhd = Tfhd::default();
-        tfhd.track_id = 7;
+        tfhd.track_id = track_id;
         tfhd.default_sample_duration = 1_000;
         tfhd.default_sample_size = 9;
         tfhd.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT);

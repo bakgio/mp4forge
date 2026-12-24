@@ -280,7 +280,16 @@ fn probe_report_matches_library_summary_across_shared_fixtures() {
             assert_eq!(report_track.encrypted, summary_track.encrypted);
             assert_eq!(report_track.width, expected_track.width);
             assert_eq!(report_track.height, expected_track.height);
-            assert_eq!(report_track.sample_num, expected_track.sample_num);
+            let fragmented_count: usize = summary
+                .segments
+                .iter()
+                .filter(|s| s.track_id == summary_track.track_id)
+                .map(|s| s.sample_count as usize)
+                .sum();
+            assert_eq!(
+                report_track.sample_num,
+                some_if_nonzero(expected_track.sample_num.unwrap_or(0) + fragmented_count)
+            );
             assert_eq!(report_track.chunk_num, expected_track.chunk_num);
             assert_eq!(
                 report_track.bitrate,

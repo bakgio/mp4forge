@@ -7,9 +7,8 @@ use std::io::{self, Read, Seek, Write};
 
 use crate::probe::{
     DetailedTrackInfo, ProbeError, ProbeOptions, TrackCodec, TrackCodecDetails, TrackCodecFamily,
-    TrackMediaCharacteristics, average_sample_bitrate, average_segment_bitrate, find_idr_frames,
-    max_sample_bitrate, max_segment_bitrate, normalized_codec_family_name,
-    probe_codec_detailed_with_options, probe_detailed_with_options,
+    TrackMediaCharacteristics, bitrate_from_totals, find_idr_frames, max_sample_bitrate,
+    normalized_codec_family_name, probe_codec_detailed_with_options, probe_detailed_with_options,
     probe_media_characteristics_with_options, probe_with_options,
 };
 
@@ -138,11 +137,11 @@ pub struct ProbeTrackReport {
     pub width: Option<u16>,
     /// Display height for video tracks.
     pub height: Option<u16>,
-    /// Expanded sample count when present.
+    /// Total sample count from the expanded sample table and included track fragments.
     pub sample_num: Option<usize>,
     /// Expanded chunk count when present.
     pub chunk_num: Option<usize>,
-    /// Count of samples carrying IDR NAL units.
+    /// Flat-track count of samples carrying IDR NAL units.
     pub idr_frame_num: Option<usize>,
     /// Average bitrate in bits per second.
     pub bitrate: Option<u64>,
@@ -210,11 +209,11 @@ pub struct DetailedProbeTrackReport {
     pub channel_count: Option<u16>,
     /// Integer sample rate for audio tracks.
     pub sample_rate: Option<u16>,
-    /// Expanded sample count when present.
+    /// Total sample count from the expanded sample table and included track fragments.
     pub sample_num: Option<usize>,
     /// Expanded chunk count when present.
     pub chunk_num: Option<usize>,
-    /// Count of samples carrying IDR NAL units.
+    /// Flat-track count of samples carrying IDR NAL units.
     pub idr_frame_num: Option<usize>,
     /// Average bitrate in bits per second.
     pub bitrate: Option<u64>,
@@ -284,11 +283,11 @@ pub struct CodecDetailedProbeTrackReport {
     pub channel_count: Option<u16>,
     /// Integer sample rate for audio tracks.
     pub sample_rate: Option<u16>,
-    /// Expanded sample count when present.
+    /// Total sample count from the expanded sample table and included track fragments.
     pub sample_num: Option<usize>,
     /// Expanded chunk count when present.
     pub chunk_num: Option<usize>,
-    /// Count of samples carrying IDR NAL units.
+    /// Flat-track count of samples carrying IDR NAL units.
     pub idr_frame_num: Option<usize>,
     /// Average bitrate in bits per second.
     pub bitrate: Option<u64>,
@@ -360,11 +359,11 @@ pub struct MediaCharacteristicsProbeTrackReport {
     pub channel_count: Option<u16>,
     /// Integer sample rate for audio tracks.
     pub sample_rate: Option<u16>,
-    /// Expanded sample count when present.
+    /// Total sample count from the expanded sample table and included track fragments.
     pub sample_num: Option<usize>,
     /// Expanded chunk count when present.
     pub chunk_num: Option<usize>,
-    /// Count of samples carrying IDR NAL units.
+    /// Flat-track count of samples carrying IDR NAL units.
     pub idr_frame_num: Option<usize>,
     /// Average bitrate in bits per second.
     pub bitrate: Option<u64>,
@@ -444,13 +443,7 @@ where
     };
 
     for track in &summary.tracks {
-        let (bitrate, max_bitrate) = summarize_bitrate(
-            &track.samples,
-            track.timescale,
-            track.track_id,
-            &summary.segments,
-            options.include_bitrate,
-        );
+        let stats = track_sample_stats(track, &summary.segments, options)?;
 
         let mut row = ProbeTrackReport {
             track_id: track.track_id,
@@ -461,17 +454,20 @@ where
             encrypted: track.encrypted,
             width: None,
             height: None,
-            sample_num: some_if_nonzero(track.samples.len()),
+            sample_num: stats.count,
             chunk_num: some_if_nonzero(track.chunks.len()),
             idr_frame_num: None,
-            bitrate: some_if_nonzero(bitrate as usize).map(|_| bitrate),
-            max_bitrate: some_if_nonzero(max_bitrate as usize).map(|_| max_bitrate),
+            bitrate: stats.bitrate,
+            max_bitrate: stats.max_bitrate,
         };
 
         if let Some(avc) = track.avc.as_ref() {
             row.width = Some(avc.width);
             row.height = Some(avc.height);
-            if options.include_idr_frame_count && !track.samples.is_empty() {
+            if options.include_idr_frame_count
+                && !stats.has_fragment_samples
+                && !track.samples.is_empty()
+            {
                 row.idr_frame_num = idr_frame_count(reader, track)?;
             }
         }
@@ -517,13 +513,7 @@ where
 
     for track in &summary.tracks {
         let basic = &track.summary;
-        let (bitrate, max_bitrate) = summarize_bitrate(
-            &basic.samples,
-            basic.timescale,
-            basic.track_id,
-            &summary.segments,
-            options.include_bitrate,
-        );
+        let stats = track_sample_stats(basic, &summary.segments, options)?;
 
         let mut row = DetailedProbeTrackReport {
             track_id: basic.track_id,
@@ -554,14 +544,18 @@ where
             height: track.display_height,
             channel_count: track.channel_count,
             sample_rate: track.sample_rate,
-            sample_num: some_if_nonzero(basic.samples.len()),
+            sample_num: stats.count,
             chunk_num: some_if_nonzero(basic.chunks.len()),
             idr_frame_num: None,
-            bitrate: some_if_nonzero(bitrate as usize).map(|_| bitrate),
-            max_bitrate: some_if_nonzero(max_bitrate as usize).map(|_| max_bitrate),
+            bitrate: stats.bitrate,
+            max_bitrate: stats.max_bitrate,
         };
 
-        if options.include_idr_frame_count && basic.avc.is_some() && !basic.samples.is_empty() {
+        if options.include_idr_frame_count
+            && basic.avc.is_some()
+            && !stats.has_fragment_samples
+            && !basic.samples.is_empty()
+        {
             row.idr_frame_num = idr_frame_count(reader, basic)?;
         }
 
@@ -608,13 +602,7 @@ where
 
     for track in &summary.tracks {
         let basic = &track.summary.summary;
-        let (bitrate, max_bitrate) = summarize_bitrate(
-            &basic.samples,
-            basic.timescale,
-            basic.track_id,
-            &summary.segments,
-            options.include_bitrate,
-        );
+        let stats = track_sample_stats(basic, &summary.segments, options)?;
 
         let mut row = CodecDetailedProbeTrackReport {
             track_id: basic.track_id,
@@ -651,14 +639,18 @@ where
             height: track.summary.display_height,
             channel_count: track.summary.channel_count,
             sample_rate: track.summary.sample_rate,
-            sample_num: some_if_nonzero(basic.samples.len()),
+            sample_num: stats.count,
             chunk_num: some_if_nonzero(basic.chunks.len()),
             idr_frame_num: None,
-            bitrate: some_if_nonzero(bitrate as usize).map(|_| bitrate),
-            max_bitrate: some_if_nonzero(max_bitrate as usize).map(|_| max_bitrate),
+            bitrate: stats.bitrate,
+            max_bitrate: stats.max_bitrate,
         };
 
-        if options.include_idr_frame_count && basic.avc.is_some() && !basic.samples.is_empty() {
+        if options.include_idr_frame_count
+            && basic.avc.is_some()
+            && !stats.has_fragment_samples
+            && !basic.samples.is_empty()
+        {
             row.idr_frame_num = idr_frame_count(reader, basic)?;
         }
 
@@ -706,13 +698,7 @@ where
 
     for track in &summary.tracks {
         let basic = &track.summary.summary;
-        let (bitrate, max_bitrate) = summarize_bitrate(
-            &basic.samples,
-            basic.timescale,
-            basic.track_id,
-            &summary.segments,
-            options.include_bitrate,
-        );
+        let stats = track_sample_stats(basic, &summary.segments, options)?;
 
         let mut row = MediaCharacteristicsProbeTrackReport {
             track_id: basic.track_id,
@@ -750,14 +736,18 @@ where
             height: track.summary.display_height,
             channel_count: track.summary.channel_count,
             sample_rate: track.summary.sample_rate,
-            sample_num: some_if_nonzero(basic.samples.len()),
+            sample_num: stats.count,
             chunk_num: some_if_nonzero(basic.chunks.len()),
             idr_frame_num: None,
-            bitrate: some_if_nonzero(bitrate as usize).map(|_| bitrate),
-            max_bitrate: some_if_nonzero(max_bitrate as usize).map(|_| max_bitrate),
+            bitrate: stats.bitrate,
+            max_bitrate: stats.max_bitrate,
         };
 
-        if options.include_idr_frame_count && basic.avc.is_some() && !basic.samples.is_empty() {
+        if options.include_idr_frame_count
+            && basic.avc.is_some()
+            && !stats.has_fragment_samples
+            && !basic.samples.is_empty()
+        {
             row.idr_frame_num = idr_frame_count(reader, basic)?;
         }
 
@@ -944,23 +934,59 @@ fn track_codec_family_string(
     normalized_codec_family_name(family, sample_entry_type, original_format)
 }
 
-fn summarize_bitrate(
-    samples: &[crate::probe::SampleInfo],
-    timescale: u32,
-    track_id: u32,
+#[derive(Default)]
+struct TrackSampleStats {
+    count: Option<usize>,
+    bitrate: Option<u64>,
+    max_bitrate: Option<u64>,
+    has_fragment_samples: bool,
+}
+
+fn track_sample_stats(
+    track: &crate::probe::TrackInfo,
     segments: &[crate::probe::SegmentInfo],
-    include_bitrate: bool,
-) -> (u64, u64) {
-    if !include_bitrate {
-        return (0, 0);
+    options: ProbeReportOptions,
+) -> Result<TrackSampleStats, ProbeError> {
+    let mut stats = TrackSampleStats::default();
+    let mut count = track.samples.len();
+    let mut size = 0u128;
+    let mut duration = 0u128;
+    let mut peak = 0;
+    for segment in segments.iter().filter(|s| s.track_id == track.track_id) {
+        stats.has_fragment_samples |= segment.sample_count != 0;
+        count = count.checked_add(segment.sample_count as usize).ok_or(
+            ProbeError::NumericOverflow {
+                field_name: "track sample count",
+            },
+        )?;
+        if options.include_bitrate {
+            size += u128::from(segment.size);
+            duration += u128::from(segment.duration);
+            peak = peak.max(bitrate_from_totals(
+                segment.size.into(),
+                segment.duration.into(),
+                track.timescale,
+            ));
+        }
     }
-    let mut bitrate = average_sample_bitrate(samples, timescale);
-    let mut max_bitrate = max_sample_bitrate(samples, timescale, timescale.into());
-    if bitrate == 0 || max_bitrate == 0 {
-        bitrate = average_segment_bitrate(segments, track_id, timescale);
-        max_bitrate = max_segment_bitrate(segments, track_id, timescale);
+    if options.probe.expand_samples {
+        stats.count = some_if_nonzero(count);
     }
-    (bitrate, max_bitrate)
+    if options.include_bitrate {
+        for sample in &track.samples {
+            size += u128::from(sample.size);
+            duration += u128::from(sample.time_delta);
+        }
+        let avg = bitrate_from_totals(size, duration, track.timescale);
+        stats.bitrate = (avg != 0).then_some(avg);
+        peak = peak.max(max_sample_bitrate(
+            &track.samples,
+            track.timescale,
+            track.timescale.into(),
+        ));
+        stats.max_bitrate = (peak != 0).then_some(peak);
+    }
+    Ok(stats)
 }
 
 fn idr_frame_count<R>(

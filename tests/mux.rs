@@ -5640,6 +5640,13 @@ fn mux_to_path_imports_flat_mp4_compact_sample_sizes() {
         replacement.extend(encode_free_padding_box(replaced_size - replacement.len()));
         let compact_input_bytes =
             replace_same_size_box_at_path(&input_bytes, &sample_size_table_path, &replacement);
+        let probe = mp4forge::probe::probe_bytes(&compact_input_bytes).unwrap();
+        let sizes: Vec<_> = probe.tracks[0]
+            .samples
+            .iter()
+            .map(|sample| sample.size)
+            .collect();
+        assert_eq!(sizes, [1, 2, 3, 4]);
         let compact_input = write_temp_file(
             &format!("mux-flat-compact-size-input-{label}"),
             &compact_input_bytes,
@@ -7712,6 +7719,68 @@ fn mux_to_path_flat_mode_preserves_multi_entry_edit_list_when_timescale_matches(
     assert_eq!(elst_boxes.len(), 1);
     assert_eq!(elst_boxes[0].entry_count, 3);
     assert_eq!(elst_boxes[0].entries, edit_entries);
+}
+
+#[test]
+fn flat_edit_identity_compares_movie_and_media_time_in_seconds() {
+    let samples = [TestMuxSample {
+        bytes: b"data",
+        duration: 1_001,
+        composition_time_offset: 0,
+        is_sync_sample: true,
+    }];
+    for (duration, is_identity) in [(90_090, true), (1_001, false)] {
+        let edits = [
+            ElstEntry {
+                media_time_v0: -1,
+                media_rate_integer: 1,
+                ..Default::default()
+            },
+            ElstEntry {
+                segment_duration_v0: duration,
+                media_rate_integer: 1,
+                ..Default::default()
+            },
+        ];
+        let source = build_imported_track_input_file_with_edit_entries(
+            "audio-source-edits",
+            &MuxFileConfig::new(90_000),
+            &MuxTrackConfig::new_audio(1, 1_000, audio_sample_entry_box()),
+            duration,
+            Some(&edits),
+            &samples,
+        );
+        let destination = build_imported_track_input_file(
+            "video-destination",
+            &MuxFileConfig::new(180_000),
+            &MuxTrackConfig::new_video(1, 1_000, 16, 16, video_sample_entry_box()),
+            180_180,
+            &samples,
+        );
+        mux_into_path(
+            &MuxRequest::new(vec![MuxTrackSpec::path(&source)]),
+            &destination,
+        )
+        .unwrap();
+        let data = fs::read(destination).unwrap();
+        let lists = extract_boxes::<Elst>(
+            &data,
+            BoxPath::from([
+                fourcc("moov"),
+                fourcc("trak"),
+                fourcc("edts"),
+                fourcc("elst"),
+            ]),
+        );
+        let preserved = lists.iter().find(|list| list.entry_count == 2);
+        if is_identity {
+            assert!(preserved.is_none());
+        } else {
+            let list = preserved.unwrap();
+            assert_eq!(list.media_time(0), -1);
+            assert_eq!(list.segment_duration(1), 2_002);
+        }
+    }
 }
 
 #[test]
