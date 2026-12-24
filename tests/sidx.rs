@@ -1539,3 +1539,130 @@ fn total_box_size(
         })
         .sum()
 }
+
+fn local_index_file() -> Vec<u8> {
+    let mut input = build_styp_fragmented_single_track_file();
+    let markers = extract_box(
+        &mut Cursor::new(&input),
+        None,
+        BoxPath::from([fourcc("styp")]),
+    )
+    .unwrap();
+    let mut end = input.len();
+    for (n, marker) in markers.iter().enumerate().rev() {
+        let start = (marker.offset() + marker.size()) as usize;
+        let mut index = Sidx::default();
+        index.reference_id = 1;
+        index.timescale = 1000;
+        index.reference_count = 1;
+        index.references = vec![SidxReference {
+            reference_type: false,
+            referenced_size: (end - start) as u32,
+            subsegment_duration: [60, 40][n],
+            starts_with_sap: true,
+            sap_type: 1,
+            sap_delta_time: 0,
+        }];
+        input.splice(start..start, encode_supported_box(&index, &[]));
+        end = marker.offset() as usize;
+    }
+    input
+}
+
+#[test]
+fn local_indexes_are_preserved_inside_file_index_ranges() {
+    let input = local_index_file();
+    let options = TopLevelSidxPlanOptions {
+        add_if_not_exists: true,
+        non_zero_ept: false,
+    };
+    let plan = plan_top_level_sidx_update_bytes(&input, options)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(plan.action, TopLevelSidxPlanAction::Insert));
+    assert_eq!(plan.entries.len(), 2);
+    let output = apply_top_level_sidx_plan_bytes(&input, &plan).unwrap();
+    let markers = extract_box(
+        &mut Cursor::new(&output),
+        None,
+        BoxPath::from([fourcc("styp")]),
+    )
+    .unwrap();
+    assert_eq!(
+        u64::from(plan.entries[0].target_size),
+        markers[1].offset() - markers[0].offset()
+    );
+    assert_eq!(
+        u64::from(plan.entries[1].target_size),
+        output.len() as u64 - markers[1].offset()
+    );
+    assert_eq!(
+        &output[markers[0].offset() as usize..],
+        &input[plan.insertion_box.offset() as usize..]
+    );
+    let replacement = plan_top_level_sidx_update_bytes(&output, options)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        replacement.action,
+        TopLevelSidxPlanAction::Replace { .. }
+    ));
+    assert_eq!(
+        apply_top_level_sidx_plan_bytes(&output, &replacement).unwrap(),
+        output
+    );
+}
+
+#[test]
+fn chunk_markers_only_start_segments_with_a_segment_brand_or_explicit_index() {
+    for brand in [b"cmfr", b"cmfl", b"cmff"] {
+        let mut input = build_styp_fragmented_single_track_file();
+        let markers = extract_box(
+            &mut Cursor::new(&input),
+            None,
+            BoxPath::from([fourcc("styp")]),
+        )
+        .unwrap();
+        let at = markers[1].offset() as usize;
+        input[at + 16..at + 20].copy_from_slice(brand);
+        let analysis = analyze_top_level_sidx_update_bytes(&input).unwrap();
+        assert_eq!(analysis.segments.len(), 1);
+        assert_eq!(analysis.segments[0].timing_fragment_count, 2);
+        assert_eq!(
+            analysis.segments[0].size,
+            input.len() as u64 - markers[0].offset()
+        );
+        input[at + 8..at + 12].copy_from_slice(b"cmfs");
+        let options = TopLevelSidxPlanOptions {
+            add_if_not_exists: true,
+            non_zero_ept: false,
+        };
+        let plan = plan_top_level_sidx_update_bytes(&input, options)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.entries.len(), 2);
+        let mut indexed = apply_top_level_sidx_plan_bytes(&input, &plan).unwrap();
+        let shifted = at + indexed.len() - input.len();
+        indexed[shifted + 8..shifted + 12].copy_from_slice(brand);
+        assert_eq!(
+            analyze_top_level_sidx_update_bytes(&indexed)
+                .unwrap()
+                .segments
+                .len(),
+            2
+        );
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_local_index_boundaries_match_sync() {
+    let input = local_index_file();
+    let expected = analyze_top_level_sidx_update_bytes(&input).unwrap();
+    assert_eq!(
+        analyze_top_level_sidx_update_async(&mut Cursor::new(&input))
+            .await
+            .unwrap(),
+        expected
+    );
+}

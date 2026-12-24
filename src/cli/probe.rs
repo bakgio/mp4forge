@@ -9,7 +9,7 @@ use crate::probe::{
     DetailedTrackInfo, ProbeError, ProbeOptions, TrackCodec, TrackCodecDetails, TrackCodecFamily,
     TrackMediaCharacteristics, bitrate_from_totals, find_idr_frames, max_sample_bitrate,
     normalized_codec_family_name, probe_codec_detailed_with_options, probe_detailed_with_options,
-    probe_media_characteristics_with_options, probe_with_options,
+    probe_media_characteristics_with_options,
 };
 
 /// Structured output format supported by the probe command.
@@ -425,7 +425,7 @@ pub fn build_report_with_options<R>(
 where
     R: Read + Seek,
 {
-    let summary = probe_with_options(reader, options.probe)?;
+    let summary = probe_detailed_with_options(reader, options.probe)?;
 
     let mut report = ProbeReport {
         major_brand: summary.major_brand.to_string(),
@@ -442,7 +442,8 @@ where
         tracks: Vec::with_capacity(summary.tracks.len()),
     };
 
-    for track in &summary.tracks {
+    for detailed in &summary.tracks {
+        let track = &detailed.summary;
         let stats = track_sample_stats(track, &summary.segments, options)?;
 
         let mut row = ProbeTrackReport {
@@ -450,7 +451,7 @@ where
             timescale: track.timescale,
             duration: track.duration,
             duration_seconds: seconds(track.duration, track.timescale),
-            codec: track_codec_string(track),
+            codec: track_codec_string(detailed),
             encrypted: track.encrypted,
             width: None,
             height: None,
@@ -881,18 +882,23 @@ where
     write_media_characteristics_report(stdout, &report, format)
 }
 
-fn track_codec_string(track: &crate::probe::TrackInfo) -> String {
+fn track_codec_string(details: &DetailedTrackInfo) -> String {
+    let track = &details.summary;
+    let avc_type = match details.original_format.or(details.sample_entry_type) {
+        Some(value) if value == crate::FourCc::from_bytes(*b"avc3") => "avc3",
+        _ => "avc1",
+    };
     match track.codec {
         TrackCodec::Avc1 => track
             .avc
             .as_ref()
             .map(|avc| {
                 format!(
-                    "avc1.{:02X}{:02X}{:02X}",
+                    "{avc_type}.{:02X}{:02X}{:02X}",
                     avc.profile, avc.profile_compatibility, avc.level
                 )
             })
-            .unwrap_or_else(|| "avc1".to_string()),
+            .unwrap_or_else(|| avc_type.to_string()),
         TrackCodec::Mp4a => track
             .mp4a
             .as_ref()
@@ -916,10 +922,10 @@ fn track_codec_string(track: &crate::probe::TrackInfo) -> String {
 fn detailed_track_codec_string(track: &DetailedTrackInfo) -> String {
     let codec_box_type = track.original_format.or(track.sample_entry_type);
     match track.codec_family {
-        TrackCodecFamily::Avc | TrackCodecFamily::Mp4Audio => track_codec_string(&track.summary),
+        TrackCodecFamily::Avc | TrackCodecFamily::Mp4Audio => track_codec_string(track),
         TrackCodecFamily::Unknown => codec_box_type
             .map(|value| value.to_string())
-            .unwrap_or_else(|| track_codec_string(&track.summary)),
+            .unwrap_or_else(|| track_codec_string(track)),
         _ => codec_box_type
             .map(|value| value.to_string())
             .unwrap_or_else(|| "unknown".to_string()),

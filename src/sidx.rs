@@ -14,7 +14,7 @@ use crate::FourCc;
 #[cfg(feature = "async")]
 use crate::async_io::{AsyncReadSeek, AsyncWriteSeek};
 use crate::boxes::iso14496_12::{
-    Mdhd, Sidx, SidxReference, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
+    Mdhd, Sidx, SidxReference, Styp, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
     TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT, TRUN_FIRST_SAMPLE_FLAGS_PRESENT,
     TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT, TRUN_SAMPLE_DURATION_PRESENT,
     TRUN_SAMPLE_FLAGS_PRESENT, Tfdt, Tfhd, Tkhd, Trex, Trun,
@@ -1580,61 +1580,19 @@ fn group_media_segments<R>(
 where
     R: Read + Seek,
 {
-    let mut segments = Vec::new();
-    let mut existing_top_level_sidxs = Vec::new();
-    let mut previous_box_type = None;
-
-    for info in root_boxes {
-        match info.box_type() {
-            STYP => {
-                start_segment(&mut segments, *info);
-            }
-            SIDX => {
-                if segments.is_empty() && previous_box_type != Some(MDAT) {
-                    let decoded = read_payload_as::<_, Sidx>(reader, info)?;
-                    let internal = analyze_existing_top_level_sidx(info, decoded)?;
-                    existing_top_level_sidxs.push(internal);
-                } else if previous_box_type == Some(STYP)
-                    && segments.last().is_some_and(is_pending_styp_prelude_segment)
-                {
-                    let decoded = read_payload_as::<_, Sidx>(reader, info)?;
-                    let internal = analyze_existing_top_level_sidx(info, decoded)?;
-                    existing_top_level_sidxs.push(internal);
-                    segments.pop();
-                } else if previous_box_type == Some(MDAT) {
-                    start_segment(&mut segments, *info);
-                    let segment = segments.last_mut().unwrap();
-                    segment.segment_sidx_count = 1;
-                    extend_segment(segment, info)?;
-                } else if let Some(segment) = segments.last_mut() {
-                    extend_segment(segment, info)?;
-                    segment.segment_sidx_count += 1;
-                }
-            }
-            EMSG | MOOF => {
-                if should_start_segment(info.offset(), segments.len(), &existing_top_level_sidxs) {
-                    start_segment(&mut segments, *info);
-                }
-
-                if let Some(segment) = segments.last_mut() {
-                    extend_segment(segment, info)?;
-                    if info.box_type() == MOOF {
-                        segment.moofs.push(*info);
-                    }
-                }
-            }
-            MDAT => {
-                if let Some(segment) = segments.last_mut() {
-                    extend_segment(segment, info)?;
-                }
-            }
-            _ => {}
-        }
-
-        previous_box_type = Some(info.box_type());
+    let mut groups = SegmentGrouping::default();
+    for (i, info) in root_boxes.iter().enumerate() {
+        let chunk =
+            info.box_type() == STYP && is_chunk_marker(&read_payload_as::<_, Styp>(reader, info)?);
+        let index = if groups.needs_index(info) {
+            let decoded = read_payload_as::<_, Sidx>(reader, info)?;
+            Some(analyze_existing_top_level_sidx(info, decoded)?)
+        } else {
+            None
+        };
+        groups.push(info, chunk, index, &root_boxes[i + 1..])?;
     }
-
-    Ok((segments, existing_top_level_sidxs))
+    Ok((groups.segments, groups.indexes))
 }
 
 #[cfg(feature = "async")]
@@ -1645,61 +1603,150 @@ async fn group_media_segments_async<R>(
 where
     R: AsyncReadSeek,
 {
-    let mut segments = Vec::new();
-    let mut existing_top_level_sidxs = Vec::new();
-    let mut previous_box_type = None;
+    let mut groups = SegmentGrouping::default();
+    for (i, info) in root_boxes.iter().enumerate() {
+        let chunk = info.box_type() == STYP
+            && is_chunk_marker(&read_payload_as_async::<_, Styp>(reader, info).await?);
+        let index = if groups.needs_index(info) {
+            let decoded = read_payload_as_async::<_, Sidx>(reader, info).await?;
+            Some(analyze_existing_top_level_sidx(info, decoded)?)
+        } else {
+            None
+        };
+        groups.push(info, chunk, index, &root_boxes[i + 1..])?;
+    }
+    Ok((groups.segments, groups.indexes))
+}
 
-    for info in root_boxes {
+fn is_chunk_marker(styp: &Styp) -> bool {
+    let has = |brand| styp.major_brand == brand || styp.compatible_brands.contains(&brand);
+    !has(FourCc::from_bytes(*b"cmfs"))
+        && [*b"cmfl", *b"cmfr", *b"cmff"]
+            .into_iter()
+            .any(|b| has(FourCc::from_bytes(b)))
+}
+
+#[derive(Default)]
+struct SegmentGrouping {
+    segments: Vec<SegmentAccumulator>,
+    indexes: Vec<ExistingTopLevelSidxInternal>,
+    previous: Option<FourCc>,
+}
+
+impl SegmentGrouping {
+    fn needs_index(&self, info: &BoxInfo) -> bool {
+        info.box_type() == SIDX
+            && ((self.segments.is_empty() && self.previous != Some(MDAT))
+                || (self.previous == Some(STYP)
+                    && self
+                        .segments
+                        .last()
+                        .is_some_and(is_pending_styp_prelude_segment)))
+    }
+
+    fn push(
+        &mut self,
+        info: &BoxInfo,
+        chunk: bool,
+        index: Option<ExistingTopLevelSidxInternal>,
+        following: &[BoxInfo],
+    ) -> Result<(), SidxAnalysisError> {
+        let start = should_start_segment(info.offset(), self.segments.len(), &self.indexes);
         match info.box_type() {
             STYP => {
-                start_segment(&mut segments, *info);
+                if chunk
+                    && !start
+                    && let Some(segment) = self.segments.last_mut()
+                    && !segment.moofs.is_empty()
+                {
+                    extend_segment(segment, info)?;
+                } else {
+                    start_segment(&mut self.segments, *info);
+                }
             }
             SIDX => {
-                if segments.is_empty() && previous_box_type != Some(MDAT) {
-                    let decoded = read_payload_as_async::<_, Sidx>(reader, info).await?;
-                    let internal = analyze_existing_top_level_sidx(info, decoded)?;
-                    existing_top_level_sidxs.push(internal);
-                } else if previous_box_type == Some(STYP)
-                    && segments.last().is_some_and(is_pending_styp_prelude_segment)
-                {
-                    let decoded = read_payload_as_async::<_, Sidx>(reader, info).await?;
-                    let internal = analyze_existing_top_level_sidx(info, decoded)?;
-                    existing_top_level_sidxs.push(internal);
-                    segments.pop();
-                } else if previous_box_type == Some(MDAT) {
-                    start_segment(&mut segments, *info);
-                    let segment = segments.last_mut().unwrap();
-                    segment.segment_sidx_count = 1;
-                    extend_segment(segment, info)?;
-                } else if let Some(segment) = segments.last_mut() {
-                    extend_segment(segment, info)?;
-                    segment.segment_sidx_count += 1;
+                if let Some(index) = index {
+                    // A lone leading styp can also prefix a file-level index. Only treat
+                    // a prefixed index as local when its range fits a distinct segment.
+                    let prefixed = self.previous == Some(STYP);
+                    if prefixed
+                        && is_local_segment_index(
+                            &index,
+                            following,
+                            self.segments.len() > 1 || !self.indexes.is_empty(),
+                        )
+                    {
+                        self.add_local_index(info)?;
+                    } else {
+                        if prefixed {
+                            self.segments.pop();
+                        }
+                        self.indexes.push(index);
+                    }
+                } else {
+                    if self.previous == Some(MDAT) {
+                        start_segment(&mut self.segments, *info);
+                    }
+                    self.add_local_index(info)?;
                 }
             }
-            EMSG | MOOF => {
-                if should_start_segment(info.offset(), segments.len(), &existing_top_level_sidxs) {
-                    start_segment(&mut segments, *info);
+            EMSG | MOOF | MDAT => {
+                if info.box_type() != MDAT && start {
+                    start_segment(&mut self.segments, *info);
                 }
-
-                if let Some(segment) = segments.last_mut() {
+                if let Some(segment) = self.segments.last_mut() {
                     extend_segment(segment, info)?;
                     if info.box_type() == MOOF {
                         segment.moofs.push(*info);
                     }
                 }
             }
-            MDAT => {
-                if let Some(segment) = segments.last_mut() {
-                    extend_segment(segment, info)?;
-                }
-            }
             _ => {}
         }
-
-        previous_box_type = Some(info.box_type());
+        self.previous = Some(info.box_type());
+        Ok(())
     }
 
-    Ok((segments, existing_top_level_sidxs))
+    fn add_local_index(&mut self, info: &BoxInfo) -> Result<(), SidxAnalysisError> {
+        if let Some(segment) = self.segments.last_mut() {
+            extend_segment(segment, info)?;
+            segment.segment_sidx_count += 1;
+        }
+        Ok(())
+    }
+}
+
+fn is_local_segment_index(
+    index: &ExistingTopLevelSidxInternal,
+    following: &[BoxInfo],
+    has_predecessor: bool,
+) -> bool {
+    let boundary = following.iter().position(|b| b.box_type() == STYP);
+    if !has_predecessor && boundary.is_none() {
+        return false;
+    }
+    let media = &following[..boundary.unwrap_or(following.len())];
+    let Some(last) = media.iter().rfind(|b| b.box_type() == MDAT) else {
+        return false;
+    };
+    let Some(reference) = index.decoded.references.last() else {
+        return false;
+    };
+    let Some(start) = index.public.segment_starts.last() else {
+        return false;
+    };
+    let end = start.checked_add(u64::from(reference.referenced_size));
+    end.is_some()
+        && end == last.offset().checked_add(last.size())
+        && media
+            .iter()
+            .find(|b| b.box_type() == MOOF)
+            .is_some_and(|first| index.public.anchor_point <= first.offset())
+        && index
+            .public
+            .segment_starts
+            .iter()
+            .all(|offset| media.binary_search_by_key(offset, BoxInfo::offset).is_ok())
 }
 
 fn is_pending_styp_prelude_segment(segment: &SegmentAccumulator) -> bool {

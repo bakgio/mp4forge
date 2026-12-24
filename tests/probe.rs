@@ -2628,6 +2628,14 @@ fn build_encrypted_video_moov(chunk_offsets: &[u64; 1]) -> Vec<u8> {
 }
 
 fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
+    video_trak_with_descriptions(chunk_offsets, false, Some(1))
+}
+
+fn video_trak_with_descriptions(
+    chunk_offsets: &[u64; 1],
+    alternate: bool,
+    flat: Option<u32>,
+) -> Vec<u8> {
     let mut tkhd = Tkhd::default();
     tkhd.track_id = 1;
     tkhd.duration_v0 = 1_000;
@@ -2651,7 +2659,7 @@ fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
         &[
             encode_supported_box(
                 &Frma {
-                    data_format: fourcc("avc1"),
+                    data_format: fourcc(if alternate { "avc3" } else { "avc1" }),
                 },
                 &[],
             ),
@@ -2666,7 +2674,16 @@ fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
         &video_sample_entry_with_type("encv", 320, 180),
         &[encode_supported_box(&avc_config(), &[]), sinf].concat(),
     );
-    let stsd = encode_supported_box(&stsd, &encv);
+    let stsd = if alternate {
+        stsd.entry_count = 2;
+        let clear = encode_supported_box(
+            &video_sample_entry_with_type("avc1", 640, 360),
+            &encode_supported_box(&avc_config(), &[]),
+        );
+        encode_supported_box(&stsd, &[encv, clear].concat())
+    } else {
+        encode_supported_box(&stsd, &encv)
+    };
 
     let mut stco = Stco::default();
     stco.entry_count = 1;
@@ -2686,7 +2703,7 @@ fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
     stsc.entries = vec![StscEntry {
         first_chunk: 1,
         samples_per_chunk: 1,
-        sample_description_index: 1,
+        sample_description_index: flat.unwrap_or(1),
     }];
     let stsc = encode_supported_box(&stsc, &[]);
 
@@ -2695,7 +2712,21 @@ fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
     stsz.entry_size = vec![5];
     let stsz = encode_supported_box(&stsz, &[]);
 
-    let stbl = encode_supported_box(&Stbl, &[stsd, stco, stts, stsc, stsz].concat());
+    let stbl = if flat.is_some() {
+        encode_supported_box(&Stbl, &[stsd, stco, stts, stsc, stsz].concat())
+    } else {
+        encode_supported_box(
+            &Stbl,
+            &[
+                stsd,
+                encode_supported_box(&Stco::default(), &[]),
+                encode_supported_box(&Stts::default(), &[]),
+                encode_supported_box(&Stsc::default(), &[]),
+                encode_supported_box(&Stsz::default(), &[]),
+            ]
+            .concat(),
+        )
+    };
     let minf = encode_supported_box(&Minf, &stbl);
     let mdia = encode_supported_box(&Mdia, &[mdhd, hdlr, minf].concat());
     encode_supported_box(&Trak, &[tkhd, mdia].concat())
@@ -3804,4 +3835,84 @@ fn compress_movie_metadata(file: &[u8]) -> Vec<u8> {
     output.extend_from_slice(&moov);
     output.extend_from_slice(&trailing_boxes);
     output
+}
+
+fn multiple_descriptions(flat: Option<u32>, default: u32, fragments: &[Option<u32>]) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{Mvex, TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, Trex};
+    let trak = video_trak_with_descriptions(&[0], true, flat);
+    let mut trex = Trex::default();
+    trex.track_id = 1;
+    trex.default_sample_description_index = default;
+    let mvex = encode_supported_box(&Mvex, &encode_supported_box(&trex, &[]));
+    let mut movie = encode_supported_box(&Moov, &[trak, mvex].concat());
+    for index in fragments {
+        let mut header = Tfhd::default();
+        header.track_id = 1;
+        if let Some(value) = index {
+            header.set_flags(TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT);
+            header.sample_description_index = *value;
+        }
+        let mut run = Trun::default();
+        run.sample_count = 1;
+        let traf = encode_supported_box(
+            &Traf,
+            &[
+                encode_supported_box(&header, &[]),
+                encode_supported_box(&run, &[]),
+            ]
+            .concat(),
+        );
+        movie.extend(encode_supported_box(&Moof, &traf));
+    }
+    movie
+}
+
+#[test]
+fn probe_keeps_metadata_scoped_to_the_active_description() {
+    for input in [
+        multiple_descriptions(Some(1), 2, &[]),
+        multiple_descriptions(None, 1, &[None]),
+        multiple_descriptions(None, 2, &[Some(1)]),
+    ] {
+        let report = probe_detailed_bytes(&input).unwrap();
+        let track = &report.tracks[0];
+        assert_eq!(track.sample_entry_type, Some(fourcc("encv")));
+        assert_eq!(track.original_format, Some(fourcc("avc3")));
+        assert_eq!(track.codec_family, TrackCodecFamily::Avc);
+        assert!(track.summary.encrypted);
+        assert_eq!(track.summary.avc.as_ref().unwrap().width, 320);
+    }
+    for input in [
+        multiple_descriptions(Some(2), 1, &[]),
+        multiple_descriptions(None, 2, &[None]),
+        multiple_descriptions(None, 1, &[Some(2)]),
+    ] {
+        let report = probe_detailed_bytes(&input).unwrap();
+        let track = &report.tracks[0];
+        let light = probe_detailed_bytes_with_options(&input, ProbeOptions::lightweight()).unwrap();
+        assert_eq!(light.tracks[0].sample_entry_type, track.sample_entry_type);
+        assert!(!light.tracks[0].summary.encrypted);
+        assert_eq!(track.sample_entry_type, Some(fourcc("avc1")));
+        assert_eq!(track.original_format, None);
+        assert_eq!(track.protection_scheme, None);
+        assert!(!track.summary.encrypted);
+        assert_eq!(track.display_width, Some(640));
+    }
+    let mixed = multiple_descriptions(None, 2, &[None, Some(1)]);
+    let track = &probe_detailed_bytes(&mixed).unwrap().tracks[0];
+    assert_eq!(track.sample_entry_type, Some(fourcc("avc1")));
+    assert!(track.summary.encrypted);
+    assert_eq!(track.original_format, None);
+    assert!(probe_detailed_bytes(&multiple_descriptions(None, 1, &[Some(3)])).is_err());
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_probe_selects_the_same_fragment_description() {
+    let input = multiple_descriptions(None, 2, &[Some(1)]);
+    let expected = probe_extended_media_characteristics_bytes(&input).unwrap();
+    let actual = probe_extended_media_characteristics_async(&mut Cursor::new(&input))
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
 }

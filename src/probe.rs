@@ -16,10 +16,10 @@ use crate::boxes::etsi_ts_102_366::Dac3;
 use crate::boxes::iso14496_12::{
     AVCDecoderConfiguration, AudioSampleEntry, Btrt, Clap, Co64, CoLL, Colr, Ctts, Elng,
     EventMessageSampleEntry, Fiel, GenericMediaSampleEntry, HEVCDecoderConfiguration, Mvhd, Pasp,
-    SmDm, Stco, Stsc, Stsz, Stts, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
-    TFHD_DEFAULT_SAMPLE_SIZE_PRESENT, TRUN_SAMPLE_DURATION_PRESENT, TRUN_SAMPLE_SIZE_PRESENT,
-    TextSubtitleSampleEntry, Tfdt, Tfhd, Tkhd, Trex, Trun, VisualSampleEntry,
-    XMLSubtitleSampleEntry,
+    SmDm, Stco, Stsc, Stsd, Stsz, Stts, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
+    TFHD_DEFAULT_SAMPLE_SIZE_PRESENT, TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT,
+    TRUN_SAMPLE_DURATION_PRESENT, TRUN_SAMPLE_SIZE_PRESENT, TextSubtitleSampleEntry, Tfdt, Tfhd,
+    Tkhd, Trex, Trun, VisualSampleEntry, XMLSubtitleSampleEntry,
 };
 use crate::boxes::iso14496_12::{Frma, Hdlr, Schm};
 use crate::boxes::iso14496_14::Esds;
@@ -61,6 +61,7 @@ const MDHD: FourCc = FourCc::from_bytes(*b"mdhd");
 const MINF: FourCc = FourCc::from_bytes(*b"minf");
 const STBL: FourCc = FourCc::from_bytes(*b"stbl");
 const STSD: FourCc = FourCc::from_bytes(*b"stsd");
+const AVC3: FourCc = FourCc::from_bytes(*b"avc3");
 const AVC1: FourCc = FourCc::from_bytes(*b"avc1");
 const AVCC: FourCc = FourCc::from_bytes(*b"avcC");
 const DVHE: FourCc = FourCc::from_bytes(*b"dvhe");
@@ -256,7 +257,7 @@ pub struct TrackInfo {
     pub duration: u64,
     /// High-level codec classification derived from the sample description.
     pub codec: TrackCodec,
-    /// Whether the track uses encrypted sample entries.
+    /// Whether any active sample description uses an encrypted wrapper.
     pub encrypted: bool,
     /// Edit-list entries when `elst` is present.
     pub edit_list: Vec<EditListEntry>,
@@ -317,7 +318,7 @@ pub struct DetailedTrackInfo {
     pub handler_type: Option<FourCc>,
     /// Language tag from `elng` when present, otherwise the ISO-639-2 code derived from `mdhd`.
     pub language: Option<String>,
-    /// Sample-entry box type found under `stsd`, including encrypted wrappers such as `encv`.
+    /// First used sample entry (flat samples first, then fragments) or the initialization default under `stsd`, including encrypted wrappers such as `encv`.
     pub sample_entry_type: Option<FourCc>,
     /// Original-format sample-entry type from `frma` when the track is protected.
     pub original_format: Option<FourCc>,
@@ -917,7 +918,7 @@ pub enum TrackCodec {
     /// No recognized sample entry was found.
     #[default]
     Unknown,
-    /// AVC/H.264 video carried by `avc1` or `encv`.
+    /// AVC/H.264 video, including in-band parameter sets and encrypted wrappers.
     Avc1,
     /// MPEG-4 audio carried by `mp4a` or `enca`.
     Mp4a,
@@ -1122,6 +1123,7 @@ pub struct SegmentInfo {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ParsedMoofSegment {
+    description_index: u32,
     summary: SegmentInfo,
     zero_duration_sample_count: u32,
     sample_durations: Vec<u32>,
@@ -1280,8 +1282,8 @@ where
 
     let mut summary = CodecDetailedProbeInfo::default();
     let mut mdat_appeared = false;
-    let mut defaults = BTreeMap::new();
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -1298,20 +1300,16 @@ where
                 summary.timescale = mvhd.timescale;
                 summary.duration = mvhd.duration();
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_codec_detailed(reader, &info, options)?);
-            }
+            TRAK => tracks.push(info),
             TREX => {
                 let trex = read_payload_as::<_, Trex>(reader, &info)?;
-                defaults.insert(trex.track_id, trex);
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
                 summary.segments.extend(
-                    probe_moof(reader, &info, &defaults)?
+                    probe_moof(reader, &info, &descriptions.defaults)?
                         .into_iter()
-                        .map(|parsed| parsed.summary),
+                        .map(|parsed| descriptions.record_fragment(parsed)),
                 );
             }
             MDAT => {
@@ -1319,6 +1317,14 @@ where
             }
             _ => {}
         }
+    }
+    for info in tracks {
+        summary.tracks.push(probe_trak_codec_detailed(
+            reader,
+            &info,
+            options,
+            &mut descriptions,
+        )?);
     }
 
     if (summary.tracks.is_empty() || summary.timescale == 0)
@@ -1770,8 +1776,8 @@ where
 
     let mut summary = CodecDetailedProbeInfo::default();
     let mut mdat_appeared = false;
-    let mut defaults = BTreeMap::new();
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -1790,21 +1796,17 @@ where
                 summary.timescale = mvhd.timescale;
                 summary.duration = mvhd.duration();
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_codec_detailed_async(reader, info, options).await?);
-            }
+            TRAK => tracks.push(info),
             TREX => {
                 let trex = read_payload_as_async::<_, Trex>(reader, info).await?;
-                defaults.insert(trex.track_id, trex);
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
                 summary.segments.extend(
-                    probe_moof_async(reader, info, &defaults)
+                    probe_moof_async(reader, info, &descriptions.defaults)
                         .await?
                         .into_iter()
-                        .map(|parsed| parsed.summary),
+                        .map(|parsed| descriptions.record_fragment(parsed)),
                 );
             }
             MDAT => {
@@ -1812,6 +1814,11 @@ where
             }
             _ => {}
         }
+    }
+    for info in tracks {
+        summary
+            .tracks
+            .push(probe_trak_codec_detailed_async(reader, info, options, &mut descriptions).await?);
     }
 
     if (summary.tracks.is_empty() || summary.timescale == 0)
@@ -1863,8 +1870,8 @@ where
 
     let mut summary = MediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
-    let mut defaults = BTreeMap::new();
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -1881,20 +1888,16 @@ where
                 summary.timescale = mvhd.timescale;
                 summary.duration = mvhd.duration();
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_media_characteristics(reader, &info, options)?);
-            }
+            TRAK => tracks.push(info),
             TREX => {
                 let trex = read_payload_as::<_, Trex>(reader, &info)?;
-                defaults.insert(trex.track_id, trex);
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
                 summary.segments.extend(
-                    probe_moof(reader, &info, &defaults)?
+                    probe_moof(reader, &info, &descriptions.defaults)?
                         .into_iter()
-                        .map(|parsed| parsed.summary),
+                        .map(|parsed| descriptions.record_fragment(parsed)),
                 );
             }
             MDAT => {
@@ -1902,6 +1905,14 @@ where
             }
             _ => {}
         }
+    }
+    for info in tracks {
+        summary.tracks.push(probe_trak_media_characteristics(
+            reader,
+            &info,
+            options,
+            &mut descriptions,
+        )?);
     }
 
     Ok(summary)
@@ -1923,8 +1934,8 @@ where
 
     let mut summary = MediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
-    let mut defaults = BTreeMap::new();
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -1943,21 +1954,17 @@ where
                 summary.timescale = mvhd.timescale;
                 summary.duration = mvhd.duration();
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_media_characteristics_async(reader, info, options).await?);
-            }
+            TRAK => tracks.push(info),
             TREX => {
                 let trex = read_payload_as_async::<_, Trex>(reader, info).await?;
-                defaults.insert(trex.track_id, trex);
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
                 summary.segments.extend(
-                    probe_moof_async(reader, info, &defaults)
+                    probe_moof_async(reader, info, &descriptions.defaults)
                         .await?
                         .into_iter()
-                        .map(|parsed| parsed.summary),
+                        .map(|parsed| descriptions.record_fragment(parsed)),
                 );
             }
             MDAT => {
@@ -1965,6 +1972,12 @@ where
             }
             _ => {}
         }
+    }
+    for info in tracks {
+        summary.tracks.push(
+            probe_trak_media_characteristics_async(reader, info, options, &mut descriptions)
+                .await?,
+        );
     }
 
     Ok(summary)
@@ -2008,8 +2021,8 @@ where
 
     let mut summary = ExtendedMediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
-    let mut defaults = BTreeMap::new();
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -2026,22 +2039,16 @@ where
                 summary.timescale = mvhd.timescale;
                 summary.duration = mvhd.duration();
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_extended_media_characteristics(
-                        reader, &info, options,
-                    )?);
-            }
+            TRAK => tracks.push(info),
             TREX => {
                 let trex = read_payload_as::<_, Trex>(reader, &info)?;
-                defaults.insert(trex.track_id, trex);
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
                 summary.segments.extend(
-                    probe_moof(reader, &info, &defaults)?
+                    probe_moof(reader, &info, &descriptions.defaults)?
                         .into_iter()
-                        .map(|parsed| parsed.summary),
+                        .map(|parsed| descriptions.record_fragment(parsed)),
                 );
             }
             MDAT => {
@@ -2049,6 +2056,16 @@ where
             }
             _ => {}
         }
+    }
+    for info in tracks {
+        summary
+            .tracks
+            .push(probe_trak_extended_media_characteristics(
+                reader,
+                &info,
+                options,
+                &mut descriptions,
+            )?);
     }
 
     Ok(summary)
@@ -2070,8 +2087,8 @@ where
 
     let mut summary = ExtendedMediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
-    let mut defaults = BTreeMap::new();
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -2090,21 +2107,17 @@ where
                 summary.timescale = mvhd.timescale;
                 summary.duration = mvhd.duration();
             }
-            TRAK => {
-                summary.tracks.push(
-                    probe_trak_extended_media_characteristics_async(reader, info, options).await?,
-                );
-            }
+            TRAK => tracks.push(info),
             TREX => {
                 let trex = read_payload_as_async::<_, Trex>(reader, info).await?;
-                defaults.insert(trex.track_id, trex);
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
                 summary.segments.extend(
-                    probe_moof_async(reader, info, &defaults)
+                    probe_moof_async(reader, info, &descriptions.defaults)
                         .await?
                         .into_iter()
-                        .map(|parsed| parsed.summary),
+                        .map(|parsed| descriptions.record_fragment(parsed)),
                 );
             }
             MDAT => {
@@ -2112,6 +2125,17 @@ where
             }
             _ => {}
         }
+    }
+    for info in tracks {
+        summary.tracks.push(
+            probe_trak_extended_media_characteristics_async(
+                reader,
+                info,
+                options,
+                &mut descriptions,
+            )
+            .await?,
+        );
     }
 
     Ok(summary)
@@ -2833,10 +2857,10 @@ fn root_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MOOV]),
         BoxPath::from([MOOV, MVHD]),
         BoxPath::from([MOOV, TRAK]),
+        BoxPath::from([MOOV, MVEX, TREX]),
         BoxPath::from([MDAT]),
     ];
     if options.include_segments {
-        paths.push(BoxPath::from([MOOV, MVEX, TREX]));
         paths.push(BoxPath::from([MOOF]));
     }
     paths
@@ -2845,6 +2869,7 @@ fn root_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
 fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
     let visual_sample_entries = [
         AVC1,
+        AVC3,
         HEV1,
         HVC1,
         DVHE,
@@ -2879,6 +2904,9 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDIA, MDHD]),
         BoxPath::from([MDIA, ELNG]),
         BoxPath::from([MDIA, HDLR]),
+        BoxPath::from([MDIA, MINF, STBL, STSD]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, AVC3]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, AVC3, AVCC]),
         BoxPath::from([MDIA, MINF, STBL, STSD, AVC1]),
         BoxPath::from([MDIA, MINF, STBL, STSD, AVC1, AVCC]),
         BoxPath::from([MDIA, MINF, STBL, STSD, HEV1]),
@@ -3027,15 +3055,121 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
     paths
 }
 
+#[derive(Default)]
+struct DescriptionUsage {
+    defaults: BTreeMap<u32, Trex>,
+    read_fragment_headers: bool,
+    fragments: BTreeMap<u32, Vec<u32>>,
+}
+
+impl DescriptionUsage {
+    fn record_index(&mut self, id: u32, index: u32) {
+        let used = self.fragments.entry(id).or_default();
+        if used.last() != Some(&index) {
+            used.push(index);
+        }
+    }
+
+    fn record_fragment(&mut self, parsed: ParsedMoofSegment) -> SegmentInfo {
+        if parsed.summary.sample_count != 0 {
+            self.record_index(parsed.summary.track_id, parsed.description_index);
+        }
+        parsed.summary
+    }
+
+    fn record_header(&mut self, tfhd: &Tfhd) {
+        if tfhd.flags() & crate::boxes::iso14496_12::TFHD_DURATION_IS_EMPTY == 0 {
+            let index = fragment_description_index(tfhd, self.defaults.get(&tfhd.track_id));
+            self.record_index(tfhd.track_id, index);
+        }
+    }
+
+    fn select(
+        &self,
+        boxes: &mut Vec<ExtractedBox>,
+        entries: &[BoxInfo],
+    ) -> Result<bool, ProbeError> {
+        let header = boxes
+            .iter()
+            .find(|b| b.info.box_type() == TKHD)
+            .ok_or(ProbeError::MissingRequiredBox("tkhd"))?;
+        let id = downcast_clone::<Tkhd>(header)?.track_id;
+        let mut active = Vec::new();
+        if let Some(table) = boxes.iter().find(|b| b.info.box_type() == STSC) {
+            let chunks = table
+                .payload
+                .as_ref()
+                .as_any()
+                .downcast_ref::<Stsc>()
+                .ok_or(ProbeError::UnexpectedPayloadType { box_type: STSC })?;
+            active.extend(
+                chunks
+                    .entries
+                    .iter()
+                    .filter(|e| e.samples_per_chunk != 0)
+                    .map(|e| e.sample_description_index),
+            );
+        }
+        if let Some(indices) = self.fragments.get(&id) {
+            active.extend(indices);
+        }
+        if active.is_empty() {
+            active.push(
+                self.defaults
+                    .get(&id)
+                    .map_or(1, |t| t.default_sample_description_index.max(1)),
+            );
+        }
+
+        // Include unknown sample entries in the numbering. Only the selected entry and its
+        // children may contribute codec, dimensions, and protection metadata to the summary.
+        let mut selected = None;
+        let mut encrypted = false;
+        for index in active {
+            let entry = index
+                .checked_sub(1)
+                .and_then(|i| entries.get(i as usize))
+                .ok_or_else(|| {
+                    ProbeError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("track {id} references missing sample description {index}"),
+                    ))
+                })?;
+            encrypted |= matches!(entry.box_type(), ENCA | ENCV);
+            selected.get_or_insert(*entry);
+        }
+        if let (Some(first), Some(last), Some(entry)) = (entries.first(), entries.last(), selected)
+        {
+            let end = checked_box_end(*last, "sample descriptions")?;
+            let entry_end = checked_box_end(entry, "sample description")?;
+            boxes.retain(|b| {
+                let offset = b.info.offset();
+                offset < first.offset()
+                    || offset >= end
+                    || (entry.offset()..entry_end).contains(&offset)
+            });
+        }
+        Ok(encrypted)
+    }
+}
+
+fn has_multiple_descriptions(boxes: &[ExtractedBox]) -> Result<bool, ProbeError> {
+    let Some(stsd) = boxes.iter().find(|b| b.info.box_type() == STSD) else {
+        return Ok(false);
+    };
+    Ok(downcast_clone::<Stsd>(stsd)?.entry_count > 1)
+}
+
 fn probe_trak_codec_detailed<R>(
     reader: &mut R,
     parent: &BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<CodecDetailedTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
-    let track = probe_trak_rich_details(reader, parent, options)?;
+    let track = probe_trak_rich_details(reader, parent, options, descriptions)?;
     Ok(CodecDetailedTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3047,11 +3181,12 @@ async fn probe_trak_codec_detailed_async<R>(
     reader: &mut R,
     parent: BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<CodecDetailedTrackInfo, ProbeError>
 where
     R: AsyncReadSeek,
 {
-    let track = probe_trak_rich_details_async(reader, parent, options).await?;
+    let track = probe_trak_rich_details_async(reader, parent, options, descriptions).await?;
     Ok(CodecDetailedTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3062,11 +3197,12 @@ fn probe_trak_media_characteristics<R>(
     reader: &mut R,
     parent: &BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<MediaCharacteristicsTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
-    let track = probe_trak_rich_details(reader, parent, options)?;
+    let track = probe_trak_rich_details(reader, parent, options, descriptions)?;
     Ok(MediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3079,11 +3215,12 @@ async fn probe_trak_media_characteristics_async<R>(
     reader: &mut R,
     parent: BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<MediaCharacteristicsTrackInfo, ProbeError>
 where
     R: AsyncReadSeek,
 {
-    let track = probe_trak_rich_details_async(reader, parent, options).await?;
+    let track = probe_trak_rich_details_async(reader, parent, options, descriptions).await?;
     Ok(MediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3095,11 +3232,12 @@ fn probe_trak_extended_media_characteristics<R>(
     reader: &mut R,
     parent: &BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<ExtendedMediaCharacteristicsTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
-    let track = probe_trak_rich_details(reader, parent, options)?;
+    let track = probe_trak_rich_details(reader, parent, options, descriptions)?;
     Ok(ExtendedMediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3113,11 +3251,12 @@ async fn probe_trak_extended_media_characteristics_async<R>(
     reader: &mut R,
     parent: BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<ExtendedMediaCharacteristicsTrackInfo, ProbeError>
 where
     R: AsyncReadSeek,
 {
-    let track = probe_trak_rich_details_async(reader, parent, options).await?;
+    let track = probe_trak_rich_details_async(reader, parent, options, descriptions).await?;
     Ok(ExtendedMediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3130,19 +3269,47 @@ fn probe_trak_rich_details<R>(
     reader: &mut R,
     parent: &BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<ParsedRichTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
     let paths = track_probe_box_paths(options);
-    let boxes = extract_boxes_with_payload(reader, Some(parent), &paths)?;
+    let mut boxes = extract_boxes_with_payload(reader, Some(parent), &paths)?;
+    let encrypted = if has_multiple_descriptions(&boxes)? {
+        let entries = extract_boxes(
+            reader,
+            Some(parent),
+            &[BoxPath::from([MDIA, MINF, STBL, STSD, FourCc::ANY])],
+        )?;
+        if !options.expand_chunks {
+            boxes.extend(extract_boxes_with_payload(
+                reader,
+                Some(parent),
+                &[BoxPath::from([MDIA, MINF, STBL, STSC])],
+            )?);
+        }
+        // A lightweight probe still needs the active description, but can skip run payloads.
+        if !options.include_segments && !descriptions.read_fragment_headers {
+            for info in extract_boxes(reader, None, &[BoxPath::from([MOOF, TRAF, TFHD])])? {
+                let header = read_payload_as::<_, Tfhd>(reader, &info)?;
+                descriptions.record_header(&header);
+            }
+            descriptions.read_fragment_headers = true;
+        }
+        descriptions.select(&mut boxes, &entries)?
+    } else {
+        false
+    };
     let compact = if options.expand_samples && !boxes.iter().any(|b| b.info.box_type() == STSZ) {
         let path = BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"stz2")]);
         crate::extract::extract_box_payload_bytes(reader, Some(parent), path)?
     } else {
         Vec::new()
     };
-    parse_trak_rich_details(boxes, options, &compact)
+    let mut track = parse_trak_rich_details(boxes, options, &compact)?;
+    track.summary.summary.encrypted |= encrypted;
+    Ok(track)
 }
 
 #[cfg(feature = "async")]
@@ -3150,19 +3317,53 @@ async fn probe_trak_rich_details_async<R>(
     reader: &mut R,
     parent: BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<ParsedRichTrackInfo, ProbeError>
 where
     R: AsyncReadSeek,
 {
     let paths = track_probe_box_paths(options);
-    let boxes = extract_boxes_with_payload_async(reader, Some(&parent), &paths).await?;
+    let mut boxes = extract_boxes_with_payload_async(reader, Some(&parent), &paths).await?;
+    let encrypted = if has_multiple_descriptions(&boxes)? {
+        let entries = extract_boxes_async(
+            reader,
+            Some(&parent),
+            &[BoxPath::from([MDIA, MINF, STBL, STSD, FourCc::ANY])],
+        )
+        .await?;
+        if !options.expand_chunks {
+            boxes.extend(
+                extract_boxes_with_payload_async(
+                    reader,
+                    Some(&parent),
+                    &[BoxPath::from([MDIA, MINF, STBL, STSC])],
+                )
+                .await?,
+            );
+        }
+        // A lightweight probe still needs the active description, but can skip run payloads.
+        if !options.include_segments && !descriptions.read_fragment_headers {
+            for info in
+                extract_boxes_async(reader, None, &[BoxPath::from([MOOF, TRAF, TFHD])]).await?
+            {
+                let header = read_payload_as_async::<_, Tfhd>(reader, info).await?;
+                descriptions.record_header(&header);
+            }
+            descriptions.read_fragment_headers = true;
+        }
+        descriptions.select(&mut boxes, &entries)?
+    } else {
+        false
+    };
     let compact = if options.expand_samples && !boxes.iter().any(|b| b.info.box_type() == STSZ) {
         let path = BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"stz2")]);
         crate::extract::extract_box_payload_bytes_async(reader, Some(&parent), path).await?
     } else {
         Vec::new()
     };
-    parse_trak_rich_details(boxes, options, &compact)
+    let mut track = parse_trak_rich_details(boxes, options, &compact)?;
+    track.summary.summary.encrypted |= encrypted;
+    Ok(track)
 }
 
 fn parse_trak_rich_details(
@@ -3240,10 +3441,10 @@ fn parse_trak_rich_details(
                 let payload = downcast_clone::<Hdlr>(&extracted)?;
                 track.handler_type = Some(payload.handler_type);
             }
-            AVC1 => {
+            AVC1 | AVC3 => {
                 track.summary.codec = TrackCodec::Avc1;
                 track.codec_family = TrackCodecFamily::Avc;
-                track.sample_entry_type = Some(AVC1);
+                track.sample_entry_type = Some(extracted.info.box_type());
                 visual_sample_entry = Some(downcast_clone::<VisualSampleEntry>(&extracted)?);
             }
             AVCC => {
@@ -3768,7 +3969,7 @@ fn parse_trak_rich_details(
 
 fn codec_family_from_sample_entry(sample_entry_type: FourCc) -> TrackCodecFamily {
     match sample_entry_type {
-        AVC1 => TrackCodecFamily::Avc,
+        AVC1 | AVC3 => TrackCodecFamily::Avc,
         HEV1 | HVC1 | DVHE | DVH1 => TrackCodecFamily::Hevc,
         AV01 => TrackCodecFamily::Av1,
         VP08 => TrackCodecFamily::Vp8,
@@ -4119,6 +4320,14 @@ async fn probe_moof_async<R: AsyncReadSeek>(
     Ok(segments)
 }
 
+fn fragment_description_index(tfhd: &Tfhd, trex: Option<&Trex>) -> u32 {
+    if tfhd.flags() & TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT != 0 {
+        tfhd.sample_description_index
+    } else {
+        trex.map_or(1, |t| t.default_sample_description_index)
+    }
+}
+
 fn parse_track_fragment(
     boxes: Vec<ExtractedBox>,
     moof_offset: u64,
@@ -4140,7 +4349,10 @@ fn parse_track_fragment(
     } else {
         trex.map_or(0, |t| t.default_sample_size)
     };
-    let mut parsed = ParsedMoofSegment::default();
+    let mut parsed = ParsedMoofSegment {
+        description_index: fragment_description_index(&tfhd, trex),
+        ..Default::default()
+    };
     let summary = &mut parsed.summary;
     summary.moof_offset = moof_offset;
     summary.track_id = tfhd.track_id;

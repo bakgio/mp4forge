@@ -18970,3 +18970,129 @@ where
     let mut reader = Cursor::new(bytes);
     extract_box_as::<_, T>(&mut reader, None, path).unwrap()
 }
+
+fn iamf_with_implicit_frames() -> (Vec<u8>, Vec<u8>) {
+    let descriptors = [
+        &[31 << 3, 6, b'i', b'a', b'm', b'f', 1, 1][..],
+        &[0, 9, 0, b'O', b'p', b'u', b's', 0xc0, 7, 0xff, 0xfc],
+        &[1 << 3, 6, 0, 0, 0, 2, 0, 17],
+        &[2 << 3, 3, 0, 1, 2],
+    ]
+    .concat();
+    let frames = vec![
+        4 << 3,
+        0,
+        (6 << 3) | 2,
+        3,
+        0,
+        1,
+        41,
+        (23 << 3) | 2,
+        3,
+        0,
+        1,
+        42,
+        4 << 3,
+        0,
+        (6 << 3) | 2,
+        3,
+        2,
+        0,
+        43,
+        (23 << 3) | 2,
+        3,
+        2,
+        0,
+        44,
+    ];
+    (descriptors, frames)
+}
+
+#[test]
+fn raw_iamf_preserves_mix_descriptors_trimmed_frames_and_roll_distance() {
+    let (descriptors, frames) = iamf_with_implicit_frames();
+    let input = write_temp_file("iamf-implicit", &[descriptors.as_slice(), &frames].concat());
+    let output = write_temp_file("iamf-implicit-output", &[]);
+    mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&input)]), &output).unwrap();
+    let bytes = fs::read(output).unwrap();
+    let configs = extract_boxes::<Iacb>(
+        &bytes,
+        BoxPath::from([
+            fourcc("moov"),
+            fourcc("trak"),
+            fourcc("mdia"),
+            fourcc("minf"),
+            fourcc("stbl"),
+            fourcc("stsd"),
+            fourcc("iamf"),
+            fourcc("iacb"),
+        ]),
+    );
+    assert_eq!(configs[0].config_obus, descriptors);
+    assert!(bytes.windows(frames.len()).any(|bytes| bytes == frames));
+    let report = mp4forge::probe::probe_bytes(&bytes).unwrap();
+    assert_eq!(report.tracks[0].samples.len(), 2);
+    assert_eq!(report.tracks[0].duration, 4_294_967_296);
+    assert!(bytes.windows(4).any(|bytes| bytes == b"sgpd"));
+}
+
+#[test]
+fn raw_iamf_rejects_redundant_implicit_frames_and_late_mix_descriptors() {
+    let (descriptors, mut frames) = iamf_with_implicit_frames();
+    for late_descriptor in [true, false] {
+        let mut bytes = descriptors.clone();
+        if late_descriptor {
+            bytes.extend_from_slice(&frames);
+            bytes.extend([2 << 3, 1, 0]);
+        } else {
+            frames[2] |= 4;
+            bytes.extend_from_slice(&frames);
+        }
+        let input = write_temp_file("iamf-invalid", &bytes);
+        let output = write_temp_file("iamf-invalid-output", &[]);
+        let error =
+            mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&input)]), &output).unwrap_err();
+        assert!(error.to_string().contains(if late_descriptor {
+            "mix-presentation"
+        } else {
+            "redundant-copy"
+        }));
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_iamf_implicit_frames_match_sync() {
+    let (descriptors, frames) = iamf_with_implicit_frames();
+    let input = write_temp_file("iamf-implicit-async", &[descriptors, frames].concat());
+    let sync_output = write_temp_file("iamf-implicit-sync-output", &[]);
+    let async_output = write_temp_file("iamf-implicit-async-output", &[]);
+    let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)]);
+    mux_to_path(&request, &sync_output).unwrap();
+    mux_to_path_async(&request, &async_output).await.unwrap();
+    assert_mp4_files_match_ignoring_time_fields(sync_output, async_output);
+}
+
+#[test]
+fn raw_iamf_reads_wrapped_aac_and_flac_configuration() {
+    let mut aac = vec![4, 17, 0x40, 0x15];
+    aac.extend([0; 11]);
+    aac.extend([5, 2, 0x11, 0x90]);
+    let mut flac = vec![0x80, 0, 0, 34];
+    flac.extend([0; 34]);
+    flac[14..18].copy_from_slice(&[0x0b, 0xb8, 0x02, 0xf0]);
+
+    for (codec, config) in [(b"mp4a", aac), (b"fLaC", flac)] {
+        let mut bytes = vec![31 << 3, 6, b'i', b'a', b'm', b'f', 0, 0];
+        bytes.extend([0, (9 + config.len()) as u8, 0]);
+        bytes.extend_from_slice(codec);
+        bytes.extend([0x80, 8, 0, 0]);
+        bytes.extend(config);
+        bytes.extend([1 << 3, 5, 0, 0, 0, 1, 0, 6 << 3, 1, 0]);
+        let input = write_temp_file("iamf-wrapped", &bytes);
+        let output = write_temp_file("iamf-wrapped-output", &[]);
+        mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&input)]), &output).unwrap();
+        let info = mp4forge::probe::probe_bytes(&fs::read(output).unwrap()).unwrap();
+        assert_eq!(info.tracks[0].timescale, 48_000);
+    }
+}

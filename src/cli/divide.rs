@@ -30,6 +30,7 @@ const SIDX: FourCc = FourCc::from_bytes(*b"sidx");
 const TRAK: FourCc = FourCc::from_bytes(*b"trak");
 const TKHD: FourCc = FourCc::from_bytes(*b"tkhd");
 const TFHD: FourCc = FourCc::from_bytes(*b"tfhd");
+const AVC3: FourCc = FourCc::from_bytes(*b"avc3");
 const AVC1: FourCc = FourCc::from_bytes(*b"avc1");
 const HEV1: FourCc = FourCc::from_bytes(*b"hev1");
 const HVC1: FourCc = FourCc::from_bytes(*b"hvc1");
@@ -1644,7 +1645,7 @@ fn audio_track_kind(track: &DetailedTrackInfo) -> TrackKind {
 
 fn track_layout(track: &DetailedTrackInfo) -> Result<TrackLayout, DivideError> {
     match authoritative_track_format(track) {
-        Some(AVC1) => {
+        Some(format @ (AVC1 | AVC3)) => {
             let avc = track.summary.avc.as_ref().ok_or_else(|| {
                 invalid_input(format!(
                     "track {} is missing the AVC decoder configuration needed for divide playlist signaling.",
@@ -1655,7 +1656,7 @@ fn track_layout(track: &DetailedTrackInfo) -> Result<TrackLayout, DivideError> {
                 role: DivideTrackRole::Video,
                 kind: video_track_kind(track),
                 codecs: format!(
-                    "avc1.{:02x}{:02x}{:02x}",
+                    "{format}.{:02x}{:02x}{:02x}",
                     avc.profile, avc.profile_compatibility, avc.level
                 ),
                 language: normalized_track_language(track),

@@ -10956,7 +10956,7 @@ fn import_raw_iamf_sync(
         height: 0,
         sample_entry_box: parsed.sample_entry_box,
         source_edit_media_time: None,
-        sample_roll_distance: None,
+        sample_roll_distance: parsed.roll_distance,
         samples: imported_samples_from_staged(parsed.samples, source_index),
     })
 }
@@ -10979,7 +10979,7 @@ async fn import_raw_iamf_async(
         height: 0,
         sample_entry_box: parsed.sample_entry_box,
         source_edit_media_time: None,
-        sample_roll_distance: None,
+        sample_roll_distance: parsed.roll_distance,
         samples: imported_samples_from_staged(parsed.samples, source_index),
     })
 }

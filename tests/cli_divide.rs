@@ -2738,3 +2738,15 @@ fn assert_segment_matches(expected: &mp4forge::probe::SegmentInfo, path: &Path) 
     );
     assert_eq!(actual.size, expected.size);
 }
+
+#[test]
+fn divide_and_probe_keep_avc3_signaling() {
+    let mut input = build_divide_input_file();
+    let entry = input.windows(4).position(|code| code == b"avc1").unwrap();
+    input[entry..entry + 4].copy_from_slice(b"avc3");
+    let report = divide::validate_divide_reader(&mut std::io::Cursor::new(&input)).unwrap();
+    assert_eq!(report.tracks[0].sample_entry_type, Some(fourcc("avc3")));
+    let probe = mp4forge::cli::probe::build_report(&mut std::io::Cursor::new(&input)).unwrap();
+    assert_eq!(probe.tracks[0].codec, "avc3.64001F");
+    assert_eq!(probe.tracks[0].width, Some(1920));
+}
