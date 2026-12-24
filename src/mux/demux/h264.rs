@@ -12,6 +12,7 @@ use crate::bitio::BitReader;
 use crate::boxes::AnyTypeBox;
 use crate::boxes::iso14496_12::{
     AVCDecoderConfiguration, AVCParameterSet, Colr, Pasp, SampleEntry, VisualSampleEntry,
+    avc_profile_supports_extensions,
 };
 
 use super::super::MuxError;
@@ -85,7 +86,7 @@ pub(in crate::mux) fn build_h264_sample_entry_from_avc_config_with_box_type_and_
         .collect::<Vec<_>>();
     let sps_info = parse_h264_sps(&sequence_parameter_sets[0], spec)?;
     let mut authored_avcc = avcc.clone();
-    if h264_profile_supports_config_extensions(authored_avcc.profile)
+    if avc_profile_supports_extensions(authored_avcc.profile)
         && !authored_avcc.high_profile_fields_enabled
     {
         authored_avcc.high_profile_fields_enabled = true;
@@ -1076,10 +1077,6 @@ where
     Ok(max_presentation_end.max(decode_time))
 }
 
-const fn h264_profile_supports_config_extensions(profile: u8) -> bool {
-    matches!(profile, 100 | 110 | 122 | 144)
-}
-
 struct H264SpsInfo {
     seq_parameter_set_id: u32,
     width: u16,
@@ -2004,6 +2001,36 @@ mod tests {
                 .iter()
                 .any(|child_box| child_box.get(4..8) == Some(&b"colr"[..]))
         );
+    }
+
+    #[test]
+    fn high_444_import_recovers_missing_avcc_extensions_from_sps() {
+        let avcc = AVCDecoderConfiguration {
+            configuration_version: 1,
+            profile: 244,
+            level: 10,
+            length_size_minus_one: 3,
+            num_of_sequence_parameter_sets: 1,
+            sequence_parameter_sets: vec![AVCParameterSet {
+                length: 25,
+                nal_unit: decode_hex("67f4000a90d9b2884d80880000030008000003001078912cb0"),
+            }],
+            num_of_picture_parameter_sets: 1,
+            picture_parameter_sets: vec![AVCParameterSet {
+                length: 6,
+                nal_unit: decode_hex("68ebe3c44844"),
+            }],
+            ..Default::default()
+        };
+        let (entry, width, height) =
+            build_h264_sample_entry_from_avc_config_with_options(&avcc, "test", false).unwrap();
+        assert_eq!((width, height), (64, 64));
+        let children = visual_sample_entry_immediate_children(&entry).unwrap();
+        let config = children
+            .iter()
+            .find(|child| &child[4..8] == b"avcC")
+            .unwrap();
+        assert!(config.ends_with(&[0xff, 0xfa, 0xfa, 0]));
     }
 
     #[test]

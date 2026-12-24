@@ -1681,6 +1681,36 @@ fn detect_aac_profile_matches_expected_cases() {
 }
 
 #[test]
+fn sample_bitrates_keep_wide_intermediates_through_division() {
+    let timescale = 1_000_000_000;
+    let samples = vec![sample_info(1_000_000, 40_000_000, 0); 3_000];
+    let full_window = 120 * u64::from(timescale);
+    assert_eq!(average_sample_bitrate(&samples, timescale), 200_000_000);
+    for window in [u64::from(timescale), full_window] {
+        assert_eq!(max_sample_bitrate(&samples, timescale, window), 200_000_000);
+    }
+
+    let mut rising = samples;
+    rising.push(sample_info(4_000_000, 40_000_000, 0));
+    assert_eq!(
+        max_sample_bitrate(&rising, timescale, full_window),
+        200_200_000
+    );
+}
+
+#[test]
+fn sample_bitrates_handle_zero_duration_and_saturate_only_the_result() {
+    let zero = [sample_info(u32::MAX, 0, 0)];
+    assert_eq!(average_sample_bitrate(&zero, u32::MAX), 0);
+    assert_eq!(max_sample_bitrate(&zero, u32::MAX, 1), 0);
+
+    let huge = [sample_info(u32::MAX, 1, 0)];
+    assert_eq!(average_sample_bitrate(&huge, u32::MAX), u64::MAX);
+    assert_eq!(max_sample_bitrate(&huge, u32::MAX, 1), u64::MAX);
+    assert_eq!(max_sample_bitrate(&huge, u32::MAX, 0), 0);
+}
+
+#[test]
 fn bitrate_helpers_match_expected_math() {
     let samples = [
         sample_info(100, 10, 0),

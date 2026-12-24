@@ -1881,8 +1881,8 @@ fn render_hevc_nalu_arrays(arrays: &[HEVCNaluArray]) -> String {
     }))
 }
 
-fn avc_profile_supports_extensions(profile: u8) -> bool {
-    matches!(profile, 100 | 110 | 122 | 144)
+pub(crate) const fn avc_profile_supports_extensions(profile: u8) -> bool {
+    matches!(profile, 100 | 110 | 122 | 144 | 244)
 }
 
 fn require_count(

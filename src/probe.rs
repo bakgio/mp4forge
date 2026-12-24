@@ -2710,21 +2710,24 @@ where
     Ok(indices)
 }
 
-/// Returns the average bitrate implied by `samples` in the supplied timescale.
-pub fn average_sample_bitrate(samples: &[SampleInfo], timescale: u32) -> u64 {
-    let total_size = samples
-        .iter()
-        .map(|sample| u64::from(sample.size))
-        .sum::<u64>();
-    let total_duration = samples
-        .iter()
-        .map(|sample| u64::from(sample.time_delta))
-        .sum::<u64>();
-    if total_duration == 0 {
+fn bitrate_from_totals(size: u128, duration: u128, timescale: u32) -> u64 {
+    if duration == 0 {
         return 0;
     }
+    // The scaled bit count can exceed u64 even when the final bitrate fits.
+    let bitrate = size.saturating_mul(8 * u128::from(timescale)) / duration;
+    u64::try_from(bitrate).unwrap_or(u64::MAX)
+}
 
-    8 * total_size * u64::from(timescale) / total_duration
+/// Returns the average bitrate implied by `samples` in the supplied timescale.
+pub fn average_sample_bitrate(samples: &[SampleInfo], timescale: u32) -> u64 {
+    let mut size = 0_u128;
+    let mut duration = 0_u128;
+    for sample in samples {
+        size += u128::from(sample.size);
+        duration += u128::from(sample.time_delta);
+    }
+    bitrate_from_totals(size, duration, timescale)
 }
 
 /// Returns the maximum rolling-window bitrate implied by `samples`.
@@ -2734,32 +2737,27 @@ pub fn max_sample_bitrate(samples: &[SampleInfo], timescale: u32, window_time_de
     }
 
     let mut max_bitrate = 0_u64;
-    let mut size = 0_u64;
-    let mut duration = 0_u64;
+    let window_time_delta = u128::from(window_time_delta);
+    let mut size = 0_u128;
+    let mut duration = 0_u128;
     let mut begin = 0usize;
     let mut end = 0usize;
 
     while end < samples.len() {
         while end < samples.len() {
-            size += u64::from(samples[end].size);
-            duration += u64::from(samples[end].time_delta);
+            size += u128::from(samples[end].size);
+            duration += u128::from(samples[end].time_delta);
             end += 1;
             if duration >= window_time_delta {
                 break;
             }
         }
 
-        if let Some(bitrate) = size
-            .checked_mul(8)
-            .and_then(|bits| bits.checked_mul(u64::from(timescale)))
-            .and_then(|scaled_bits| scaled_bits.checked_div(duration))
-        {
-            max_bitrate = max_bitrate.max(bitrate);
-        }
+        max_bitrate = max_bitrate.max(bitrate_from_totals(size, duration, timescale));
 
         while duration >= window_time_delta && begin < end {
-            size -= u64::from(samples[begin].size);
-            duration -= u64::from(samples[begin].time_delta);
+            size -= u128::from(samples[begin].size);
+            duration -= u128::from(samples[begin].time_delta);
             begin += 1;
         }
     }
@@ -2777,22 +2775,19 @@ pub fn average_segment_bitrate(segments: &[SegmentInfo], track_id: u32, timescal
             total_duration += u128::from(segment.duration);
         }
     }
-    if total_duration == 0 {
-        return 0;
-    }
-
-    u64::try_from(total_size.saturating_mul(8 * u128::from(timescale)) / total_duration)
-        .unwrap_or(u64::MAX)
+    bitrate_from_totals(total_size, total_duration, timescale)
 }
 
 /// Returns the maximum per-segment bitrate implied by `segments` for `track_id`.
 pub fn max_segment_bitrate(segments: &[SegmentInfo], track_id: u32, timescale: u32) -> u64 {
     let mut max_bitrate = 0_u64;
     for segment in segments {
-        if segment.track_id == track_id && segment.duration != 0 {
-            let bitrate =
-                8 * u128::from(segment.size) * u128::from(timescale) / u128::from(segment.duration);
-            max_bitrate = max_bitrate.max(u64::try_from(bitrate).unwrap_or(u64::MAX));
+        if segment.track_id == track_id {
+            max_bitrate = max_bitrate.max(bitrate_from_totals(
+                u128::from(segment.size),
+                u128::from(segment.duration),
+                timescale,
+            ));
         }
     }
     max_bitrate

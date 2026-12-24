@@ -2573,7 +2573,16 @@ async fn async_uuid_and_decoder_configs_roundtrip_reader_first_paths() {
         assert_eq!(any_box.as_any().downcast_ref::<T>().unwrap(), &src);
     }
 
+    let high444 = AVCDecoderConfiguration {
+        profile: 244,
+        high_profile_fields_enabled: true,
+        chroma_format: 3,
+        bit_depth_luma_minus8: 2,
+        bit_depth_chroma_minus8: 2,
+        ..avcc.clone()
+    };
     assert_async_roundtrip(avcc).await;
+    assert_async_roundtrip(high444).await;
     assert_async_roundtrip(hvcc).await;
     assert_async_roundtrip(uuid).await;
 }
@@ -3599,6 +3608,44 @@ fn fixed_point_and_version_helpers_match_expected_values() {
         stpp.auxiliary_mime_types_list(),
         vec!["application/ttml+xml", "text/xml"]
     );
+}
+
+#[test]
+fn avcc_high_444_preserves_optional_extensions_and_checks_their_layout() {
+    let mut payload = vec![1, 244, 0, 10, 0xff, 0xe0, 0];
+    let decode = |bytes: &[u8]| {
+        let mut config = AVCDecoderConfiguration::default();
+        unmarshal(
+            &mut Cursor::new(bytes),
+            bytes.len() as u64,
+            &mut config,
+            None,
+        )?;
+        Ok::<_, CodecError>(config)
+    };
+    assert!(!decode(&payload).unwrap().high_profile_fields_enabled);
+    payload.extend_from_slice(&[0xff, 0xfa, 0xfa, 0]);
+    let config = decode(&payload).unwrap();
+    assert!(config.high_profile_fields_enabled);
+    assert_eq!(config.chroma_format, 3);
+    assert_eq!(config.bit_depth_luma_minus8, 2);
+    assert_eq!(config.bit_depth_chroma_minus8, 2);
+    let mut encoded = Vec::new();
+    marshal(&mut encoded, &config, None).unwrap();
+    assert_eq!(encoded, payload);
+    for len in 8..11 {
+        assert!(decode(&payload[..len]).is_err());
+    }
+    payload[7] = 3;
+    assert!(matches!(
+        decode(&payload),
+        Err(CodecError::ConstantMismatch { .. })
+    ));
+    payload[7] = 0xff;
+    for profile in [66, 77, 88, 255] {
+        payload[1] = profile;
+        assert!(decode(&payload).is_err());
+    }
 }
 
 #[test]
