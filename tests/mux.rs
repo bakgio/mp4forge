@@ -16917,6 +16917,75 @@ async fn copy_planned_payloads_async_supports_seekable_async_readers_and_writers
 }
 
 #[cfg(feature = "async")]
+#[tokio::test]
+async fn async_payload_copy_grows_to_the_chunk_limit_and_reports_short_samples() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    #[derive(Default)]
+    struct Output {
+        bytes: Vec<u8>,
+        writes: Vec<usize>,
+    }
+
+    impl tokio::io::AsyncWrite for Output {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.writes.push(bytes.len());
+            self.bytes.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    const CAP: usize = 256 * 1024;
+    let sizes = [0, 3, CAP - 1, CAP, CAP + 1, 5];
+    let mut offset = 0;
+    let mut items = Vec::new();
+    for (time, size) in sizes.into_iter().enumerate() {
+        items.push(MuxStagedMediaItem::new(
+            0,
+            1,
+            time as u64,
+            1,
+            offset,
+            size as u32,
+        ));
+        offset += size as u64;
+    }
+    let plan = plan_staged_media_items(items, MuxInterleavePolicy::DecodeTime).unwrap();
+    let data: Vec<u8> = (0..offset).map(|i| (i % 251) as u8).collect();
+    let mut output = Output::default();
+    copy_planned_payloads_async(&mut [Cursor::new(&data)], &mut output, &plan)
+        .await
+        .unwrap();
+    assert_eq!(output.writes, [3, CAP - 1, CAP, CAP, 1, 5]);
+    assert_eq!(output.bytes, data);
+
+    // End the input one byte before the oversized sample is complete.
+    let short = &data[..data.len() - 5 - 1];
+    let mut partial = Vec::new();
+    let err = copy_planned_payloads_async(&mut [Cursor::new(short)], &mut partial, &plan)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MuxError::IncompleteCopy { source_index: 0, expected_size, actual_size }
+        if expected_size == CAP as u64 + 1 && actual_size == CAP as u64)
+    );
+    assert_eq!(partial, short);
+}
+
+#[cfg(feature = "async")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copy_planned_payloads_async_progressive_supports_non_seekable_readers() {
     let (mut first_writer, first_source) = tokio::io::duplex(64);

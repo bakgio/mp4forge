@@ -31,7 +31,7 @@ use crate::boxes::iso14496_14::{
 };
 use crate::boxes::metadata::{DATA_TYPE_STRING_UTF8, Data, Id32, Ilst, IlstMetaContainer};
 use crate::codec::{CodecBox, ImmutableBox, MutableBox, marshal, unmarshal};
-use crate::header::BoxInfo;
+use crate::header::{BoxInfo, box_header_size_for_payload};
 use crate::probe::{detect_aac_effective_sample_rate, detect_aac_profile};
 
 #[cfg(feature = "async")]
@@ -3870,16 +3870,11 @@ where
 }
 
 pub(super) fn encode_raw_box(box_type: FourCc, payload: &[u8]) -> Result<Vec<u8>, MuxError> {
-    let mut cursor = Cursor::new(Vec::new());
     let payload_size =
         u64::try_from(payload.len()).map_err(|_| MuxError::LayoutOverflow("box payload"))?;
-    let header = BoxInfo::new(box_type, BoxInfo::new(box_type, 8).size() + payload_size);
-    let written = header.write(&mut cursor)?;
-    if written.payload_size()? != payload_size {
-        return Err(MuxError::LayoutOverflow("box header normalization"));
-    }
-    cursor.get_mut().extend_from_slice(payload);
-    Ok(cursor.into_inner())
+    let mut bytes = encode_header_only(box_type, payload_size, "box payload")?;
+    bytes.extend_from_slice(payload);
+    Ok(bytes)
 }
 
 fn encode_header_only(
@@ -3887,16 +3882,13 @@ fn encode_header_only(
     payload_size: u64,
     field_name: &'static str,
 ) -> Result<Vec<u8>, MuxError> {
-    let mut cursor = Cursor::new(Vec::new());
-    let header = BoxInfo::new(
-        box_type,
-        BoxInfo::new(box_type, 8)
-            .size()
-            .checked_add(payload_size)
-            .ok_or(MuxError::LayoutOverflow(field_name))?,
-    );
-    header.write(&mut cursor)?;
-    Ok(cursor.into_inner())
+    let header_size = box_header_size_for_payload(payload_size);
+    let total_size = payload_size
+        .checked_add(header_size)
+        .ok_or(MuxError::LayoutOverflow(field_name))?;
+    Ok(BoxInfo::new(box_type, total_size)
+        .with_header_size(header_size)
+        .encode())
 }
 
 fn validate_sample_entry_box(config: &MuxTrackConfig) -> Result<(), MuxError> {
@@ -4929,6 +4921,27 @@ mod tests {
         FlatTimingOverride, MuxInterleavePolicy, MuxStagedMediaItem,
         plan_staged_media_items_with_chunk_sample_counts,
     };
+
+    #[test]
+    fn mdat_size_includes_the_encoded_header_width() {
+        let mdat = FourCc::from_bytes(*b"mdat");
+        let last_small = u64::from(u32::MAX) - 8;
+        for (payload, width) in [
+            (0, 8),
+            (last_small, 8),
+            (last_small + 1, 16),
+            (u64::MAX - 16, 16),
+        ] {
+            let bytes = encode_header_only(mdat, payload, "mdat").unwrap();
+            let info = BoxInfo::read(&mut Cursor::new(bytes)).unwrap();
+            assert_eq!(info.header_size(), width);
+            assert_eq!(info.payload_size().unwrap(), payload);
+        }
+        assert!(matches!(
+            encode_header_only(mdat, u64::MAX - 15, "mdat"),
+            Err(MuxError::LayoutOverflow("mdat"))
+        ));
+    }
 
     fn test_prepared_sample(
         decode_time_movie: u64,

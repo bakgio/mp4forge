@@ -3255,7 +3255,7 @@ where
 }
 
 /// Copies the payload bytes described by `plan` from the staged seekable async `sources` into
-/// `writer`.
+/// `writer`. The copy buffer grows with sample size up to 256 KiB and is reused across samples.
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "mux", feature = "async"))))]
 pub async fn copy_planned_payloads_async<R, W>(
@@ -3267,7 +3267,8 @@ where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0_u8; 16 * 1024];
+    const MAX_COPY_CHUNK: u32 = 256 * 1024;
+    let mut buffer = Vec::new();
     let mut cursor = plan.event_graph.cursor();
     while let Some(sample) = cursor.next_sample() {
         let staged = sample.planned_item().staged();
@@ -3279,6 +3280,10 @@ where
         };
 
         source.seek(SeekFrom::Start(staged.data_offset())).await?;
+        let chunk_size = staged.data_size().min(MAX_COPY_CHUNK) as usize;
+        if chunk_size > buffer.len() {
+            buffer.resize(chunk_size.next_power_of_two(), 0);
+        }
         let mut remaining = u64::from(staged.data_size());
         let mut copied = 0_u64;
         while remaining > 0 {

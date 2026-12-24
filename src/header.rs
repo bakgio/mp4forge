@@ -17,6 +17,14 @@ pub const SMALL_HEADER_SIZE: u64 = 8;
 /// Byte width of an MP4 box header that carries a 64-bit size.
 pub const LARGE_HEADER_SIZE: u64 = 16;
 
+pub(crate) fn box_header_size_for_payload(payload_size: u64) -> u64 {
+    if payload_size > u64::from(u32::MAX) - SMALL_HEADER_SIZE {
+        LARGE_HEADER_SIZE
+    } else {
+        SMALL_HEADER_SIZE
+    }
+}
+
 /// Physical header layout used by a serialized box header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderForm {

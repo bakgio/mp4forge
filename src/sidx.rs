@@ -22,7 +22,7 @@ use crate::codec::{CodecBox, CodecError, ImmutableBox, MutableBox, marshal, unma
 use crate::extract::{ExtractError, extract_box_as, extract_boxes};
 #[cfg(feature = "async")]
 use crate::extract::{extract_box_as_async, extract_boxes_async};
-use crate::header::{BoxInfo, HeaderError, LARGE_HEADER_SIZE, SMALL_HEADER_SIZE};
+use crate::header::{BoxInfo, HeaderError, box_header_size_for_payload};
 use crate::walk::BoxPath;
 #[cfg(feature = "async")]
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -2021,14 +2021,6 @@ fn encoded_payload_size(sidx: &Sidx) -> Result<u64, CodecError> {
     let mut payload = Vec::new();
     marshal(&mut payload, sidx, None)?;
     Ok(payload.len() as u64)
-}
-
-fn box_header_size_for_payload(payload_size: u64) -> u64 {
-    if payload_size.saturating_add(SMALL_HEADER_SIZE) > u32::MAX as u64 {
-        LARGE_HEADER_SIZE
-    } else {
-        SMALL_HEADER_SIZE
-    }
 }
 
 struct EncodedRewrittenSidx {
