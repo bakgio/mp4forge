@@ -2913,7 +2913,7 @@ fn build_mvhd(
     Ok(mvhd)
 }
 
-fn flat_movie_header_timescale(file_config: &MuxFileConfig) -> u32 {
+pub(super) fn flat_movie_header_timescale(file_config: &MuxFileConfig) -> u32 {
     if file_config.auto_flat_profile() && !file_config.preserve_auto_flat_movie_timescale() {
         AUTO_FLAT_MOVIE_TIMESCALE
     } else {
@@ -2922,6 +2922,9 @@ fn flat_movie_header_timescale(file_config: &MuxFileConfig) -> u32 {
 }
 
 fn flat_movie_duration(track: &PreparedTrack<'_>, movie_timescale: u32) -> u64 {
+    if let Some(duration) = track.config.rescaled_edit_duration {
+        return duration;
+    }
     let presentation_duration_media = track
         .flat_timing_override
         .map(|override_value| override_value.presentation_duration)
@@ -3025,7 +3028,7 @@ fn build_tkhd_with_movie_timescale(
     } else {
         tkhd.duration_v0 = movie_duration as u32;
     }
-    tkhd.layer = 0;
+    tkhd.layer = track.config.layer;
     tkhd.alternate_group = track.config.alternate_group();
     tkhd.volume = track.config.volume();
     tkhd.matrix = track.config.matrix();
@@ -3057,12 +3060,12 @@ fn build_mdia_bytes(
         mdat_header_size,
         mdat_data_start,
     )?;
-    let children = [
-        encode_typed_box(&mdhd, &[])?,
-        encode_typed_box(&hdlr, &[])?,
-        minf,
-    ]
-    .concat();
+    let mut children = encode_typed_box(&mdhd, &[])?;
+    children.extend(encode_typed_box(&hdlr, &[])?);
+    if let Some(elng) = &track.config.extended_language_box {
+        children.extend_from_slice(elng);
+    }
+    children.extend(minf);
     encode_typed_box(&Mdia, &children)
 }
 

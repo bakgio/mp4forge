@@ -1085,6 +1085,7 @@ struct ImportedMp4TrackCarry {
     source_had_empty_stts: bool,
     source_sync_samples: Option<Vec<bool>>,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
 }
 
@@ -1113,6 +1114,7 @@ impl PreservedAuthorityFlatVideoAlignment {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ImportedTrackHeaderPolicy {
+    layer: i16,
     tkhd_flags: u32,
     alternate_group: i16,
     volume: i16,
@@ -1135,6 +1137,7 @@ const DEFAULT_IMPORTED_TKHD_MATRIX: [i32; 9] =
 
 const fn default_imported_track_header_policy(kind: MuxTrackKind) -> ImportedTrackHeaderPolicy {
     ImportedTrackHeaderPolicy {
+        layer: 0,
         tkhd_flags: DEFAULT_IMPORTED_TKHD_FLAGS,
         alternate_group: match kind {
             MuxTrackKind::Audio => 1,
@@ -1889,12 +1892,12 @@ fn finish_prepared_request(
                 preserved_flat_trak_boxes,
             )?;
         }
-        preserved_flat_trak_boxes = filter_preserved_flat_trak_boxes_for_output(
+        let rescaled_edit_duration = prepare_flat_edit_boxes(
             imported_track,
-            movie_timescale,
+            super::mp4::flat_movie_header_timescale(&file_config),
             request.output_layout(),
-            preserved_flat_trak_boxes,
-        );
+            &mut preserved_flat_trak_boxes,
+        )?;
         let normalized_sample_entry_box = normalize_imported_sample_entry_box(
             imported_track,
             imported_mp4_carry,
@@ -2685,9 +2688,18 @@ fn finish_prepared_request(
         } else {
             config
         };
-        let config = config
+        let mut config = config
             .with_preserved_flat_stbl_boxes(preserved_flat_stbl_boxes)
             .with_preserved_flat_trak_boxes(preserved_flat_trak_boxes);
+        if request.output_layout() == MuxOutputLayout::Flat {
+            config.layer = imported_track
+                .mux_policy
+                .header_policy()
+                .map_or(0, |policy| policy.layer);
+            config.extended_language_box =
+                imported_mp4_carry.and_then(|carry| carry.extended_language_box.clone());
+            config.rescaled_edit_duration = rescaled_edit_duration;
+        }
         track_configs.push(config);
     }
 
@@ -3294,8 +3306,12 @@ fn merge_flat_destination_append_tracks(
                     && imported_track_single_source_index(candidate)
                         == Some(destination_source_index))
                 .then(|| {
-                    flat_destination_append_mode(candidate, &imported_tracks[index])
-                        .map(|mode| (candidate_index, mode))
+                    flat_destination_append_mode(
+                        candidate,
+                        &imported_tracks[index],
+                        selected_carries,
+                    )
+                    .map(|mode| (candidate_index, mode))
                 })
                 .flatten()
             })
@@ -3353,13 +3369,24 @@ enum FlatDestinationAppendMode {
 fn flat_destination_append_mode(
     destination: &ImportedTrack,
     incoming: &ImportedTrack,
+    selected_carries: &SelectedImportedMp4CarryMap,
 ) -> Option<FlatDestinationAppendMode> {
+    let language_box = |track: &ImportedTrack| {
+        imported_track_selected_mp4_carry(track, selected_carries)
+            .and_then(|carry| carry.extended_language_box.as_deref())
+    };
     if incoming.kind.is_video() {
         return None;
     }
     if !(destination.kind == incoming.kind
         && destination.timescale == incoming.timescale
         && destination.language == incoming.language
+        && language_box(destination) == language_box(incoming)
+        && destination
+            .mux_policy
+            .header_policy()
+            .map_or(0, |p| p.layer)
+            == incoming.mux_policy.header_policy().map_or(0, |p| p.layer)
         && destination.width == incoming.width
         && destination.height == incoming.height
         && destination.source_edit_media_time.is_none()
@@ -4179,6 +4206,10 @@ where
     let mut carries_by_track_id = BTreeMap::new();
     let mut source_segments = Vec::<SegmentedMuxSourceSegment>::new();
     let mut uses_external_data_reference = false;
+    let mut offsets = Mp4ImportOffsets {
+        file_size: source_file_size,
+        next_external: source_file_size,
+    };
     if let Some(metadata_reader) = compressed_root_cursor.as_mut() {
         for trak_info in track_infos {
             if let Some(selector) = selector
@@ -4197,7 +4228,7 @@ where
                 source_index,
                 fragmented_hint,
                 source_movie_timescale,
-                source_file_size,
+                &mut offsets,
                 reader,
                 components,
             )? {
@@ -4219,7 +4250,7 @@ where
                 source_index,
                 fragmented_hint,
                 source_movie_timescale,
-                source_file_size,
+                &mut offsets,
                 reader,
                 &trak_info,
             )? {
@@ -4277,6 +4308,7 @@ struct ParsedTrackCandidateComponents {
     sample_roll_distance: Option<i16>,
     emit_roll_sbgp: bool,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
     stts: Option<Stts>,
     ctts: Option<Ctts>,
@@ -4360,6 +4392,10 @@ where
     let mut carries_by_track_id = BTreeMap::new();
     let mut source_segments = Vec::<SegmentedMuxSourceSegment>::new();
     let mut uses_external_data_reference = false;
+    let mut offsets = Mp4ImportOffsets {
+        file_size: source_file_size,
+        next_external: source_file_size,
+    };
     if let Some(metadata_reader) = compressed_root_cursor.as_mut() {
         for trak_info in track_infos {
             if let Some(selector) = selector
@@ -4378,7 +4414,7 @@ where
                 source_index,
                 fragmented_hint,
                 source_movie_timescale,
-                source_file_size,
+                &mut offsets,
                 reader,
                 components,
             )
@@ -4402,7 +4438,7 @@ where
                 source_index,
                 fragmented_hint,
                 source_movie_timescale,
-                source_file_size,
+                &mut offsets,
                 reader,
                 &trak_info,
             )
@@ -5511,7 +5547,7 @@ fn parse_track_candidate_sync<R>(
     source_index: usize,
     fragmented_hint: bool,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     reader: &mut R,
     trak_info: &HeaderInfo,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
@@ -5525,7 +5561,7 @@ where
         source_index,
         fragmented_hint,
         source_movie_timescale,
-        source_file_size,
+        offsets,
         reader,
         components,
     )
@@ -5537,7 +5573,7 @@ async fn parse_track_candidate_async<R>(
     source_index: usize,
     fragmented_hint: bool,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     reader: &mut R,
     trak_info: &HeaderInfo,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
@@ -5551,7 +5587,7 @@ where
         source_index,
         fragmented_hint,
         source_movie_timescale,
-        source_file_size,
+        offsets,
         reader,
         components,
     )
@@ -5628,6 +5664,13 @@ where
         BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"sbgp")]),
     )?;
     let preserved_flat_stbl_boxes = extract_preserved_flat_stbl_boxes_sync(reader, &stbl_info)?;
+    let extended_language_box = extract_box_bytes(
+        reader,
+        Some(trak_info),
+        BoxPath::from([MDIA, FourCc::from_bytes(*b"elng")]),
+    )?
+    .into_iter()
+    .next();
     let mut preserved_flat_trak_boxes =
         extract_box_bytes(reader, Some(trak_info), BoxPath::from([EDTS]))?;
     preserved_flat_trak_boxes.extend(extract_box_bytes(
@@ -5708,6 +5751,7 @@ where
         sample_roll_distance: extracted_sample_roll_distance(sgpd.as_ref()),
         emit_roll_sbgp: extracted_roll_sbgp_present(sbgp.as_ref()),
         preserved_flat_stbl_boxes,
+        extended_language_box,
         preserved_flat_trak_boxes,
         stts,
         ctts,
@@ -5802,6 +5846,14 @@ where
     .await?;
     let preserved_flat_stbl_boxes =
         extract_preserved_flat_stbl_boxes_async(reader, &stbl_info).await?;
+    let extended_language_box = extract_box_bytes_async(
+        reader,
+        Some(trak_info),
+        BoxPath::from([MDIA, FourCc::from_bytes(*b"elng")]),
+    )
+    .await?
+    .into_iter()
+    .next();
     let mut preserved_flat_trak_boxes =
         extract_box_bytes_async(reader, Some(trak_info), BoxPath::from([EDTS])).await?;
     preserved_flat_trak_boxes
@@ -5888,6 +5940,7 @@ where
         sample_roll_distance: extracted_sample_roll_distance(sgpd.as_ref()),
         emit_roll_sbgp: extracted_roll_sbgp_present(sbgp.as_ref()),
         preserved_flat_stbl_boxes,
+        extended_language_box,
         preserved_flat_trak_boxes,
         stts,
         ctts,
@@ -5904,7 +5957,7 @@ fn finish_parsed_track_candidate_sync<R>(
     source_index: usize,
     fragmented_hint: bool,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     reader: &mut R,
     components: ParsedTrackCandidateComponents,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
@@ -5932,6 +5985,7 @@ where
             None,
             None,
             components.preserved_flat_stbl_boxes,
+            components.extended_language_box,
             components.preserved_flat_trak_boxes,
             Vec::new(),
         );
@@ -5957,7 +6011,7 @@ where
         components.elst,
         components.elst_box_size,
         source_movie_timescale,
-        source_file_size,
+        offsets,
         components.sample_roll_distance,
         components.emit_roll_sbgp,
         components.stsc.ok_or(MuxError::UnsupportedTrackImport {
@@ -5974,6 +6028,7 @@ where
         components.co64,
         components.stss,
         components.preserved_flat_stbl_boxes,
+        components.extended_language_box,
         components.preserved_flat_trak_boxes,
     )
 }
@@ -5984,7 +6039,7 @@ async fn finish_parsed_track_candidate_async<R>(
     source_index: usize,
     fragmented_hint: bool,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     reader: &mut R,
     components: ParsedTrackCandidateComponents,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
@@ -6012,6 +6067,7 @@ where
             None,
             None,
             components.preserved_flat_stbl_boxes,
+            components.extended_language_box,
             components.preserved_flat_trak_boxes,
             Vec::new(),
         );
@@ -6037,7 +6093,7 @@ where
         components.elst,
         components.elst_box_size,
         source_movie_timescale,
-        source_file_size,
+        offsets,
         components.sample_roll_distance,
         components.emit_roll_sbgp,
         components.stsc.ok_or(MuxError::UnsupportedTrackImport {
@@ -6054,6 +6110,7 @@ where
         components.co64,
         components.stss,
         components.preserved_flat_stbl_boxes,
+        components.extended_language_box,
         components.preserved_flat_trak_boxes,
     )
     .await
@@ -6076,7 +6133,7 @@ fn parse_track_candidate_from_components<R>(
     elst: Option<Elst>,
     elst_box_size: Option<u64>,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     sample_roll_distance: Option<i16>,
     emit_roll_sbgp: bool,
     stsc: Stsc,
@@ -6085,6 +6142,7 @@ fn parse_track_candidate_from_components<R>(
     co64: Option<Co64>,
     stss: Option<Stss>,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
 where
@@ -6132,13 +6190,13 @@ where
             &sample_offsets,
             &sample_sizes,
             &sample_data_references,
-            source_file_size,
+            offsets.file_size,
         )?;
     } else {
         let available_sample_count = imported_sample_prefix_len_within_source_file(
             &sample_offsets,
             &sample_sizes,
-            source_file_size,
+            offsets.file_size,
         );
         if available_sample_count < sample_sizes.len() {
             sample_sizes.truncate(available_sample_count);
@@ -6159,7 +6217,7 @@ where
         if should_drop_truncated_terminal_imported_sample(
             sample_offsets.last().copied(),
             sample_sizes.last().copied(),
-            source_file_size,
+            offsets.file_size,
         ) {
             sample_sizes.pop();
             sample_durations.pop();
@@ -6221,7 +6279,7 @@ where
         &sample_offsets,
         &sample_sizes,
         &sample_data_references,
-        source_file_size,
+        &mut offsets.next_external,
     )?;
     let source_segments = sample_source_segments(
         path,
@@ -6265,6 +6323,7 @@ where
         Some(sample_description_indices),
         source_sync_samples,
         preserved_flat_stbl_boxes,
+        extended_language_box,
         preserved_flat_trak_boxes,
         samples,
     )?;
@@ -6293,7 +6352,7 @@ async fn parse_track_candidate_from_components_async<R>(
     elst: Option<Elst>,
     elst_box_size: Option<u64>,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     sample_roll_distance: Option<i16>,
     emit_roll_sbgp: bool,
     stsc: Stsc,
@@ -6302,6 +6361,7 @@ async fn parse_track_candidate_from_components_async<R>(
     co64: Option<Co64>,
     stss: Option<Stss>,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
 where
@@ -6349,14 +6409,14 @@ where
             &sample_offsets,
             &sample_sizes,
             &sample_data_references,
-            source_file_size,
+            offsets.file_size,
         )
         .await?;
     } else {
         let available_sample_count = imported_sample_prefix_len_within_source_file(
             &sample_offsets,
             &sample_sizes,
-            source_file_size,
+            offsets.file_size,
         );
         if available_sample_count < sample_sizes.len() {
             sample_sizes.truncate(available_sample_count);
@@ -6377,7 +6437,7 @@ where
         if should_drop_truncated_terminal_imported_sample(
             sample_offsets.last().copied(),
             sample_sizes.last().copied(),
-            source_file_size,
+            offsets.file_size,
         ) {
             sample_sizes.pop();
             sample_durations.pop();
@@ -6442,7 +6502,7 @@ where
         &sample_offsets,
         &sample_sizes,
         &sample_data_references,
-        source_file_size,
+        &mut offsets.next_external,
     )?;
     let source_segments = sample_source_segments(
         path,
@@ -6486,6 +6546,7 @@ where
         Some(sample_description_indices),
         source_sync_samples,
         preserved_flat_stbl_boxes,
+        extended_language_box,
         preserved_flat_trak_boxes,
         samples,
     )?;
@@ -6517,6 +6578,7 @@ fn build_track_candidate_from_components(
     sample_description_indices: Option<Vec<u32>>,
     source_sync_samples: Option<Vec<bool>>,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
     samples: Vec<CandidateSample>,
 ) -> Result<Option<ParsedMp4Track>, MuxError> {
@@ -6594,6 +6656,7 @@ fn build_track_candidate_from_components(
                 .and_then(|value| (!value.name.is_empty()).then_some(value.name))
                 .unwrap_or_else(|| default_handler_name_for_kind(kind).to_string()),
             mux_policy: mux_policy.with_header_policy(ImportedTrackHeaderPolicy {
+                layer: tkhd.layer,
                 tkhd_flags,
                 alternate_group,
                 volume,
@@ -6624,6 +6687,7 @@ fn build_track_candidate_from_components(
             source_had_empty_stts,
             source_sync_samples,
             preserved_flat_stbl_boxes,
+            extended_language_box,
             preserved_flat_trak_boxes,
         },
         source_segments: Vec::new(),
@@ -6662,22 +6726,26 @@ fn imported_sample_prefix_len_within_source_file(
         .unwrap_or(sample_sizes.len())
 }
 
+struct Mp4ImportOffsets {
+    file_size: u64,
+    next_external: u64,
+}
+
 fn resolved_sample_logical_offsets(
     sample_offsets: &[u64],
     sample_sizes: &[u32],
     data_references: &[ImportedDataReference],
-    source_file_size: u64,
+    next_external_offset: &mut u64,
 ) -> Result<Vec<u64>, MuxError> {
     let mut resolved = sample_offsets.to_vec();
-    let mut next_external_offset = source_file_size;
     for ((resolved_offset, sample_size), data_reference) in resolved
         .iter_mut()
         .zip(sample_sizes.iter().copied())
         .zip(data_references.iter())
     {
         if matches!(data_reference, ImportedDataReference::LocalFile(_)) {
-            *resolved_offset = next_external_offset;
-            next_external_offset = next_external_offset
+            *resolved_offset = *next_external_offset;
+            *next_external_offset = next_external_offset
                 .checked_add(u64::from(sample_size))
                 .ok_or(MuxError::LayoutOverflow(
                     "external data-reference logical offset",
@@ -7630,26 +7698,83 @@ fn remap_tref_box(
     Ok(remapped)
 }
 
-fn filter_preserved_flat_trak_boxes_for_output(
+fn prepare_flat_edit_boxes(
     imported_track: &ImportedTrack,
     movie_timescale: u32,
     output_layout: MuxOutputLayout,
-    preserved_flat_trak_boxes: Vec<Vec<u8>>,
-) -> Vec<Vec<u8>> {
-    let source_movie_timescale = imported_track
+    boxes: &mut Vec<Vec<u8>>,
+) -> Result<Option<u64>, MuxError> {
+    let source_timescale = imported_track
         .mux_policy
         .header_policy()
-        .and_then(|policy| policy.source_movie_timescale);
-    let preserve_flat_edts =
-        output_layout == MuxOutputLayout::Flat && source_movie_timescale == Some(movie_timescale);
-    preserved_flat_trak_boxes
-        .into_iter()
-        .filter(|box_bytes| {
-            box_header_type(box_bytes) != Some(EDTS)
-                || (preserve_flat_edts
-                    && preserved_flat_edts_has_material_timing(imported_track, box_bytes))
-        })
-        .collect()
+        .and_then(|policy| policy.source_movie_timescale)
+        .filter(|&scale| scale != 0);
+    boxes.retain(|bytes| {
+        box_header_type(bytes) != Some(EDTS)
+            || (output_layout == MuxOutputLayout::Flat
+                && source_timescale.is_some()
+                && preserved_flat_edts_has_material_timing(imported_track, bytes))
+    });
+    let Some(source_timescale) = source_timescale.filter(|&scale| scale != movie_timescale) else {
+        return Ok(None);
+    };
+    let Some(edts) = boxes
+        .iter_mut()
+        .find(|bytes| box_header_type(bytes) == Some(EDTS))
+    else {
+        return Ok(None);
+    };
+    rescale_flat_edit_list(edts, source_timescale, movie_timescale)
+}
+
+fn rescale_flat_edit_list(
+    edts: &mut Vec<u8>,
+    source_scale: u32,
+    output_scale: u32,
+) -> Result<Option<u64>, MuxError> {
+    let mut reader = Cursor::new(edts.as_slice());
+    let path = BoxPath::from([EDTS, ELST]);
+    let infos = extract_box(&mut reader, None, path.clone())?;
+    let Some(info) = infos.first() else {
+        return Ok(None);
+    };
+    let mut lists = extract_box_as::<_, Elst>(&mut reader, None, path)?;
+    let Some(list) = lists.first_mut() else {
+        return Ok(None);
+    };
+
+    // Scale edit boundaries so rounding cannot accumulate across successive edits.
+    let mut source_end = 0u128;
+    let mut output_end = 0u64;
+    let mut wide = list.version() == 1;
+    for index in 0..list.entries.len() {
+        source_end += u128::from(list.segment_duration(index));
+        let next_end = u64::try_from(
+            (source_end * u128::from(output_scale) + u128::from(source_scale / 2))
+                / u128::from(source_scale),
+        )
+        .map_err(|_| MuxError::LayoutOverflow("rescaled edit duration"))?;
+        let duration = next_end - output_end;
+        let media_time = list.media_time(index);
+        let entry = &mut list.entries[index];
+        entry.segment_duration_v1 = duration;
+        entry.media_time_v1 = media_time;
+        if let Ok(short) = u32::try_from(duration) {
+            entry.segment_duration_v0 = short;
+        } else {
+            wide = true;
+        }
+        output_end = next_end;
+    }
+    list.set_version(u8::from(wide));
+    let outer = HeaderInfo::read(&mut Cursor::new(edts.as_slice()))?;
+    let start = info.offset() as usize;
+    let end = start + info.size() as usize;
+    let mut children = edts[outer.header_size() as usize..start].to_vec();
+    children.extend(super::mp4::encode_typed_box(list, &[])?);
+    children.extend_from_slice(&edts[end..]);
+    *edts = super::mp4::encode_raw_box(EDTS, &children)?;
+    Ok(Some(output_end))
 }
 
 fn preserved_flat_edts_has_material_timing(

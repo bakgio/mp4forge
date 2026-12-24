@@ -5931,6 +5931,77 @@ fn mux_to_path_rewrites_local_data_reference_samples_into_self_contained_output(
     assert_eq!(&sample_entries[0][14..16], &1_u16.to_be_bytes());
 }
 
+fn external_audio_pair() -> (TestTempPath, TestTempPath) {
+    build_external_audio_movie(
+        "referenced-tracks",
+        b"xxa1a2xxb1b2",
+        &[2, 2],
+        &[(2, -1, Some("zh-Hant-TW")), (8, 2, Some("zh-Hans-CN"))],
+    )
+}
+
+fn assert_external_audio_pair(output: &Path) {
+    let bytes = fs::read(output).unwrap();
+    let headers = extract_boxes::<Tkhd>(
+        &bytes,
+        BoxPath::from([fourcc("moov"), fourcc("trak"), fourcc("tkhd")]),
+    );
+    assert_eq!((headers[0].layer, headers[1].layer), (-1, 2));
+    let tags = extract_boxes::<mp4forge::boxes::iso14496_12::Elng>(
+        &bytes,
+        BoxPath::from([
+            fourcc("moov"),
+            fourcc("trak"),
+            fourcc("mdia"),
+            fourcc("elng"),
+        ]),
+    );
+    assert_eq!(
+        tags.iter()
+            .map(|tag| tag.extended_language.as_str())
+            .collect::<Vec<_>>(),
+        ["zh-Hant-TW", "zh-Hans-CN"]
+    );
+    for (occurrence, expected) in [(1, b"a1a2"), (2, b"b1b2")] {
+        let selected = write_temp_file("one-referenced-track", &[]);
+        let request = MuxRequest::new(vec![MuxTrackSpec::mp4(
+            output,
+            MuxMp4TrackSelector::Audio { occurrence },
+        )]);
+        mux_to_path(&request, &selected).unwrap();
+        let data = fs::read(selected).unwrap();
+        assert_eq!(mdat_payload(&data, read_root_boxes(&data)[2]), expected);
+    }
+}
+
+#[test]
+fn flat_import_preserves_multiple_external_tracks_and_their_metadata() {
+    let (source, media) = external_audio_pair();
+    let output = write_temp_file("self-contained-track-pair", &[]);
+    mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&source)]), &output).unwrap();
+    drop(media);
+    assert_external_audio_pair(&output);
+    let incoming = build_video_input_file("additional-video", fourcc("isom"), &[b"video"]);
+    mux_into_path(
+        &MuxRequest::new(vec![MuxTrackSpec::path(&incoming)]),
+        &output,
+    )
+    .unwrap();
+    assert_external_audio_pair(&output);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_flat_import_preserves_multiple_external_tracks_and_their_metadata() {
+    let (source, media) = external_audio_pair();
+    let output = write_temp_file("async-self-contained-track-pair", &[]);
+    mux_to_path_async(&MuxRequest::new(vec![MuxTrackSpec::path(&source)]), &output)
+        .await
+        .unwrap();
+    drop(media);
+    assert_external_audio_pair(&output);
+}
+
 #[test]
 fn mux_to_path_rejects_missing_local_data_reference_before_output_mutation() {
     let (input, reference_media) = build_external_reference_audio_input_file(
@@ -7641,6 +7712,73 @@ fn mux_to_path_flat_mode_preserves_multi_entry_edit_list_when_timescale_matches(
     assert_eq!(elst_boxes.len(), 1);
     assert_eq!(elst_boxes[0].entry_count, 3);
     assert_eq!(elst_boxes[0].entries, edit_entries);
+}
+
+#[test]
+fn flat_destination_rescales_edit_boundaries_and_promotes_wide_durations() {
+    let samples = [TestMuxSample {
+        bytes: b"data",
+        duration: 30,
+        composition_time_offset: 0,
+        is_sync_sample: true,
+    }];
+    for (empty_duration, scale, expected, version) in [
+        (5u32, 90_000, [450u64, 1_800, 450], 0),
+        (5, 333, [2, 6, 2], 0),
+        (50_000_000, 90_000, [4_500_000_000, 1_800, 450], 1),
+    ] {
+        let entries =
+            [(empty_duration, -1, 1), (20, 10, 1), (5, 20, 0)].map(|(duration, time, rate)| {
+                ElstEntry {
+                    segment_duration_v0: duration,
+                    media_time_v0: time,
+                    media_rate_integer: rate,
+                    ..Default::default()
+                }
+            });
+        let source = build_imported_track_input_file_with_edit_entries(
+            "edited-audio",
+            &MuxFileConfig::new(1_000),
+            &MuxTrackConfig::new_audio(1, 1_000, audio_sample_entry_box()),
+            empty_duration + 25,
+            Some(&entries),
+            &samples,
+        );
+        let destination = build_imported_track_input_file(
+            "edit-destination",
+            &MuxFileConfig::new(scale),
+            &MuxTrackConfig::new_video(1, 1_000, 16, 16, video_sample_entry_box()),
+            1,
+            &samples,
+        );
+        mux_into_path(
+            &MuxRequest::new(vec![MuxTrackSpec::path(&source)]),
+            &destination,
+        )
+        .unwrap();
+        let data = fs::read(&destination).unwrap();
+        let edits = extract_boxes::<Elst>(
+            &data,
+            BoxPath::from([
+                fourcc("moov"),
+                fourcc("trak"),
+                fourcc("edts"),
+                fourcc("elst"),
+            ]),
+        );
+        let edit = edits.iter().find(|edit| edit.entry_count == 3).unwrap();
+        assert_eq!(edit.version(), version);
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(edit.segment_duration(i), expected[i]);
+            assert_eq!(edit.media_time(i), i64::from(entry.media_time_v0));
+            assert_eq!(edit.entries[i].media_rate_integer, entry.media_rate_integer);
+        }
+        let headers = extract_boxes::<Tkhd>(
+            &data,
+            BoxPath::from([fourcc("moov"), fourcc("trak"), fourcc("tkhd")]),
+        );
+        assert_eq!(headers[1].duration(), expected.iter().sum::<u64>());
+    }
 }
 
 #[test]
@@ -18309,6 +18447,15 @@ fn build_external_reference_audio_input_file(
     referenced_media: &[u8],
     sample_sizes: &[u32],
 ) -> (TestTempPath, TestTempPath) {
+    build_external_audio_movie(prefix, referenced_media, sample_sizes, &[(2, 0, None)])
+}
+
+fn build_external_audio_movie(
+    prefix: &str,
+    referenced_media: &[u8],
+    sample_sizes: &[u32],
+    tracks: &[(u64, i16, Option<&str>)],
+) -> (TestTempPath, TestTempPath) {
     let reference_path =
         write_temp_file_with_extension(&format!("{prefix}-media"), "bin", referenced_media);
     let reference_name = reference_path
@@ -18324,18 +18471,53 @@ fn build_external_reference_audio_input_file(
     mvhd.duration_v0 = sample_sizes.len() as u32 * 10;
     mvhd.rate = 1 << 16;
     mvhd.volume = 1 << 8;
-    mvhd.next_track_id = 2;
+    mvhd.next_track_id = tracks.len() as u32 + 1;
     let mvhd_bytes = encode_supported_box(&mvhd, &[]);
 
+    let mut children = mvhd_bytes;
+    for (index, &(offset, layer, language)) in tracks.iter().enumerate() {
+        children.extend(build_external_audio_track(
+            index as u32 + 1,
+            mvhd.duration_v0,
+            &reference_name,
+            sample_sizes,
+            offset,
+            layer,
+            language,
+        ));
+    }
+    let moov_bytes = encode_supported_box(&Moov, &children);
+    let ftyp_bytes = encode_supported_box(
+        &Ftyp {
+            major_brand: fourcc("isom"),
+            minor_version: 0,
+            compatible_brands: vec![fourcc("isom"), fourcc("mp42")],
+        },
+        &[],
+    );
+    let input_path = write_temp_file(prefix, &[ftyp_bytes, moov_bytes].concat());
+    (input_path, reference_path)
+}
+
+fn build_external_audio_track(
+    track_id: u32,
+    duration: u32,
+    reference_name: &str,
+    sample_sizes: &[u32],
+    offset: u64,
+    layer: i16,
+    language: Option<&str>,
+) -> Vec<u8> {
     let mut tkhd = Tkhd::default();
-    tkhd.track_id = 1;
-    tkhd.duration_v0 = mvhd.duration_v0;
+    tkhd.track_id = track_id;
+    tkhd.layer = layer;
+    tkhd.duration_v0 = duration;
     tkhd.volume = 1 << 8;
     let tkhd_bytes = encode_supported_box(&tkhd, &[]);
 
     let mut mdhd = Mdhd::default();
     mdhd.timescale = 1_000;
-    mdhd.duration_v0 = mvhd.duration_v0;
+    mdhd.duration_v0 = duration;
     mdhd.language = encode_mdhd_language(*b"und");
     let mdhd_bytes = encode_supported_box(&mdhd, &[]);
 
@@ -18345,7 +18527,7 @@ fn build_external_reference_audio_input_file(
     let hdlr_bytes = encode_supported_box(&hdlr, &[]);
 
     let mut url = Url::default();
-    url.location = reference_name;
+    url.location = reference_name.to_owned();
     let mut dref = Dref::default();
     dref.entry_count = 1;
     let dref_bytes = encode_supported_box(&dref, &encode_supported_box(&url, &[]));
@@ -18379,7 +18561,7 @@ fn build_external_reference_audio_input_file(
 
     let mut co64 = Co64::default();
     co64.entry_count = 1;
-    co64.chunk_offset = vec![2];
+    co64.chunk_offset = vec![offset];
     let co64_bytes = encode_supported_box(&co64, &[]);
 
     let stbl_bytes = encode_supported_box(
@@ -18395,19 +18577,14 @@ fn build_external_reference_audio_input_file(
         ]
         .concat(),
     );
-    let mdia_bytes = encode_supported_box(&Mdia, &[mdhd_bytes, hdlr_bytes, minf_bytes].concat());
-    let trak_bytes = encode_supported_box(&Trak, &[tkhd_bytes, mdia_bytes].concat());
-    let moov_bytes = encode_supported_box(&Moov, &[mvhd_bytes, trak_bytes].concat());
-    let ftyp_bytes = encode_supported_box(
-        &Ftyp {
-            major_brand: fourcc("isom"),
-            minor_version: 0,
-            compatible_brands: vec![fourcc("isom"), fourcc("mp42")],
-        },
-        &[],
-    );
-    let input_path = write_temp_file(prefix, &[ftyp_bytes, moov_bytes].concat());
-    (input_path, reference_path)
+    let mut children = vec![mdhd_bytes, hdlr_bytes, minf_bytes];
+    if let Some(tag) = language {
+        let mut elng = mp4forge::boxes::iso14496_12::Elng::default();
+        elng.extended_language = tag.to_owned();
+        children.push(encode_supported_box(&elng, &[]));
+    }
+    let mdia_bytes = encode_supported_box(&Mdia, &children.concat());
+    encode_supported_box(&Trak, &[tkhd_bytes, mdia_bytes].concat())
 }
 
 fn audio_sample_entry_box() -> Vec<u8> {

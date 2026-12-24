@@ -609,6 +609,7 @@ fn restore_preserved_imported_source_sync_samples_restores_explicit_avc_table() 
         source_had_empty_stts: false,
         source_sync_samples: Some(vec![true, false, false]),
         preserved_flat_stbl_boxes: Vec::new(),
+        extended_language_box: None,
         preserved_flat_trak_boxes: Vec::new(),
     };
 
@@ -662,6 +663,7 @@ fn restore_preserved_imported_source_sync_samples_keeps_first_only_widening() {
         source_had_empty_stts: false,
         source_sync_samples: Some(vec![true, false]),
         preserved_flat_stbl_boxes: Vec::new(),
+        extended_language_box: None,
         preserved_flat_trak_boxes: Vec::new(),
     };
 
@@ -1406,6 +1408,7 @@ fn preserved_imported_flat_audio_chunk_sample_counts_derives_terminal_partial_ch
         source_had_empty_stts: false,
         source_sync_samples: None,
         preserved_flat_stbl_boxes: Vec::new(),
+        extended_language_box: None,
         preserved_flat_trak_boxes: Vec::new(),
     };
     let mut imported_track = imported_track;
@@ -1474,6 +1477,7 @@ fn preserved_imported_flat_audio_chunk_sample_counts_prefers_explicit_counts_for
         source_had_empty_stts: false,
         source_sync_samples: None,
         preserved_flat_stbl_boxes: Vec::new(),
+        extended_language_box: None,
         preserved_flat_trak_boxes: Vec::new(),
     };
 
@@ -1511,6 +1515,7 @@ fn preserved_imported_flat_audio_chunk_sample_counts_normalizes_multichannel_vor
         source_had_empty_stts: false,
         source_sync_samples: None,
         preserved_flat_stbl_boxes: Vec::new(),
+        extended_language_box: None,
         preserved_flat_trak_boxes: Vec::new(),
     };
 
@@ -1551,6 +1556,7 @@ fn preserved_imported_flat_audio_chunk_sample_counts_normalizes_vorbis_mp4a() {
         source_had_empty_stts: false,
         source_sync_samples: None,
         preserved_flat_stbl_boxes: Vec::new(),
+        extended_language_box: None,
         preserved_flat_trak_boxes: Vec::new(),
     };
 
@@ -2284,6 +2290,7 @@ fn generated_flat_stbl_boxes_for_imported_ac3_track_with_empty_stts_adds_zero_sd
             source_had_empty_stts: true,
             source_sync_samples: None,
             preserved_flat_stbl_boxes: Vec::new(),
+            extended_language_box: None,
             preserved_flat_trak_boxes: Vec::new(),
         }),
         &[],
@@ -2329,6 +2336,7 @@ fn generated_flat_stbl_boxes_for_imported_mha1_track_with_empty_stts_adds_zero_s
             source_had_empty_stts: true,
             source_sync_samples: None,
             preserved_flat_stbl_boxes: Vec::new(),
+            extended_language_box: None,
             preserved_flat_trak_boxes: Vec::new(),
         }),
         &[],
@@ -2374,6 +2382,7 @@ fn generated_flat_stbl_boxes_for_imported_mha1_track_with_nonempty_stts_skips_ze
             source_had_empty_stts: false,
             source_sync_samples: None,
             preserved_flat_stbl_boxes: Vec::new(),
+            extended_language_box: None,
             preserved_flat_trak_boxes: Vec::new(),
         }),
         &[],
@@ -2425,6 +2434,7 @@ fn generated_flat_stbl_boxes_for_imported_vp08_track_adds_zero_sdtp_when_missing
             source_had_empty_stts: false,
             source_sync_samples: None,
             preserved_flat_stbl_boxes: Vec::new(),
+            extended_language_box: None,
             preserved_flat_trak_boxes: Vec::new(),
         }),
         &[],
@@ -2476,6 +2486,7 @@ fn generated_flat_stbl_boxes_for_imported_hev1_track_adds_zero_sdtp_when_missing
             source_had_empty_stts: false,
             source_sync_samples: None,
             preserved_flat_stbl_boxes: Vec::new(),
+            extended_language_box: None,
             preserved_flat_trak_boxes: Vec::new(),
         }),
         &[],
@@ -2535,6 +2546,7 @@ fn generated_flat_stbl_boxes_for_imported_hev1_track_with_fiel_skips_zero_sdtp()
             source_had_empty_stts: false,
             source_sync_samples: None,
             preserved_flat_stbl_boxes: Vec::new(),
+            extended_language_box: None,
             preserved_flat_trak_boxes: Vec::new(),
         }),
         &[],
@@ -2599,6 +2611,7 @@ fn finish_prepared_request_uses_fragmented_imported_vp08_flat_chunk_plan() {
             source_had_empty_stts: false,
             source_sync_samples: None,
             preserved_flat_stbl_boxes: Vec::new(),
+            extended_language_box: None,
             preserved_flat_trak_boxes: Vec::new(),
         },
     );
