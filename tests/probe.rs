@@ -3885,6 +3885,10 @@ fn encode_raw_box(box_type: FourCc, payload: &[u8]) -> Vec<u8> {
 }
 
 fn compress_movie_metadata(file: &[u8]) -> Vec<u8> {
+    compress_padded_movie_metadata(file, 0)
+}
+
+fn compress_padded_movie_metadata(file: &[u8], padding: usize) -> Vec<u8> {
     let mut cursor = Cursor::new(file);
     let mut ftyp_box = None::<Vec<u8>>;
     let mut moov_box = None::<Vec<u8>>;
@@ -3902,7 +3906,12 @@ fn compress_movie_metadata(file: &[u8]) -> Vec<u8> {
         info.seek_to_end(&mut cursor).unwrap();
     }
 
-    let moov_box = moov_box.unwrap();
+    let mut moov_box = moov_box.unwrap();
+    if padding > 0 {
+        moov_box.extend(encode_raw_box(fourcc("free"), &vec![0; padding]));
+        let size = moov_box.len() as u32;
+        moov_box[..4].copy_from_slice(&size.to_be_bytes());
+    }
     let compressed_moov = compress_to_vec_zlib(&moov_box, 6);
     let dcom = encode_raw_box(fourcc("dcom"), b"zlib");
     let mut cmvd_payload = Vec::with_capacity(4 + compressed_moov.len());
@@ -4046,4 +4055,26 @@ fn unknown_durations_use_available_sample_timing_only() {
     let light = probe_bytes_with_options(&movie, ProbeOptions::lightweight()).unwrap();
     assert_eq!(light.duration, 0);
     assert!(light.tracks.iter().all(|track| track.duration == 0));
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn large_compressed_metadata_yields_to_runtime() {
+    let file = compress_padded_movie_metadata(&build_wvtt_movie_file(), 4 * 1024 * 1024);
+    let mut reader = Cursor::new(file);
+    let mut future = std::pin::pin!(probe_async(&mut reader));
+    let mut polls = 0;
+    let mut max = std::time::Duration::ZERO;
+    let info = std::future::poll_fn(|cx| {
+        let start = std::time::Instant::now();
+        let result = future.as_mut().poll(cx);
+        max = max.max(start.elapsed());
+        polls += 1;
+        result
+    })
+    .await
+    .unwrap();
+    eprintln!("compressed probe polls={polls} longest={max:?}");
+    assert_eq!(info.tracks.len(), 1);
+    assert!(polls > 1);
 }

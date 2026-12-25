@@ -1,3 +1,4 @@
+use super::output;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, Write};
@@ -98,8 +99,12 @@ where
         .iter()
         .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut writer = std::io::BufWriter::new(File::create(output_path)?);
-    write_mp4_mux(&mut sources, &mut writer, file_config, track_configs, plan)
+    let (pending, file) = output::stage(output_path.as_ref(), source_paths)?;
+    let mut writer = std::io::BufWriter::new(file);
+    write_mp4_mux(&mut sources, &mut writer, file_config, track_configs, plan)?;
+    drop(writer);
+    pending.finish()?;
+    Ok(())
 }
 
 #[cfg(feature = "async")]
@@ -114,7 +119,7 @@ where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let layout = build_container_layout(file_config, track_configs, plan)?;
+    let layout = layout_async(file_config, track_configs, plan, build_container_layout).await?;
     writer.write_all(&layout.ftyp_bytes).await?;
     if !layout.leading_bytes.is_empty() {
         writer.write_all(&layout.leading_bytes).await?;
@@ -145,9 +150,13 @@ where
     for path in source_paths {
         sources.push(TokioFile::open(path).await?);
     }
-    let output = TokioFile::create(output_path).await?;
+    let (pending, output) =
+        output::stage_async(output_path.as_ref(), output::paths(source_paths)).await?;
     let mut writer = BufWriter::new(output);
-    write_mp4_mux_async(&mut sources, &mut writer, file_config, track_configs, plan).await
+    let result =
+        write_mp4_mux_async(&mut sources, &mut writer, file_config, track_configs, plan).await;
+    drop(writer);
+    output::complete(pending, result).await
 }
 
 pub(super) fn write_fragmented_mp4_mux<R, W>(
@@ -306,7 +315,15 @@ where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let layout = build_fragmented_layout(file_config, track_configs, single_sidx_reference, plan)?;
+    let layout = layout_async(
+        file_config,
+        track_configs,
+        plan,
+        move |file, tracks, plan| {
+            build_fragmented_layout(file, tracks, single_sidx_reference, plan)
+        },
+    )
+    .await?;
     write_fragmented_init_async(&layout, writer).await?;
     write_fragmented_media_async(sources, writer, &layout, false).await?;
     writer.flush().await?;
@@ -328,7 +345,15 @@ where
     I: AsyncWrite + Unpin,
     M: AsyncWrite + Unpin,
 {
-    let layout = build_fragmented_layout(file_config, track_configs, single_sidx_reference, plan)?;
+    let layout = layout_async(
+        file_config,
+        track_configs,
+        plan,
+        move |file, tracks, plan| {
+            build_fragmented_layout(file, tracks, single_sidx_reference, plan)
+        },
+    )
+    .await?;
     write_fragmented_init_async(&layout, init_writer).await?;
     init_writer.flush().await?;
     write_fragmented_media_async(sources, media_writer, &layout, false).await?;
@@ -350,7 +375,13 @@ where
     I: AsyncWrite + Unpin,
     M: AsyncWrite + Unpin,
 {
-    let layout = build_fragmented_segmented_layout(file_config, track_configs, plan)?;
+    let layout = layout_async(
+        file_config,
+        track_configs,
+        plan,
+        build_fragmented_segmented_layout,
+    )
+    .await?;
     write_fragmented_init_async(&layout, init_writer).await?;
     init_writer.flush().await?;
     write_fragmented_media_async(sources, media_writer, &layout, false).await?;
@@ -371,7 +402,15 @@ where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let layout = build_fragmented_layout(file_config, track_configs, single_sidx_reference, plan)?;
+    let layout = layout_async(
+        file_config,
+        track_configs,
+        plan,
+        move |file, tracks, plan| {
+            build_fragmented_layout(file, tracks, single_sidx_reference, plan)
+        },
+    )
+    .await?;
     write_fragmented_init_async(&layout, writer).await?;
     write_fragmented_media_async(sources, writer, &layout, true).await?;
     Ok(())
@@ -511,6 +550,22 @@ struct PreparedSample {
     composition_offset_media: i32,
     is_sync_sample: bool,
     sample_description_index: u32,
+}
+
+#[cfg(feature = "async")]
+async fn layout_async<T: Send + 'static>(
+    file: &MuxFileConfig,
+    tracks: &[MuxTrackConfig],
+    plan: &MuxPlan,
+    build: impl FnOnce(&MuxFileConfig, &[MuxTrackConfig], &MuxPlan) -> Result<T, MuxError>
+    + Send
+    + 'static,
+) -> Result<T, MuxError> {
+    if plan.planned_items().len() < super::OFFLOAD_SAMPLES {
+        return build(file, tracks, plan);
+    }
+    let (file, tracks, plan) = (file.clone(), tracks.to_vec(), plan.clone());
+    crate::async_io::run_cpu_job(move || build(&file, &tracks, &plan)).await?
 }
 
 fn build_container_layout(
@@ -4779,6 +4834,7 @@ where
 {
     let mut buffer = vec![0_u8; 16 * 1024];
     for sample in &fragment.samples {
+        tokio::task::consume_budget().await;
         let source = sources
             .get_mut(sample.source_index)
             .ok_or(MuxError::LayoutOverflow("fragment source index"))?;

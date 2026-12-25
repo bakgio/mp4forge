@@ -422,14 +422,46 @@ pub async fn inspect_direct_ingest_packets_async(
     super::import::inspect_direct_ingest_packets_async(path.as_ref()).await
 }
 
-pub(super) const NO_TRACKS: &str = "input has no supported tracks for flat muxing";
-pub(super) const MISSING_DATA: &str = "because the source ends before their declared byte ranges";
+const NO_TRACKS: &str = "input has no supported tracks for flat muxing";
+const MISSING_DATA: &str =
+    " trailing sample(s) because the source ends before their declared byte ranges";
+
+pub(super) enum ImportWarning {
+    NoTracks,
+    MissingSamples { track_id: u32, count: usize },
+}
+
+impl std::fmt::Display for ImportWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoTracks => f.write_str(NO_TRACKS),
+            Self::MissingSamples { track_id, count } => {
+                write!(f, "track {track_id} omitted {count}{MISSING_DATA}")
+            }
+        }
+    }
+}
+
+impl ImportWarning {
+    // Public reports carry a single, serializable note. Only accept complete
+    // warning records here, never a descriptive note with a matching suffix.
+    fn from_note(message: &str) -> Option<Self> {
+        if message == NO_TRACKS {
+            return Some(Self::NoTracks);
+        }
+        let (track, rest) = message.strip_prefix("track ")?.split_once(" omitted ")?;
+        Some(Self::MissingSamples {
+            track_id: track.parse().ok()?,
+            count: rest.strip_suffix(MISSING_DATA)?.parse().ok()?,
+        })
+    }
+}
 
 fn import_warnings(note: Option<&str>) -> Vec<String> {
     note.into_iter()
         .flat_map(|text| text.split("; "))
-        .filter(|&message| message == NO_TRACKS || message.ends_with(MISSING_DATA))
-        .map(str::to_owned)
+        .filter_map(ImportWarning::from_note)
+        .map(|warning| warning.to_string())
         .collect()
 }
 

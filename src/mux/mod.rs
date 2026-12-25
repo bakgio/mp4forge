@@ -73,6 +73,10 @@ use crate::header::HeaderError;
 use crate::queue::{OrderedWorkQueue, QueueWorkItem};
 use crate::writer::WriterError;
 
+// Avoid scheduling overhead for short jobs.
+#[cfg(feature = "async")]
+const OFFLOAD_SAMPLES: usize = 4096;
+
 mod coordination;
 mod demux;
 pub(crate) mod event;
@@ -81,6 +85,7 @@ mod import;
 #[cfg_attr(docsrs, doc(cfg(feature = "mux")))]
 pub mod inspect;
 mod mp4;
+mod output;
 /// Feature-gated elementary sample rewrite helpers built on landed mux codec logic.
 #[cfg_attr(docsrs, doc(cfg(feature = "mux")))]
 pub mod rewrite;
@@ -1419,9 +1424,15 @@ impl MuxTrackPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MuxPlan {
     interleave_policy: MuxInterleavePolicy,
+    total_payload_size: u64,
+    // Layout workers share immutable sample tables without copying the event graph.
+    data: std::sync::Arc<MuxPlanData>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MuxPlanData {
     planned_items: Vec<MuxPlannedMediaItem>,
     track_plans: Vec<MuxTrackPlan>,
-    total_payload_size: u64,
     coordination: MuxCoordinationPlan,
     event_graph: MuxEventGraph,
 }
@@ -1438,12 +1449,12 @@ impl MuxPlan {
     /// sample-order timing or payload spans should build on these planned items instead of
     /// depending on the crate-private event graph directly.
     pub fn planned_items(&self) -> &[MuxPlannedMediaItem] {
-        &self.planned_items
+        &self.data.planned_items
     }
 
     /// Returns the per-track summaries collected during planning.
     pub fn track_plans(&self) -> &[MuxTrackPlan] {
-        &self.track_plans
+        &self.data.track_plans
     }
 
     /// Returns the total number of bytes the planned payload copy will emit.
@@ -1452,11 +1463,11 @@ impl MuxPlan {
     }
 
     pub(crate) fn chunk_sample_counts(&self, track_id: u32) -> Result<&[u32], MuxError> {
-        self.coordination.chunk_sample_counts(track_id)
+        self.data.coordination.chunk_sample_counts(track_id)
     }
 
     pub(crate) fn event_graph(&self) -> &MuxEventGraph {
-        &self.event_graph
+        &self.data.event_graph
     }
 }
 
@@ -2839,11 +2850,13 @@ pub(crate) fn plan_staged_media_items_with_coordination(
 
     Ok(MuxPlan {
         interleave_policy,
-        planned_items,
-        track_plans,
         total_payload_size,
-        coordination,
-        event_graph,
+        data: std::sync::Arc::new(MuxPlanData {
+            planned_items,
+            track_plans,
+            coordination,
+            event_graph,
+        }),
     })
 }
 
@@ -2926,7 +2939,8 @@ where
         .iter()
         .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut writer = BufWriter::new(File::create(output_path)?);
+    let (pending, file) = output::stage(output_path.as_ref(), source_paths)?;
+    let mut writer = BufWriter::new(file);
     write_fragmented_mp4_mux(
         &mut sources,
         &mut writer,
@@ -2934,7 +2948,10 @@ where
         track_configs,
         single_sidx_reference,
         plan,
-    )
+    )?;
+    drop(writer);
+    pending.finish()?;
+    Ok(())
 }
 
 /// Writes fragmented initialization bytes and media-fragment bytes to separate writers.
@@ -3012,8 +3029,20 @@ where
         .iter()
         .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut init_writer = BufWriter::new(File::create(init_path)?);
-    let mut media_writer = BufWriter::new(File::create(media_path)?);
+    let init = std::path::absolute(init_path)?;
+    let media = std::path::absolute(media_path)?;
+    if init == media
+        || (init.try_exists()? && media.try_exists()? && same_file::is_same_file(&init, &media)?)
+    {
+        return Err(MuxError::OutputPathConflict {
+            output: media,
+            input: init,
+        });
+    }
+    let (init_pending, init_file) = output::stage(&init, source_paths)?;
+    let (media_pending, media_file) = output::stage(&media, source_paths)?;
+    let mut init_writer = BufWriter::new(init_file);
+    let mut media_writer = BufWriter::new(media_file);
     write_fragmented_mp4_mux_split(
         &mut sources,
         &mut init_writer,
@@ -3022,7 +3051,11 @@ where
         track_configs,
         single_sidx_reference,
         plan,
-    )
+    )?;
+    drop((init_writer, media_writer));
+    init_pending.finish()?;
+    media_pending.finish()?;
+    Ok(())
 }
 
 /// Writes one fragmented MP4 and flushes the writer after the top-level index and after each
@@ -3132,9 +3165,10 @@ where
     for path in source_paths {
         sources.push(TokioFile::open(path).await?);
     }
-    let output = TokioFile::create(output_path).await?;
+    let (pending, output) =
+        output::stage_async(output_path.as_ref(), output::paths(source_paths)).await?;
     let mut writer = tokio::io::BufWriter::new(output);
-    write_fragmented_mp4_mux_async(
+    let result = write_fragmented_mp4_mux_async(
         &mut sources,
         &mut writer,
         file_config,
@@ -3142,7 +3176,9 @@ where
         single_sidx_reference,
         plan,
     )
-    .await
+    .await;
+    drop(writer);
+    output::complete(pending, result).await
 }
 
 /// Writes fragmented initialization bytes and media-fragment bytes to separate async writers.
@@ -3240,7 +3276,7 @@ where
     R: Read + Seek,
     W: Write,
 {
-    let mut cursor = plan.event_graph.cursor();
+    let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
         let staged = sample.planned_item().staged();
         let Some(source) = sources.get_mut(staged.source_index()) else {
@@ -3280,7 +3316,7 @@ where
     W: Write,
 {
     let mut source_offsets = vec![0_u64; sources.len()];
-    let mut cursor = plan.event_graph.cursor();
+    let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
         let staged = sample.planned_item().staged();
         let Some(source) = sources.get_mut(staged.source_index()) else {
@@ -3323,8 +3359,21 @@ where
         .iter()
         .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut writer = BufWriter::new(File::create(output_path)?);
-    copy_planned_payloads(&mut sources, &mut writer, plan)
+    let (pending, file) = output::stage(output_path.as_ref(), source_paths)?;
+    copy_buffered_payloads(&mut sources, file, plan)?;
+    pending.finish()?;
+    Ok(())
+}
+
+fn copy_buffered_payloads<R: Read + Seek, W: Write>(
+    sources: &mut [R],
+    output: W,
+    plan: &MuxPlan,
+) -> Result<(), MuxError> {
+    let mut writer = BufWriter::new(output);
+    copy_planned_payloads(sources, &mut writer, plan)?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// Copies the payload bytes described by `plan` from the staged seekable async `sources` into
@@ -3342,8 +3391,9 @@ where
 {
     const MAX_COPY_CHUNK: u32 = 256 * 1024;
     let mut buffer = Vec::new();
-    let mut cursor = plan.event_graph.cursor();
+    let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
+        tokio::task::consume_budget().await;
         let staged = sample.planned_item().staged();
         let Some(source) = sources.get_mut(staged.source_index()) else {
             return Err(MuxError::MissingSourceIndex {
@@ -3401,8 +3451,9 @@ where
 {
     let mut source_offsets = vec![0_u64; sources.len()];
     let mut buffer = vec![0_u8; 16 * 1024];
-    let mut cursor = plan.event_graph.cursor();
+    let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
+        tokio::task::consume_budget().await;
         let staged = sample.planned_item().staged();
         let Some(source) = sources.get_mut(staged.source_index()) else {
             return Err(MuxError::MissingSourceIndex {
@@ -3452,8 +3503,12 @@ where
     for path in source_paths {
         sources.push(TokioFile::open(path).await?);
     }
-    let mut writer = TokioFile::create(output_path).await?;
-    copy_planned_payloads_async(&mut sources, &mut writer, plan).await
+    let (pending, output) =
+        output::stage_async(output_path.as_ref(), output::paths(source_paths)).await?;
+    let mut writer = output;
+    let result = copy_planned_payloads_async(&mut sources, &mut writer, plan).await;
+    drop(writer);
+    output::complete(pending, result).await
 }
 
 struct MuxQueueItem {

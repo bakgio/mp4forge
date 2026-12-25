@@ -42,17 +42,17 @@ use mp4forge::mux::{
     MuxDurationMode, MuxError, MuxFileConfig, MuxFragmentEventMessage, MuxInterleavePolicy,
     MuxMp4TrackSelector, MuxOutputLayout, MuxProducerReferenceTime, MuxRawVideoParams,
     MuxRawVideoPixelFormat, MuxRequest, MuxStagedMediaItem, MuxTrackConfig, MuxTrackKind,
-    MuxTrackSpec, copy_planned_payloads, copy_planned_payloads_async,
-    copy_planned_payloads_async_progressive, copy_planned_payloads_progressive,
-    copy_planned_payloads_to_path, copy_planned_payloads_to_path_async, mux_fragmented_to_paths,
-    mux_into_path, mux_to_path, plan_staged_media_items,
-    plan_staged_media_items_with_chunk_sample_counts, write_fragmented_mp4_mux_chunked,
-    write_fragmented_mp4_mux_segmented, write_fragmented_mp4_mux_split, write_mp4_mux,
-    write_mp4_mux_to_path, write_mp4_mux_to_path_async,
+    MuxTrackSpec, copy_planned_payloads, copy_planned_payloads_progressive,
+    copy_planned_payloads_to_path, mux_fragmented_to_paths, mux_into_path, mux_to_path,
+    plan_staged_media_items, plan_staged_media_items_with_chunk_sample_counts,
+    write_fragmented_mp4_mux_chunked, write_fragmented_mp4_mux_segmented,
+    write_fragmented_mp4_mux_split, write_mp4_mux, write_mp4_mux_to_path,
 };
 #[cfg(feature = "async")]
 use mp4forge::mux::{
-    mux_fragmented_to_paths_async, mux_to_path_async, write_fragmented_mp4_mux_segmented_async,
+    copy_planned_payloads_async, copy_planned_payloads_async_progressive,
+    copy_planned_payloads_to_path_async, mux_fragmented_to_paths_async, mux_to_path_async,
+    write_fragmented_mp4_mux_segmented_async, write_mp4_mux_to_path_async,
 };
 use mp4forge::probe::{TrackCodecDetails, probe_codec_detailed_bytes};
 use mp4forge::walk::BoxPath;
@@ -219,6 +219,7 @@ impl std::io::Write for FlushCountingWriter {
     }
 }
 
+#[cfg(feature = "async")]
 fn assert_mp4_files_match_ignoring_time_fields<L, R>(left_path: L, right_path: R)
 where
     L: AsRef<Path>,
@@ -6007,6 +6008,93 @@ async fn async_flat_import_preserves_multiple_external_tracks_and_their_metadata
         .unwrap();
     drop(media);
     assert_external_audio_pair(&output);
+}
+
+#[test]
+fn rejects_aliases_and_indirect_inputs_before_output_mutation() {
+    let (input, media) = external_audio_pair();
+    let original = fs::read(&media).unwrap();
+    let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)]);
+    assert!(matches!(
+        mux_to_path(&request, &media),
+        Err(MuxError::OutputPathConflict { .. })
+    ));
+    assert_eq!(fs::read(&media).unwrap(), original);
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("alias.mp4");
+    fs::hard_link(&media, &alias).unwrap();
+    assert!(matches!(
+        mux_to_path(&request, &alias),
+        Err(MuxError::OutputPathConflict { .. })
+    ));
+    assert_eq!(fs::read(&media).unwrap(), original);
+    assert_eq!(fs::read(&alias).unwrap(), original);
+}
+
+#[test]
+fn invalid_destination_requests_preserve_original_movie() {
+    let dest = build_audio_input_file("invalid-update", fourcc("isom"), &[b"first"]);
+    let before = fs::read(&dest).unwrap();
+    let explicit = MuxRequest::new(vec![MuxTrackSpec::path(&dest)]);
+    assert!(matches!(
+        mux_into_path(&explicit, &dest),
+        Err(MuxError::InvalidDestinationMode { .. })
+    ));
+    assert!(matches!(
+        mux_into_path(&MuxRequest::new(vec![]), &dest),
+        Err(MuxError::MissingTrackSpecs)
+    ));
+    let request = MuxRequest::new(vec![MuxTrackSpec::path("unopened.aac")])
+        .with_output_layout(MuxOutputLayout::Fragmented)
+        .with_duration_mode(MuxDurationMode::Fragment { seconds: 1.0 });
+    assert!(matches!(
+        mux_into_path(&request, &dest),
+        Err(MuxError::InvalidDestinationMode { .. })
+    ));
+    assert_eq!(fs::read(&dest).unwrap(), before);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_destination_and_indirect_input_conflicts_preserve_both_files() {
+    let (input, media) = external_audio_pair();
+    let before = fs::read(&input).unwrap();
+    let original = fs::read(&media).unwrap();
+    let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)]);
+    assert!(matches!(
+        mux_to_path_async(&request, &media).await,
+        Err(MuxError::OutputPathConflict { .. })
+    ));
+    assert!(matches!(
+        mp4forge::mux::mux_into_path_async(&request, &input).await,
+        Err(MuxError::InvalidDestinationMode { .. })
+    ));
+    assert_eq!(fs::read(&input).unwrap(), before);
+    assert_eq!(fs::read(&media).unwrap(), original);
+}
+
+#[test]
+fn failed_copy_leaves_existing_output_and_removes_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("output.mp4");
+    fs::write(&output, b"original").unwrap();
+    let short = write_temp_file("short", b"xx");
+    let plan = plan_staged_media_items(
+        vec![MuxStagedMediaItem::new(0, 1, 0, 1, 0, 3)],
+        MuxInterleavePolicy::DecodeTime,
+    )
+    .unwrap();
+    assert!(matches!(
+        copy_planned_payloads_to_path(&[&short], &output, &plan),
+        Err(MuxError::IncompleteCopy { .. })
+    ));
+    assert_eq!(fs::read(&output).unwrap(), b"original");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert!(matches!(
+        copy_planned_payloads_to_path(&[&short], &short, &plan),
+        Err(MuxError::OutputPathConflict { .. })
+    ));
+    assert_eq!(fs::read(&short).unwrap(), b"xx");
 }
 
 #[test]
@@ -17342,14 +17430,17 @@ fn path_to_file_uri_string(path: &Path) -> String {
     }
 }
 
+#[cfg(feature = "async")]
 fn build_test_bmp24_bytes() -> Vec<u8> {
     build_test_bmp_bytes(24)
 }
 
+#[cfg(feature = "async")]
 fn build_test_bmp32_bytes() -> Vec<u8> {
     build_test_bmp_bytes(32)
 }
 
+#[cfg(feature = "async")]
 fn build_test_bmp_bytes(bits_per_pixel: u16) -> Vec<u8> {
     let width = 2_u32;
     let height = 2_i32;
@@ -17391,6 +17482,7 @@ fn build_test_bmp_bytes(bits_per_pixel: u16) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "async")]
 fn build_test_y4m_bytes(chroma: &str, payload: &[u8]) -> Vec<u8> {
     let mut bytes = format!("YUV4MPEG2 W2 H2 F25:1 {chroma}\nFRAME\n").into_bytes();
     bytes.extend_from_slice(payload);
@@ -17939,6 +18031,7 @@ fn build_test_raw_video_bytes(frame_payload: &[u8], frame_count: usize) -> Vec<u
     bytes
 }
 
+#[cfg(feature = "async")]
 fn build_test_j2k_codestream_bytes(width: u32, height: u32, tail: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(16 + tail.len());
     bytes.extend_from_slice(&0xFF4F_FF51_u32.to_be_bytes());
@@ -17949,6 +18042,7 @@ fn build_test_j2k_codestream_bytes(width: u32, height: u32, tail: &[u8]) -> Vec<
     bytes
 }
 
+#[cfg(feature = "async")]
 fn build_test_jp2_bytes(width: u32, height: u32) -> Vec<u8> {
     let mut ihdr_payload = Vec::with_capacity(14);
     ihdr_payload.extend_from_slice(&height.to_be_bytes());
@@ -19991,4 +20085,57 @@ fn prores_aspect_and_nclc_are_visible_to_probe_without_assuming_range() {
         );
         assert_eq!(color.full_range, None);
     }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn large_in_memory_mux_yields_to_runtime() {
+    let items = (0..32768)
+        .map(|i| MuxStagedMediaItem::new(0, 1, i, 1, i, 1))
+        .collect();
+    let plan = plan_staged_media_items(items, MuxInterleavePolicy::DecodeTime).unwrap();
+    let config = MuxFileConfig::new(1000);
+    let tracks = [MuxTrackConfig::new_audio(1, 1000, audio_sample_entry_box())];
+    let mut sources = [Cursor::new(vec![5_u8; 32768])];
+    let mut buffer = Vec::new();
+    let mut future = std::pin::pin!(mp4forge::mux::write_mp4_mux_async(
+        &mut sources,
+        &mut buffer,
+        &config,
+        &tracks,
+        &plan
+    ));
+    let mut polls = 0;
+    let mut max = std::time::Duration::ZERO;
+    std::future::poll_fn(|cx| {
+        let start = std::time::Instant::now();
+        let result = future.as_mut().poll(cx);
+        max = max.max(start.elapsed());
+        polls += 1;
+        result
+    })
+    .await
+    .unwrap();
+    eprintln!("in-memory mux polls={polls} longest={max:?}");
+    assert!(polls > 1);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn failed_async_copy_removes_staging_file_before_returning() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("output.mp4");
+    fs::write(&output, b"original").unwrap();
+    let short = write_temp_file("async-short", b"xx");
+    let plan = plan_staged_media_items(
+        vec![MuxStagedMediaItem::new(0, 1, 0, 1, 0, 3)],
+        MuxInterleavePolicy::DecodeTime,
+    )
+    .unwrap();
+    assert!(matches!(
+        copy_planned_payloads_to_path_async(&[&short], &output, &plan).await,
+        Err(MuxError::IncompleteCopy { .. })
+    ));
+    assert_eq!(fs::read(&output).unwrap(), b"original");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }

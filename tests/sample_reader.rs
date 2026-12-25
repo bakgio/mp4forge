@@ -2,9 +2,10 @@
 
 use std::io::Cursor;
 
+#[cfg(feature = "async")]
+use mp4forge::mux::sample_reader::{AsyncPlannedSampleReader, AsyncProgressiveSampleReader};
 use mp4forge::mux::sample_reader::{
-    AsyncPlannedSampleReader, AsyncProgressiveSampleReader, PlannedSampleReader,
-    ProgressiveSampleReader, SampleReaderError,
+    PlannedSampleReader, ProgressiveSampleReader, SampleReaderError,
 };
 use mp4forge::mux::{
     MuxInterleavePolicy, MuxStagedMediaItem, MuxTrackConfig, MuxTrackKind, plan_staged_media_items,
@@ -494,4 +495,88 @@ async fn async_progressive_sample_reader_reads_into_reused_buffer() {
             .unwrap()
             .is_none()
     );
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn cancelled_progressive_read_resumes_partial_sample_with_a_different_buffer() {
+    let (mut writer, source) = tokio::io::duplex(16);
+    let mut sources = [source];
+    let plan = plan_staged_media_items(
+        vec![
+            MuxStagedMediaItem::new(0, 1, 0, 1, 1, 4),
+            MuxStagedMediaItem::new(0, 1, 1, 1, 5, 2),
+        ],
+        MuxInterleavePolicy::DecodeTime,
+    )
+    .unwrap();
+    let mut reader = AsyncProgressiveSampleReader::new(&mut sources, &plan);
+    writer.write_all(b"_ab").await.unwrap();
+    let mut buffer = Vec::with_capacity(16);
+    tokio::select! {
+        biased;
+        result = reader.next_sample_into(&mut buffer) => panic!("read finished early: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    writer.write_all(b"cdef").await.unwrap();
+    drop(writer);
+    assert_eq!(
+        reader.next_sample().await.unwrap().unwrap().bytes(),
+        b"abcd"
+    );
+    assert_eq!(reader.next_sample().await.unwrap().unwrap().bytes(), b"ef");
+    assert!(reader.next_sample().await.unwrap().is_none());
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn cancelled_seekable_read_retries_same_sample() {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+
+    struct Interrupted(Cursor<&'static [u8]>, bool);
+    impl AsyncSeek for Interrupted {
+        fn start_seek(mut self: Pin<&mut Self>, offset: io::SeekFrom) -> io::Result<()> {
+            Pin::new(&mut self.0).start_seek(offset)
+        }
+
+        fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+            Pin::new(&mut self.0).poll_complete(cx)
+        }
+    }
+    impl AsyncRead for Interrupted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.1 {
+                self.1 = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    let mut sources = [Interrupted(Cursor::new(b"_abcd"), false)];
+    let plan = plan_staged_media_items(
+        vec![MuxStagedMediaItem::new(0, 1, 0, 1, 1, 4)],
+        MuxInterleavePolicy::DecodeTime,
+    )
+    .unwrap();
+    let mut reader = AsyncPlannedSampleReader::new(&mut sources, &plan);
+    tokio::select! {
+        biased;
+        result = reader.next_sample() => panic!("read finished early: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(
+        reader.next_sample().await.unwrap().unwrap().bytes(),
+        b"abcd"
+    );
+    assert!(reader.next_sample().await.unwrap().is_none());
 }

@@ -56,3 +56,26 @@ fn chunk_ordinal_interleave_keeps_aligned_chunks_in_source_pair_order() {
         .collect::<Vec<_>>();
     assert_eq!(track_order, vec![1, 2, 1, 2, 1, 2, 1]);
 }
+
+#[test]
+fn buffered_payload_copy_propagates_final_flush_failure() {
+    struct FailsOnFlush;
+    impl Write for FailsOnFlush {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("late write error"))
+        }
+    }
+
+    let plan = plan_staged_media_items(
+        vec![MuxStagedMediaItem::new(0, 1, 0, 1, 0, 1)],
+        MuxInterleavePolicy::DecodeTime,
+    )
+    .unwrap();
+    let mut sources = [std::io::Cursor::new([1])];
+    let result = copy_buffered_payloads(&mut sources, FailsOnFlush, &plan);
+    assert!(matches!(result, Err(MuxError::Io(error)) if error.to_string() == "late write error"));
+}

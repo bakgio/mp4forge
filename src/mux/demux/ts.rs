@@ -373,6 +373,17 @@ fn transport_track_uses_program_clock_translation(kind: TransportTrackKind) -> b
     )
 }
 
+fn packet_read_error(spec: &str, error: std::io::Error) -> MuxError {
+    if error.kind() == std::io::ErrorKind::UnexpectedEof {
+        MuxError::UnsupportedTrackImport {
+            spec: spec.to_owned(),
+            message: "truncated MPEG transport stream packet".to_owned(),
+        }
+    } else {
+        error.into()
+    }
+}
+
 pub(in crate::mux) fn scan_transport_stream_sync(
     path: &Path,
     spec: &str,
@@ -390,16 +401,15 @@ pub(in crate::mux) fn scan_transport_stream_sync(
         pcr_base_offset_27m: 0,
         last_continuity_counter: None,
     };
+    use std::io::{BufReader, Read, Seek};
+    file.rewind()?;
+    let mut reader = BufReader::with_capacity(TS_PACKET_SIZE * 512, &mut file);
     let mut offset = 0_u64;
-    while offset + u64::try_from(TS_PACKET_SIZE).unwrap() <= file_size {
+    while offset + TS_PACKET_SIZE as u64 <= file_size {
         let mut packet = [0_u8; TS_PACKET_SIZE];
-        read_exact_at_sync(
-            &mut file,
-            offset,
-            &mut packet,
-            spec,
-            "truncated MPEG transport stream packet",
-        )?;
+        reader
+            .read_exact(&mut packet)
+            .map_err(|error| packet_read_error(spec, error))?;
         parse_transport_packet_sync(
             spec,
             &packet,
@@ -432,17 +442,16 @@ pub(in crate::mux) async fn scan_transport_stream_async(
         pcr_base_offset_27m: 0,
         last_continuity_counter: None,
     };
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, BufReader};
+    file.rewind().await?;
+    let mut reader = BufReader::with_capacity(TS_PACKET_SIZE * 512, &mut file);
     let mut offset = 0_u64;
-    while offset + u64::try_from(TS_PACKET_SIZE).unwrap() <= file_size {
+    while offset + TS_PACKET_SIZE as u64 <= file_size {
         let mut packet = [0_u8; TS_PACKET_SIZE];
-        read_exact_at_async(
-            &mut file,
-            offset,
-            &mut packet,
-            spec,
-            "truncated MPEG transport stream packet",
-        )
-        .await?;
+        reader
+            .read_exact(&mut packet)
+            .await
+            .map_err(|error| packet_read_error(spec, error))?;
         parse_transport_packet_sync(
             spec,
             &packet,

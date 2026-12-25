@@ -4186,35 +4186,34 @@ where
 
     let destination = output_path.to_owned();
     let source = input_path.to_owned();
-    let (pending, file) =
-        tokio::task::spawn_blocking(move || PendingOutput::create(&destination, &[&source]))
+    let (pending, mut output) =
+        PendingOutput::stage_async(move || PendingOutput::create(&destination, &[&source]))
             .await
-            .map_err(io::Error::other)?
             .map_err(|error| decrypt_io_at_path("create decrypt output", output_path, error))?;
-    let mut output = tokio_fs::File::from_std(file);
-    let result = decrypt_async_stream_with_optional_progress(
-        &mut input,
-        &mut output,
-        None,
-        options,
-        &mut reporter,
-    )
+    let result = async {
+        decrypt_async_stream_with_optional_progress(
+            &mut input,
+            &mut output,
+            None,
+            options,
+            &mut reporter,
+        )
+        .await?;
+        reporter.report(DecryptProgressPhase::OpenOutput, 0, Some(1));
+        output.flush().await?;
+        reporter.report(DecryptProgressPhase::OpenOutput, 1, Some(1));
+        reporter.report(DecryptProgressPhase::FinalizeOutput, 0, Some(1));
+        Ok::<_, DecryptError>(())
+    }
     .await;
+    drop(output);
     if let Err(error) = result {
-        drop(output);
-        tokio::task::spawn_blocking(move || drop(pending))
-            .await
-            .map_err(io::Error::other)?;
+        pending.discard_async().await;
         return Err(error);
     }
-    reporter.report(DecryptProgressPhase::OpenOutput, 0, Some(1));
-    output.flush().await?;
-    reporter.report(DecryptProgressPhase::OpenOutput, 1, Some(1));
-    reporter.report(DecryptProgressPhase::FinalizeOutput, 0, Some(1));
-    drop(output);
-    tokio::task::spawn_blocking(move || pending.finish())
+    pending
+        .finish_async()
         .await
-        .map_err(io::Error::other)?
         .map_err(|error| decrypt_io_at_path("finalize decrypt output", output_path, error))?;
     reporter.report(DecryptProgressPhase::FinalizeOutput, 1, Some(1));
     Ok(())

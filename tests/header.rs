@@ -16,7 +16,7 @@ fn write_preserves_offsets_and_selects_expected_header_forms() {
             "large",
             Vec::new(),
             BoxInfo::new(fourcc(), 0x0000_1234_5678_9abc).with_header_size(SMALL_HEADER_SIZE),
-            BoxInfo::new(fourcc(), 0x0000_1234_5678_9ac4).with_header_size(LARGE_HEADER_SIZE),
+            BoxInfo::new(fourcc(), 0x0000_1234_5678_9abc).with_header_size(LARGE_HEADER_SIZE),
             vec![
                 0x00, 0x00, 0x00, 0x01, b't', b'e', b's', b't', 0x00, 0x00, 0x12, 0x34, 0x56, 0x78,
                 0x9a, 0xbc,
@@ -154,7 +154,7 @@ async fn async_write_and_read_preserve_offsets_and_header_forms() {
             "large",
             Vec::new(),
             BoxInfo::new(fourcc(), 0x0000_1234_5678_9abc).with_header_size(SMALL_HEADER_SIZE),
-            BoxInfo::new(fourcc(), 0x0000_1234_5678_9ac4).with_header_size(LARGE_HEADER_SIZE),
+            BoxInfo::new(fourcc(), 0x0000_1234_5678_9abc).with_header_size(LARGE_HEADER_SIZE),
             vec![
                 0x00, 0x00, 0x00, 0x01, b't', b'e', b's', b't', 0x00, 0x00, 0x12, 0x34, 0x56, 0x78,
                 0x9a, 0xbc,
@@ -243,4 +243,16 @@ async fn async_seek_helpers_follow_box_boundaries() {
 
 fn fourcc() -> FourCc {
     FourCc::try_from("test").unwrap()
+}
+
+#[test]
+fn rejects_short_header_before_writing() {
+    let mut buffer = Cursor::new(vec![0x42; 16]);
+    let info = BoxInfo::new(fourcc(), 4);
+    assert!(matches!(
+        info.write(&mut buffer),
+        Err(HeaderError::SizeUnderflow { .. })
+    ));
+    assert_eq!(buffer.position(), 0);
+    assert_eq!(buffer.into_inner(), [0x42; 16]);
 }

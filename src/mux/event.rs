@@ -162,6 +162,7 @@ const fn boundary_kind_from_duration(kind: MuxDurationBoundaryKind) -> MuxBounda
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct MuxEventCursor<'a> {
     events: &'a [MuxEvent],
     index: usize,

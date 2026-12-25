@@ -1532,6 +1532,18 @@ where
     else {
         return Err(ProbeError::MissingRequiredBox("cmvd"));
     };
+    // The compressed byte count alone is a poor estimate of inflate work.
+    const INLINE_LIMIT: usize = 256 * 1024;
+    if cmvd_payload.len() >= INLINE_LIMIT
+        || cmvd_payload
+            .first_chunk::<4>()
+            .is_some_and(|size| u32::from_be_bytes(*size) as usize >= INLINE_LIMIT)
+    {
+        return crate::async_io::run_cpu_job(move || {
+            decode_compressed_movie_cmvd_payload(&cmvd_payload)
+        })
+        .await?;
+    }
     decode_compressed_movie_cmvd_payload(&cmvd_payload)
 }
 

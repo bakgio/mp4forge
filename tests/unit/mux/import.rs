@@ -2089,7 +2089,6 @@ fn finish_prepared_request_caps_single_track_flat_video_chunking_by_half_second(
         .with_output_layout(MuxOutputLayout::Flat);
     let prepared = finish_prepared_request(
         &request,
-        PathBuf::from("out.mp4").as_path(),
         vec![imported_track],
         SourceCatalog::default(),
         None,
@@ -2588,7 +2587,6 @@ fn finish_prepared_request_uses_fragmented_imported_vp08_flat_chunk_plan() {
 
     let prepared = finish_prepared_request(
         &request,
-        PathBuf::from("out.mp4").as_path(),
         vec![imported_track],
         SourceCatalog::default(),
         None,
@@ -2648,7 +2646,6 @@ fn finish_prepared_request_applies_source_fragmented_decode_time_gaps() {
 
     let prepared = finish_prepared_request(
         &request,
-        PathBuf::from("out.mp4").as_path(),
         vec![imported_track],
         sources,
         None,
@@ -2695,7 +2692,6 @@ fn finish_prepared_request_aligns_audio_segment_duration_to_partial_sync_samples
 
     let prepared = finish_prepared_request(
         &request,
-        PathBuf::from("out.mp4").as_path(),
         vec![imported_track],
         SourceCatalog::default(),
         None,
@@ -4913,7 +4909,6 @@ fn finish_prepared_request_splits_terminal_short_flat_video_sample_into_its_own_
         .with_output_layout(MuxOutputLayout::Flat);
     let prepared = finish_prepared_request(
         &request,
-        PathBuf::from("out.mp4").as_path(),
         vec![imported_track],
         SourceCatalog::default(),
         None,
@@ -5122,4 +5117,105 @@ async fn companded_ranges_support_odd_reads_and_random_seeks() {
         asynchronous.read_exact(&mut buf).await.unwrap();
         assert_eq!(buf, expected[pos..pos + len]);
     }
+}
+
+#[test]
+fn destination_probe_io_failure_is_not_a_new_output() {
+    use crate::mux::MuxError;
+    let request = MuxRequest::new(vec![MuxTrackSpec::path("input.aac")]);
+    let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    let result =
+        super::destination_request(&request, std::path::Path::new("out.mp4"), Err(error.into()));
+    assert!(
+        matches!(result, Err(MuxError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied)
+    );
+}
+
+#[test]
+fn split_publish_rolls_back_first_file_on_late_collision() {
+    use crate::pending_output::PendingOutput;
+    let dir = tempfile::tempdir().unwrap();
+    let init = dir.path().join("init.mp4");
+    let media = dir.path().join("media.mp4");
+    let (a, f) = PendingOutput::reserve(init.clone()).unwrap();
+    let (b, g) = PendingOutput::reserve(media.clone()).unwrap();
+    drop((f, g));
+    std::fs::write(&media, b"other").unwrap();
+    assert!(a.finish_new_pair(b).is_err());
+    assert!(!init.exists());
+    assert_eq!(std::fs::read(media).unwrap(), b"other");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn cancelling_staged_async_write_cleans_up_without_publishing() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("movie.mp4");
+    std::fs::write(&dest, b"original").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let path = dest.clone();
+        let task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let (pending, mut file) = crate::mux::output::stage_async(&path, Vec::new())
+                .await
+                .unwrap();
+            file.write_all(b"incomplete").await.unwrap();
+            file.flush().await.unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+            pending.finish_async().await.unwrap();
+        });
+        wait.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    });
+    drop(runtime);
+    assert_eq!(std::fs::read(dest).unwrap(), b"original");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn segmented_source_reuses_and_limits_external_handles() {
+    use super::{
+        AsyncMuxSource, AsyncMuxSourceInner, SegmentedMuxSourceSegment,
+        SegmentedMuxSourceSegmentData, SegmentedMuxSourceSpec,
+    };
+    use tokio::io::AsyncReadExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut segments = Vec::new();
+    let mut expected = Vec::new();
+    for n in 0..12_u8 {
+        let path = dir.path().join(n.to_string());
+        std::fs::write(&path, [n, n + 1]).unwrap();
+        for offset in 0..2 {
+            segments.push(SegmentedMuxSourceSegment {
+                logical_offset: segments.len() as u64,
+                data: SegmentedMuxSourceSegmentData::ExternalFileRange {
+                    path: path.clone(),
+                    source_offset: offset,
+                    size: 1,
+                },
+            });
+            expected.push(n + offset as u8);
+        }
+    }
+    let spec = SourceSpec::Segmented(SegmentedMuxSourceSpec {
+        path: dir.path().join("0"),
+        total_size: segments.len() as u64,
+        segments,
+    });
+    let mut source = AsyncMuxSource::open(&spec).await.unwrap();
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, expected);
+    let AsyncMuxSourceInner::Segmented(source) = source.inner else {
+        unreachable!()
+    };
+    assert!(source.extra_files.0.len() <= 8);
 }

@@ -49,3 +49,22 @@ impl<T> AsyncReadSeek for T where T: AsyncRead + AsyncSeek + Unpin + Send {}
 pub trait AsyncWriteSeek: AsyncWrite + AsyncSeek + Unpin + Send {}
 
 impl<T> AsyncWriteSeek for T where T: AsyncWrite + AsyncSeek + Unpin + Send {}
+
+/// Keep long, owned CPU jobs off the runtime workers. A cancelled caller still
+/// accounts for its job until the blocking closure actually returns.
+pub(crate) async fn run_cpu_job<T: Send + 'static>(
+    job: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    // In-memory callers can also drive the async APIs without a Tokio runtime.
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Ok(job());
+    }
+    let slot = SLOTS.acquire().await.map_err(std::io::Error::other)?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        job()
+    })
+    .await
+    .map_err(std::io::Error::other)
+}

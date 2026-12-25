@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use super::output;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Cursor;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -7,14 +8,11 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(feature = "async")]
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "async")]
 use tokio::fs::File as TokioFile;
 #[cfg(feature = "async")]
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt, BufWriter, ReadBuf,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, BufWriter, ReadBuf};
 
 use crate::FourCc;
 #[cfg(feature = "async")]
@@ -169,7 +167,7 @@ const IMPORTED_DDTS_CORE_LAYOUT: u8 = 31;
 const IMPORTED_DDTS_REPRESENTATION_TYPE: u8 = 4;
 const IMPORTED_DDTS_CHANNEL_LAYOUT_MASK: u16 = 0x000f;
 
-fn mux_io_at_path(operation: &'static str, path: &Path, source: io::Error) -> MuxError {
+pub(super) fn mux_io_at_path(operation: &'static str, path: &Path, source: io::Error) -> MuxError {
     MuxError::Io(io::Error::new(
         source.kind(),
         format!("failed to {operation} `{}`: {source}", path.display()),
@@ -239,10 +237,8 @@ pub(crate) fn mux_to_path_inner(
         .iter()
         .map(SyncMuxSource::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut writer = std::io::BufWriter::new(
-        File::create(output_path)
-            .map_err(|error| mux_io_at_path("create mux output", output_path, error))?,
-    );
+    let (pending, file) = output::stage(output_path, &prepared.inputs(request, output_path)?)?;
+    let mut writer = std::io::BufWriter::new(file);
     match prepared.output_layout {
         MuxOutputLayout::Flat => write_mp4_mux(
             &mut sources,
@@ -261,6 +257,8 @@ pub(crate) fn mux_to_path_inner(
         )?,
     }
     writer.flush()?;
+    drop((writer, sources));
+    pending.finish()?;
     Ok(prepared.import_warnings)
 }
 
@@ -278,37 +276,21 @@ pub(crate) fn mux_fragmented_to_paths_inner(
         .collect::<Result<Vec<_>, _>>()?;
     ensure_output_parent_dir(init_path)?;
     ensure_output_parent_dir(media_path)?;
-    let init_temp_path = create_update_temp_path(init_path, MuxDestinationMode::CreateNew)?;
-    let media_temp_path = create_update_temp_path(media_path, MuxDestinationMode::CreateNew)?;
-    let write_result = (|| {
-        let mut init_writer =
-            std::io::BufWriter::new(File::create(&init_temp_path).map_err(|error| {
-                mux_io_at_path("create mux init output", &init_temp_path, error)
-            })?);
-        let mut media_writer =
-            std::io::BufWriter::new(File::create(&media_temp_path).map_err(|error| {
-                mux_io_at_path("create mux media output", &media_temp_path, error)
-            })?);
-        write_fragmented_mp4_mux_split(
-            &mut sources,
-            &mut init_writer,
-            &mut media_writer,
-            &prepared.file_config,
-            &prepared.track_configs,
-            prepared.fragmented_single_sidx_reference,
-            &prepared.plan,
-        )
-    })();
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&init_temp_path);
-        let _ = std::fs::remove_file(&media_temp_path);
-        return Err(error);
-    }
-    finalize_new_split_output(&init_temp_path, init_path, None)?;
-    if let Err(error) = finalize_new_split_output(&media_temp_path, media_path, Some(init_path)) {
-        let _ = std::fs::remove_file(init_path);
-        return Err(error);
-    }
+    let (init, init_file) = output::stage::<&Path>(init_path, &[])?;
+    let (media, media_file) = output::stage::<&Path>(media_path, &[])?;
+    let mut init_writer = std::io::BufWriter::new(init_file);
+    let mut media_writer = std::io::BufWriter::new(media_file);
+    write_fragmented_mp4_mux_split(
+        &mut sources,
+        &mut init_writer,
+        &mut media_writer,
+        &prepared.file_config,
+        &prepared.track_configs,
+        prepared.fragmented_single_sidx_reference,
+        &prepared.plan,
+    )?;
+    drop((init_writer, media_writer));
+    init.finish_new_pair(media)?;
     Ok(prepared.import_warnings)
 }
 
@@ -316,21 +298,12 @@ pub(crate) fn mux_into_path_inner(
     request: &MuxRequest,
     destination_path: &Path,
 ) -> Result<Vec<String>, MuxError> {
-    if should_preserve_destination_mp4(destination_path) {
-        let amended_request = build_destination_preserving_request(request, destination_path)?;
-        let temp_path = create_update_temp_path(destination_path, request.destination_mode())?;
-        let write_result = mux_to_path_inner(&amended_request, &temp_path);
-        if let Err(error) = write_result {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error);
-        }
-        replace_output_path(&temp_path, destination_path)?;
-        return write_result;
-    }
-    let create_new_request = request
-        .clone()
-        .with_destination_mode(MuxDestinationMode::CreateNew);
-    mux_to_path_inner(&create_new_request, destination_path)
+    let request = destination_request(
+        request,
+        destination_path,
+        detect_path_track_kind_sync(destination_path),
+    )?;
+    mux_to_path_inner(&request, destination_path)
 }
 
 #[cfg(feature = "async")]
@@ -392,11 +365,10 @@ async fn mux_to_path_async_inner(request: &MuxRequest, output_path: &Path) -> Re
     for spec in &prepared.source_specs {
         sources.push(AsyncMuxSource::open(spec).await?);
     }
-    let output = TokioFile::create(output_path)
-        .await
-        .map_err(|error| mux_io_at_path("create mux output", output_path, error))?;
+    let (pending, output) =
+        output::stage_async(output_path, prepared.inputs(request, output_path)?).await?;
     let mut writer = BufWriter::new(output);
-    match prepared.output_layout {
+    let result = match prepared.output_layout {
         MuxOutputLayout::Flat => {
             write_mp4_mux_async(
                 &mut sources,
@@ -405,7 +377,7 @@ async fn mux_to_path_async_inner(request: &MuxRequest, output_path: &Path) -> Re
                 &prepared.track_configs,
                 &prepared.plan,
             )
-            .await?
+            .await
         }
         MuxOutputLayout::Fragmented => {
             write_fragmented_mp4_mux_async(
@@ -416,11 +388,11 @@ async fn mux_to_path_async_inner(request: &MuxRequest, output_path: &Path) -> Re
                 prepared.fragmented_single_sidx_reference,
                 &prepared.plan,
             )
-            .await?
+            .await
         }
-    }
-    writer.flush().await?;
-    Ok(())
+    };
+    drop((writer, sources));
+    output::complete(pending, result).await
 }
 
 #[cfg(feature = "async")]
@@ -438,41 +410,39 @@ async fn mux_fragmented_to_paths_async_inner(
     }
     ensure_output_parent_dir_async(init_path).await?;
     ensure_output_parent_dir_async(media_path).await?;
-    let init_temp_path = create_update_temp_path(init_path, MuxDestinationMode::CreateNew)?;
-    let media_temp_path = create_update_temp_path(media_path, MuxDestinationMode::CreateNew)?;
-    let write_result = async {
-        let init_output = TokioFile::create(&init_temp_path)
-            .await
-            .map_err(|error| mux_io_at_path("create mux init output", &init_temp_path, error))?;
-        let media_output = TokioFile::create(&media_temp_path)
-            .await
-            .map_err(|error| mux_io_at_path("create mux media output", &media_temp_path, error))?;
-        let mut init_writer = BufWriter::new(init_output);
-        let mut media_writer = BufWriter::new(media_output);
-        write_fragmented_mp4_mux_split_async(
-            &mut sources,
-            &mut init_writer,
-            &mut media_writer,
-            &prepared.file_config,
-            &prepared.track_configs,
-            prepared.fragmented_single_sidx_reference,
-            &prepared.plan,
-        )
-        .await
-    }
+    let (init, init_file) = output::stage_async(init_path, Vec::new()).await?;
+    let (media, media_file) = match output::stage_async(media_path, Vec::new()).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            drop(init_file);
+            init.discard_async().await;
+            return Err(error);
+        }
+    };
+    let mut init_writer = BufWriter::new(init_file);
+    let mut media_writer = BufWriter::new(media_file);
+    let result = write_fragmented_mp4_mux_split_async(
+        &mut sources,
+        &mut init_writer,
+        &mut media_writer,
+        &prepared.file_config,
+        &prepared.track_configs,
+        prepared.fragmented_single_sidx_reference,
+        &prepared.plan,
+    )
     .await;
-    if let Err(error) = write_result {
-        let _ = tokio::fs::remove_file(&init_temp_path).await;
-        let _ = tokio::fs::remove_file(&media_temp_path).await;
+    drop((init_writer, media_writer));
+    if let Err(error) = result {
+        init.discard_async().await;
+        media.discard_async().await;
         return Err(error);
     }
-    finalize_new_split_output_async(&init_temp_path, init_path, None).await?;
-    if let Err(error) =
-        finalize_new_split_output_async(&media_temp_path, media_path, Some(init_path)).await
-    {
-        let _ = tokio::fs::remove_file(init_path).await;
-        return Err(error);
-    }
+    tokio::task::spawn_blocking(move || {
+        init.on_blocking_thread()
+            .finish_new_pair(media.on_blocking_thread())
+    })
+    .await
+    .map_err(io::Error::other)??;
     Ok(())
 }
 
@@ -481,21 +451,12 @@ async fn mux_into_path_async_inner(
     request: &MuxRequest,
     destination_path: &Path,
 ) -> Result<(), MuxError> {
-    if should_preserve_destination_mp4_async(destination_path).await {
-        let amended_request = build_destination_preserving_request(request, destination_path)?;
-        let temp_path = create_update_temp_path(destination_path, request.destination_mode())?;
-        let write_result = mux_to_path_async_inner(&amended_request, &temp_path).await;
-        if let Err(error) = write_result {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(error);
-        }
-        replace_output_path_async(&temp_path, destination_path).await?;
-        return Ok(());
-    }
-    let create_new_request = request
-        .clone()
-        .with_destination_mode(MuxDestinationMode::CreateNew);
-    mux_to_path_async_inner(&create_new_request, destination_path).await
+    let request = destination_request(
+        request,
+        destination_path,
+        detect_path_track_kind_async(destination_path).await,
+    )?;
+    mux_to_path_async_inner(&request, destination_path).await
 }
 
 struct PreparedMuxRequest {
@@ -506,6 +467,40 @@ struct PreparedMuxRequest {
     fragmented_single_sidx_reference: bool,
     plan: super::MuxPlan,
     source_specs: Vec<SourceSpec>,
+}
+
+fn explicit_tracks(request: &MuxRequest) -> &[MuxTrackSpec] {
+    &request.tracks()[usize::from(request.preserve_flat_authority_layout())..]
+}
+
+impl PreparedMuxRequest {
+    fn inputs(&self, request: &MuxRequest, output: &Path) -> Result<Vec<PathBuf>, MuxError> {
+        let output = absolute_path(output)?;
+        let mut paths: BTreeSet<&Path> = explicit_tracks(request)
+            .iter()
+            .map(MuxTrackSpec::input_path)
+            .collect();
+        for spec in &self.source_specs {
+            let path = match spec {
+                SourceSpec::File(path) => path,
+                SourceSpec::Segmented(spec) => {
+                    for segment in &spec.segments {
+                        if let SegmentedMuxSourceSegmentData::ExternalFileRange { path, .. } =
+                            &segment.data
+                        {
+                            paths.insert(path);
+                        }
+                    }
+                    &spec.path
+                }
+            };
+            // Only the implicitly imported movie may also be the destination.
+            if !request.preserve_flat_authority_layout() || path != &output {
+                paths.insert(path);
+            }
+        }
+        Ok(paths.into_iter().map(Path::to_owned).collect())
+    }
 }
 
 struct FragmentRunContext<'a> {
@@ -631,10 +626,27 @@ enum SyncMuxSourceInner {
     Segmented(SegmentedSyncMuxSource),
 }
 
+// Keep a small working set when a manifest references many consecutive files.
+struct ExternalFiles<F>(Vec<(PathBuf, F)>);
+
+impl<F> ExternalFiles<F> {
+    fn get(&mut self, path: &Path) -> Option<&mut F> {
+        let index = self.0.iter().position(|(key, _)| key == path)?;
+        self.0[..=index].rotate_right(1);
+        Some(&mut self.0[0].1)
+    }
+
+    fn insert(&mut self, path: PathBuf, file: F) {
+        const MAX_OPEN: usize = 8;
+        self.0.truncate(MAX_OPEN - 1);
+        self.0.insert(0, (path, file));
+    }
+}
+
 struct SegmentedSyncMuxSource {
     primary_path: PathBuf,
     file: File,
-    extra_files: BTreeMap<PathBuf, File>,
+    extra_files: ExternalFiles<File>,
     segments: Vec<SegmentedMuxSourceSegment>,
     total_size: u64,
     position: u64,
@@ -652,7 +664,7 @@ impl SyncMuxSource {
                 primary_path: spec.path.clone(),
                 file: File::open(&spec.path)
                     .map_err(|error| mux_io_at_path("open mux input", &spec.path, error))?,
-                extra_files: BTreeMap::new(),
+                extra_files: ExternalFiles(Vec::new()),
                 segments: spec.segments.clone(),
                 total_size: spec.total_size,
                 position: 0,
@@ -669,11 +681,10 @@ impl SegmentedSyncMuxSource {
         if path == self.primary_path {
             return Ok(&mut self.file);
         }
-        if !self.extra_files.contains_key(path) {
-            let opened = File::open(path)?;
-            self.extra_files.insert(path.to_path_buf(), opened);
+        if self.extra_files.get(path).is_none() {
+            self.extra_files.insert(path.to_owned(), File::open(path)?);
         }
-        Ok(self.extra_files.get_mut(path).unwrap())
+        Ok(&mut self.extra_files.0[0].1)
     }
 
     fn read_file_range_into(
@@ -842,14 +853,18 @@ struct AsyncMuxSource {
 #[cfg(feature = "async")]
 enum AsyncMuxSourceInner {
     File(TokioFile),
-    Segmented(SegmentedAsyncMuxSource),
+    Segmented(Box<SegmentedAsyncMuxSource>),
 }
+
+#[cfg(feature = "async")]
+type OpenFile = Pin<Box<dyn Future<Output = io::Result<TokioFile>> + Send>>;
 
 #[cfg(feature = "async")]
 struct SegmentedAsyncMuxSource {
     primary_path: PathBuf,
     file: TokioFile,
-    extra_files: BTreeMap<PathBuf, TokioFile>,
+    extra_files: ExternalFiles<TokioFile>,
+    opening: Option<(PathBuf, OpenFile)>,
     segments: Vec<SegmentedMuxSourceSegment>,
     total_size: u64,
     position: u64,
@@ -868,61 +883,49 @@ impl AsyncMuxSource {
                     .map_err(|error| mux_io_at_path("open mux input", path, error))?,
             ),
             SourceSpec::Segmented(spec) => {
-                AsyncMuxSourceInner::Segmented(SegmentedAsyncMuxSource {
+                AsyncMuxSourceInner::Segmented(Box::new(SegmentedAsyncMuxSource {
                     primary_path: spec.path.clone(),
                     file: TokioFile::open(&spec.path)
                         .await
                         .map_err(|error| mux_io_at_path("open mux input", &spec.path, error))?,
-                    extra_files: BTreeMap::new(),
+                    extra_files: ExternalFiles(Vec::new()),
                     segments: spec.segments.clone(),
                     total_size: spec.total_size,
                     position: 0,
                     file_path: None,
                     file_position: None,
+                    opening: None,
                     pending_file_seek: None,
-                })
+                }))
             }
         };
-        let mut source = Self { inner };
-        if let AsyncMuxSourceInner::Segmented(segmented) = &mut source.inner {
-            segmented.open_external_files().await?;
-        }
-        Ok(source)
+        Ok(Self { inner })
     }
 }
 
 #[cfg(feature = "async")]
 impl SegmentedAsyncMuxSource {
+    fn poll_open(&mut self, cx: &mut Context<'_>, path: &Path) -> Poll<io::Result<()>> {
+        if path == self.primary_path || self.extra_files.get(path).is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.opening.as_ref().is_none_or(|(key, _)| key != path) {
+            self.opening = Some((path.to_owned(), Box::pin(TokioFile::open(path.to_owned()))));
+        }
+        let (_, future) = self.opening.as_mut().unwrap();
+        let result = std::task::ready!(future.as_mut().poll(cx));
+        let (key, _) = self.opening.take().unwrap();
+        self.extra_files.insert(key, result?);
+        Poll::Ready(Ok(()))
+    }
+
     fn file_for_path_mut(&mut self, path: &Path) -> io::Result<&mut TokioFile> {
         if path == self.primary_path {
             return Ok(&mut self.file);
         }
-        if !self.extra_files.contains_key(path) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "segmented async mux source file `{}` was not opened before polling",
-                    path.display()
-                ),
-            ));
-        }
-        Ok(self.extra_files.get_mut(path).unwrap())
-    }
-
-    async fn open_external_files(&mut self) -> io::Result<()> {
-        let mut pending = Vec::new();
-        for segment in &self.segments {
-            if let SegmentedMuxSourceSegmentData::ExternalFileRange { path, .. } = &segment.data
-                && !self.extra_files.contains_key(path)
-            {
-                pending.push(path.clone());
-            }
-        }
-        for path in pending {
-            let file = TokioFile::open(&path).await?;
-            self.extra_files.insert(path, file);
-        }
-        Ok(())
+        self.extra_files
+            .get(path)
+            .ok_or_else(|| io::Error::other("missing segmented input"))
     }
 
     fn start_seek(&mut self, target: SeekFrom) -> io::Result<()> {
@@ -1024,6 +1027,7 @@ impl SegmentedAsyncMuxSource {
         size: u32,
         segment_offset: usize,
     ) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_open(cx, path))?;
         let available =
             match usize::try_from(u64::from(size) - u64::try_from(segment_offset).unwrap()) {
                 Ok(value) => value,
@@ -1623,7 +1627,6 @@ fn prepare_request_sync(
 
     finish_prepared_request(
         request,
-        output_path,
         imported_tracks,
         sources,
         authority_file_config,
@@ -1810,9 +1813,26 @@ async fn prepare_request_async(
         }
     }
 
+    if imported_tracks
+        .iter()
+        .map(|track| track.samples.len())
+        .sum::<usize>()
+        >= super::OFFLOAD_SAMPLES
+    {
+        let request = request.clone();
+        return crate::async_io::run_cpu_job(move || {
+            finish_prepared_request(
+                &request,
+                imported_tracks,
+                sources,
+                authority_file_config,
+                selected_mp4_track_carries,
+            )
+        })
+        .await?;
+    }
     finish_prepared_request(
         request,
-        output_path,
         imported_tracks,
         sources,
         authority_file_config,
@@ -1822,7 +1842,6 @@ async fn prepare_request_async(
 
 fn finish_prepared_request(
     request: &MuxRequest,
-    _output_path: &Path,
     mut imported_tracks: Vec<ImportedTrack>,
     sources: SourceCatalog,
     authority_file_config: Option<MuxFileConfig>,
@@ -7195,14 +7214,15 @@ fn sample_source_segments(
     Ok(segments)
 }
 
-fn validate_imported_sample_data_references(
+fn referenced_sample_ends<'a>(
     path: &Path,
     track_id: u32,
     sample_offsets: &[u64],
     sample_sizes: &[u32],
-    data_references: &[ImportedDataReference],
+    data_references: &'a [ImportedDataReference],
     source_file_size: u64,
-) -> Result<(), MuxError> {
+) -> Result<BTreeMap<&'a Path, u64>, MuxError> {
+    let mut ends = BTreeMap::new();
     for ((sample_offset, sample_size), data_reference) in sample_offsets
         .iter()
         .copied()
@@ -7224,20 +7244,41 @@ fn validate_imported_sample_data_references(
                 }
             }
             ImportedDataReference::LocalFile(reference_path) => {
-                let size = std::fs::metadata(reference_path)
-                    .map_err(|error| {
-                        mux_io_at_path("inspect referenced media", reference_path, error)
-                    })?
-                    .len();
-                if sample_end > size {
-                    return Err(MuxError::UnsupportedTrackImport {
-                        spec: path.display().to_string(),
-                        message: format!(
-                            "track {track_id} has a referenced sample outside the referenced media"
-                        ),
-                    });
-                }
+                let end = ends.entry(reference_path.as_path()).or_insert(0_u64);
+                *end = (*end).max(sample_end);
             }
+        }
+    }
+    Ok(ends)
+}
+
+fn validate_imported_sample_data_references(
+    path: &Path,
+    track_id: u32,
+    sample_offsets: &[u64],
+    sample_sizes: &[u32],
+    data_references: &[ImportedDataReference],
+    source_file_size: u64,
+) -> Result<(), MuxError> {
+    let ends = referenced_sample_ends(
+        path,
+        track_id,
+        sample_offsets,
+        sample_sizes,
+        data_references,
+        source_file_size,
+    )?;
+    for (reference_path, end) in ends {
+        let size = std::fs::metadata(reference_path)
+            .map_err(|error| mux_io_at_path("inspect referenced media", reference_path, error))?
+            .len();
+        if end > size {
+            return Err(MuxError::UnsupportedTrackImport {
+                spec: path.display().to_string(),
+                message: format!(
+                    "track {track_id} has a referenced sample outside the referenced media"
+                ),
+            });
         }
     }
     Ok(())
@@ -7252,42 +7293,26 @@ async fn validate_imported_sample_data_references_async(
     data_references: &[ImportedDataReference],
     source_file_size: u64,
 ) -> Result<(), MuxError> {
-    for ((sample_offset, sample_size), data_reference) in sample_offsets
-        .iter()
-        .copied()
-        .zip(sample_sizes.iter().copied())
-        .zip(data_references.iter())
-    {
-        let sample_end = sample_offset
-            .checked_add(u64::from(sample_size))
-            .ok_or(MuxError::LayoutOverflow("data-reference sample range"))?;
-        match data_reference {
-            ImportedDataReference::SelfContained => {
-                if sample_end > source_file_size {
-                    return Err(MuxError::UnsupportedTrackImport {
-                        spec: path.display().to_string(),
-                        message: format!(
-                            "track {track_id} has a self-contained sample outside the source file"
-                        ),
-                    });
-                }
-            }
-            ImportedDataReference::LocalFile(reference_path) => {
-                let size = tokio::fs::metadata(reference_path)
-                    .await
-                    .map_err(|error| {
-                        mux_io_at_path("inspect referenced media", reference_path, error)
-                    })?
-                    .len();
-                if sample_end > size {
-                    return Err(MuxError::UnsupportedTrackImport {
-                        spec: path.display().to_string(),
-                        message: format!(
-                            "track {track_id} has a referenced sample outside the referenced media"
-                        ),
-                    });
-                }
-            }
+    let ends = referenced_sample_ends(
+        path,
+        track_id,
+        sample_offsets,
+        sample_sizes,
+        data_references,
+        source_file_size,
+    )?;
+    for (reference_path, end) in ends {
+        let size = tokio::fs::metadata(reference_path)
+            .await
+            .map_err(|error| mux_io_at_path("inspect referenced media", reference_path, error))?
+            .len();
+        if end > size {
+            return Err(MuxError::UnsupportedTrackImport {
+                spec: path.display().to_string(),
+                message: format!(
+                    "track {track_id} has a referenced sample outside the referenced media"
+                ),
+            });
         }
     }
     Ok(())
@@ -13361,11 +13386,43 @@ fn validate_request_shape(request: &MuxRequest, output_path: &Path) -> Result<()
     }
 
     let output_absolute = absolute_path(output_path)?;
-    for track in request.tracks() {
+    for track in explicit_tracks(request) {
         let input_absolute = absolute_path(track.input_path())?;
         if input_absolute == output_absolute {
             return Err(MuxError::OutputPathConflict {
                 output: output_absolute,
+                input: input_absolute,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_split_request(
+    request: &MuxRequest,
+    init_path: &Path,
+    media_path: &Path,
+) -> Result<(), MuxError> {
+    if !matches!(request.output_layout(), MuxOutputLayout::Fragmented) {
+        return Err(MuxError::InvalidOutputLayout {
+            layout: request.output_layout().label(),
+            message: "separate fragmented output requires fragmented layout".to_string(),
+        });
+    }
+    validate_request_shape(request, media_path)?;
+    let init_absolute = absolute_path(init_path)?;
+    let media_absolute = absolute_path(media_path)?;
+    if init_absolute == media_absolute {
+        return Err(MuxError::InvalidDestinationMode {
+            mode: MuxDestinationMode::CreateNew.label(),
+            message: "separate fragmented output paths must be distinct".to_string(),
+        });
+    }
+    for track in request.tracks() {
+        let input_absolute = absolute_path(track.input_path())?;
+        if input_absolute == init_absolute {
+            return Err(MuxError::OutputPathConflict {
+                output: init_absolute,
                 input: input_absolute,
             });
         }
@@ -13378,41 +13435,15 @@ fn validate_fragmented_split_paths(
     init_path: &Path,
     media_path: &Path,
 ) -> Result<(), MuxError> {
-    if !matches!(request.output_layout(), MuxOutputLayout::Fragmented) {
-        return Err(MuxError::InvalidOutputLayout {
-            layout: request.output_layout().label(),
-            message: "separate fragmented output requires fragmented layout".to_string(),
-        });
-    }
-    validate_request_shape(request, media_path)?;
-    let init_absolute = absolute_path(init_path)?;
-    let media_absolute = absolute_path(media_path)?;
-    if init_absolute == media_absolute {
-        return Err(MuxError::InvalidDestinationMode {
-            mode: MuxDestinationMode::CreateNew.label(),
-            message: "separate fragmented output paths must be distinct".to_string(),
-        });
-    }
+    validate_split_request(request, init_path, media_path)?;
     for (label, path) in [("init", init_path), ("media", media_path)] {
-        if path.exists() {
+        if path
+            .try_exists()
+            .map_err(|error| mux_io_at_path("inspect mux output", path, error))?
+        {
             return Err(MuxError::InvalidDestinationMode {
                 mode: MuxDestinationMode::CreateNew.label(),
                 message: format!("separate fragmented {label} output path already exists"),
-            });
-        }
-    }
-    for track in request.tracks() {
-        let input_absolute = absolute_path(track.input_path())?;
-        if input_absolute == init_absolute {
-            return Err(MuxError::OutputPathConflict {
-                output: init_absolute,
-                input: input_absolute,
-            });
-        }
-        if input_absolute == media_absolute {
-            return Err(MuxError::OutputPathConflict {
-                output: media_absolute,
-                input: input_absolute,
             });
         }
     }
@@ -13425,21 +13456,7 @@ async fn validate_fragmented_split_paths_async(
     init_path: &Path,
     media_path: &Path,
 ) -> Result<(), MuxError> {
-    if !matches!(request.output_layout(), MuxOutputLayout::Fragmented) {
-        return Err(MuxError::InvalidOutputLayout {
-            layout: request.output_layout().label(),
-            message: "separate fragmented output requires fragmented layout".to_string(),
-        });
-    }
-    validate_request_shape(request, media_path)?;
-    let init_absolute = absolute_path(init_path)?;
-    let media_absolute = absolute_path(media_path)?;
-    if init_absolute == media_absolute {
-        return Err(MuxError::InvalidDestinationMode {
-            mode: MuxDestinationMode::CreateNew.label(),
-            message: "separate fragmented output paths must be distinct".to_string(),
-        });
-    }
+    validate_split_request(request, init_path, media_path)?;
     for (label, path) in [("init", init_path), ("media", media_path)] {
         if tokio::fs::try_exists(path)
             .await
@@ -13448,21 +13465,6 @@ async fn validate_fragmented_split_paths_async(
             return Err(MuxError::InvalidDestinationMode {
                 mode: MuxDestinationMode::CreateNew.label(),
                 message: format!("separate fragmented {label} output path already exists"),
-            });
-        }
-    }
-    for track in request.tracks() {
-        let input_absolute = absolute_path(track.input_path())?;
-        if input_absolute == init_absolute {
-            return Err(MuxError::OutputPathConflict {
-                output: init_absolute,
-                input: input_absolute,
-            });
-        }
-        if input_absolute == media_absolute {
-            return Err(MuxError::OutputPathConflict {
-                output: media_absolute,
-                input: input_absolute,
             });
         }
     }
@@ -13495,49 +13497,24 @@ fn build_destination_preserving_request(
     Ok(amended)
 }
 
-fn should_preserve_destination_mp4(destination_path: &Path) -> bool {
-    is_mp4_like_path(destination_path)
-}
-
-#[cfg(feature = "async")]
-async fn should_preserve_destination_mp4_async(destination_path: &Path) -> bool {
-    matches!(
-        detect_path_track_kind_async(destination_path).await,
-        Ok(DetectedPathTrackKind::Mp4)
-    )
-}
-
-fn create_update_temp_path(
-    output_path: &Path,
-    mode: MuxDestinationMode,
-) -> Result<PathBuf, MuxError> {
-    let parent = output_path
-        .parent()
-        .ok_or_else(|| MuxError::InvalidDestinationMode {
-            mode: mode.label(),
-            message: format!(
-                "cannot derive a temporary rewrite path for `{}`",
-                output_path.display()
-            ),
-        })?;
-    let file_name = output_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| MuxError::InvalidDestinationMode {
-            mode: mode.label(),
-            message: format!(
-                "cannot derive a temporary rewrite path for `{}`",
-                output_path.display()
-            ),
-        })?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| MuxError::InvalidDestinationMode {
-            mode: mode.label(),
-            message: "system clock is earlier than the Unix epoch".to_string(),
-        })?
-        .as_nanos();
-    Ok(parent.join(format!("{file_name}.mp4forge-rewrite-{stamp}.tmp")))
+fn destination_request(
+    request: &MuxRequest,
+    destination_path: &Path,
+    detected: Result<DetectedPathTrackKind, MuxError>,
+) -> Result<MuxRequest, MuxError> {
+    match detected {
+        Ok(DetectedPathTrackKind::Mp4) => {
+            // Validate before the existing movie becomes the implicit first input.
+            validate_request_shape(request, destination_path)?;
+            return build_destination_preserving_request(request, destination_path);
+        }
+        Ok(_) => {}
+        Err(MuxError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(request
+        .clone()
+        .with_destination_mode(MuxDestinationMode::CreateNew))
 }
 
 fn ensure_output_parent_dir(output_path: &Path) -> Result<(), MuxError> {
@@ -13551,39 +13528,6 @@ fn ensure_output_parent_dir(output_path: &Path) -> Result<(), MuxError> {
         .map_err(|error| mux_io_at_path("create mux output directory", parent, error))
 }
 
-fn finalize_new_split_output(
-    temp_path: &Path,
-    output_path: &Path,
-    already_created_path: Option<&Path>,
-) -> Result<(), MuxError> {
-    if let Err(error) = std::fs::rename(temp_path, output_path) {
-        let _ = std::fs::remove_file(temp_path);
-        if let Some(path) = already_created_path {
-            let _ = std::fs::remove_file(path);
-        }
-        return Err(mux_io_at_path("finalize mux output", output_path, error));
-    }
-    Ok(())
-}
-
-fn replace_output_path(temp_path: &Path, output_path: &Path) -> Result<(), MuxError> {
-    let backup_path = temp_path.with_extension("backup");
-    if backup_path.exists() {
-        std::fs::remove_file(&backup_path)?;
-    }
-    std::fs::rename(output_path, &backup_path)?;
-    match std::fs::rename(temp_path, output_path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&backup_path);
-            Ok(())
-        }
-        Err(error) => {
-            let _ = std::fs::rename(&backup_path, output_path);
-            Err(MuxError::Io(error))
-        }
-    }
-}
-
 #[cfg(feature = "async")]
 async fn ensure_output_parent_dir_async(output_path: &Path) -> Result<(), MuxError> {
     let Some(parent) = output_path.parent() else {
@@ -13595,41 +13539,6 @@ async fn ensure_output_parent_dir_async(output_path: &Path) -> Result<(), MuxErr
     tokio::fs::create_dir_all(parent)
         .await
         .map_err(|error| mux_io_at_path("create mux output directory", parent, error))
-}
-
-#[cfg(feature = "async")]
-async fn finalize_new_split_output_async(
-    temp_path: &Path,
-    output_path: &Path,
-    already_created_path: Option<&Path>,
-) -> Result<(), MuxError> {
-    if let Err(error) = tokio::fs::rename(temp_path, output_path).await {
-        let _ = tokio::fs::remove_file(temp_path).await;
-        if let Some(path) = already_created_path {
-            let _ = tokio::fs::remove_file(path).await;
-        }
-        return Err(mux_io_at_path("finalize mux output", output_path, error));
-    }
-    Ok(())
-}
-
-#[cfg(feature = "async")]
-async fn replace_output_path_async(temp_path: &Path, output_path: &Path) -> Result<(), MuxError> {
-    let backup_path = temp_path.with_extension("backup");
-    if tokio::fs::try_exists(&backup_path).await? {
-        tokio::fs::remove_file(&backup_path).await?;
-    }
-    tokio::fs::rename(output_path, &backup_path).await?;
-    match tokio::fs::rename(temp_path, output_path).await {
-        Ok(()) => {
-            let _ = tokio::fs::remove_file(&backup_path).await;
-            Ok(())
-        }
-        Err(error) => {
-            let _ = tokio::fs::rename(&backup_path, output_path).await;
-            Err(MuxError::Io(error))
-        }
-    }
 }
 
 fn display_track_spec(track: &MuxTrackSpec) -> String {
@@ -13696,13 +13605,6 @@ fn detect_path_track_kind_sync(path: &Path) -> Result<DetectedPathTrackKind, Mux
         }
     }
     Ok(detected)
-}
-
-fn is_mp4_like_path(path: &Path) -> bool {
-    matches!(
-        detect_path_track_kind_sync(path),
-        Ok(DetectedPathTrackKind::Mp4)
-    )
 }
 
 #[cfg(feature = "async")]
@@ -14823,10 +14725,7 @@ pub(in crate::mux) fn inspect_direct_ingest_packets_sync(
 }
 
 fn missing_samples_note(track_id: u32, count: usize) -> String {
-    format!(
-        "track {track_id} omitted {count} trailing sample(s) {}",
-        super::inspect::MISSING_DATA
-    )
+    super::inspect::ImportWarning::MissingSamples { track_id, count }.to_string()
 }
 
 fn inspect_import_notes(tracks: &[TrackCandidate]) -> Option<String> {
@@ -14981,7 +14880,7 @@ fn inspect_direct_ingest_state_sync(path: &Path) -> Result<DirectIngestInspectio
     report.track_count = report.tracks.len();
     if report.tracks.is_empty() && report.supports_flat_mux {
         report.supports_flat_mux = false;
-        report.note = Some(super::inspect::NO_TRACKS.into());
+        report.note = Some(super::inspect::ImportWarning::NoTracks.to_string());
     }
     report.total_sample_count = report.tracks.iter().map(|track| track.sample_count).sum();
     report.total_sync_sample_count = report
@@ -15149,7 +15048,7 @@ async fn inspect_direct_ingest_state_async(
     report.track_count = report.tracks.len();
     if report.tracks.is_empty() && report.supports_flat_mux {
         report.supports_flat_mux = false;
-        report.note = Some(super::inspect::NO_TRACKS.into());
+        report.note = Some(super::inspect::ImportWarning::NoTracks.to_string());
     }
     report.total_sample_count = report.tracks.iter().map(|track| track.sample_count).sum();
     report.total_sync_sample_count = report
