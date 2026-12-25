@@ -13349,7 +13349,7 @@ fn detect_path_track_kind_sync(path: &Path) -> Result<DetectedPathTrackKind, Mux
     if let Some(kind) = detect_vobsub_track_kind_sync(path, prefix)? {
         return Ok(kind);
     }
-    let detected = detect_path_track_kind_from_prefix(prefix);
+    let detected = detect_path_track_kind_for_file(path, prefix);
     if matches!(detected, DetectedPathTrackKind::Mp4ImportOnly(_))
         && prefix.starts_with(b"DTSHDHDR")
     {
@@ -13363,10 +13363,7 @@ fn detect_path_track_kind_sync(path: &Path) -> Result<DetectedPathTrackKind, Mux
             return Ok(DetectedPathTrackKind::Raw(MuxRawCodec::Dts));
         }
     }
-    if detected != DetectedPathTrackKind::Unknown {
-        return Ok(detected);
-    }
-    Ok(detect_av1_extension_fallback(path).unwrap_or(DetectedPathTrackKind::Unknown))
+    Ok(detected)
 }
 
 fn is_mp4_like_path(path: &Path) -> bool {
@@ -13404,7 +13401,7 @@ async fn detect_path_track_kind_async(path: &Path) -> Result<DetectedPathTrackKi
     if let Some(kind) = detect_vobsub_track_kind_async(path, prefix).await? {
         return Ok(kind);
     }
-    let detected = detect_path_track_kind_from_prefix(prefix);
+    let detected = detect_path_track_kind_for_file(path, prefix);
     if matches!(detected, DetectedPathTrackKind::Mp4ImportOnly(_))
         && prefix.starts_with(b"DTSHDHDR")
     {
@@ -13420,10 +13417,21 @@ async fn detect_path_track_kind_async(path: &Path) -> Result<DetectedPathTrackKi
             return Ok(DetectedPathTrackKind::Raw(MuxRawCodec::Dts));
         }
     }
-    if detected != DetectedPathTrackKind::Unknown {
-        return Ok(detected);
+    Ok(detected)
+}
+
+fn detect_path_track_kind_for_file(path: &Path, prefix: &[u8]) -> DetectedPathTrackKind {
+    let detected = detect_path_track_kind_from_prefix(prefix);
+    // Unescaped AV1 timing fields can contain a start code inside the OBU.
+    // Prefer an explicit AV1 extension over an incidental interior NAL signature.
+    let ambiguous = matches!(
+        detected,
+        DetectedPathTrackKind::Raw(MuxRawCodec::H264 | MuxRawCodec::H265 | MuxRawCodec::Vvc)
+    ) && !prefix.starts_with(&[0, 0]);
+    if ambiguous || detected == DetectedPathTrackKind::Unknown {
+        return detect_av1_extension_fallback(path).unwrap_or(detected);
     }
-    Ok(detect_av1_extension_fallback(path).unwrap_or(DetectedPathTrackKind::Unknown))
+    detected
 }
 
 fn detect_av1_extension_fallback(path: &Path) -> Option<DetectedPathTrackKind> {

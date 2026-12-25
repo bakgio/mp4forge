@@ -1912,42 +1912,42 @@ fn read_bit<R>(reader: &mut BitReader<R>, spec: &str) -> Result<bool, MuxError>
 where
     R: Read,
 {
-    read_bit_labeled(reader, spec, "H.264")
+    read_bit_labeled(reader, spec, "H.264").map_err(Into::into)
 }
 
 fn read_bits_u8<R>(reader: &mut BitReader<R>, width: usize, spec: &str) -> Result<u8, MuxError>
 where
     R: Read,
 {
-    read_bits_u8_labeled(reader, width, spec, "H.264")
+    read_bits_u8_labeled(reader, width, spec, "H.264").map_err(Into::into)
 }
 
 fn read_bits_u16<R>(reader: &mut BitReader<R>, width: usize, spec: &str) -> Result<u16, MuxError>
 where
     R: Read,
 {
-    read_bits_u16_labeled(reader, width, spec, "H.264")
+    read_bits_u16_labeled(reader, width, spec, "H.264").map_err(Into::into)
 }
 
 fn read_bits_u32<R>(reader: &mut BitReader<R>, width: usize, spec: &str) -> Result<u32, MuxError>
 where
     R: Read,
 {
-    read_bits_u32_labeled(reader, width, spec, "H.264")
+    read_bits_u32_labeled(reader, width, spec, "H.264").map_err(Into::into)
 }
 
 fn read_ue<R>(reader: &mut BitReader<R>, spec: &str) -> Result<u32, MuxError>
 where
     R: Read,
 {
-    read_ue_labeled(reader, spec, "H.264")
+    read_ue_labeled(reader, spec, "H.264").map_err(Into::into)
 }
 
 fn read_se<R>(reader: &mut BitReader<R>, spec: &str) -> Result<i32, MuxError>
 where
     R: Read,
 {
-    read_se_labeled(reader, spec, "H.264")
+    read_se_labeled(reader, spec, "H.264").map_err(Into::into)
 }
 
 #[cfg(test)]

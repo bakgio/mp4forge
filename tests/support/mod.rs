@@ -3255,6 +3255,13 @@ pub fn write_test_vp10_ivf_file(
 }
 
 #[cfg(feature = "mux")]
+pub fn build_test_av1_frame(width: u16, height: u16) -> Vec<u8> {
+    let mut sample = build_test_av1_sequence_header_obu(width, height);
+    sample.extend_from_slice(&[0x32, 1, 0x10]);
+    sample
+}
+
+#[cfg(feature = "mux")]
 pub fn build_test_av1_sequence_header_obu(width: u16, height: u16) -> Vec<u8> {
     let mut payload_writer = BitWriter::new(Vec::new());
     write_test_bits_u64(&mut payload_writer, 0, 3);

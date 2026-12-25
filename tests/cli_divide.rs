@@ -63,7 +63,7 @@ fn divide_command_writes_playlists_and_segments() {
         master_playlist,
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=704,AVERAGE-BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080,FRAME-RATE=1.000\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -139,7 +139,7 @@ fn divide_command_writes_hls_with_base_url_event_type_and_start_offset() {
         read_text(&output_dir.join("playlist.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=704,AVERAGE-BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080,FRAME-RATE=1.000\n",
             "https://cdn.example.invalid/hls/video/playlist.m3u8\n"
         )
     );
@@ -218,7 +218,7 @@ fn divide_command_writes_manifest_name_overrides() {
         read_text(&output_dir.join("master.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=704,AVERAGE-BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080,FRAME-RATE=1.000\n",
             "video/media.m3u8\n"
         )
     );
@@ -683,7 +683,7 @@ fn divide_command_derives_master_playlist_signaling_from_probe_metadata() {
         concat!(
             "#EXTM3U\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"6\"\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.5\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.5\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -718,7 +718,7 @@ fn divide_command_writes_multi_audio_group_outputs() {
             "#EXTM3U\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"2\"\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=NO,CHANNELS=\"6\"\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -780,7 +780,7 @@ fn divide_command_prefers_default_language_for_hls_and_dash() {
             "#EXTM3U\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=NO,LANGUAGE=\"eng\",CHANNELS=\"2\"\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=YES,LANGUAGE=\"fra\",CHANNELS=\"6\"\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -1183,7 +1183,7 @@ fn divide_command_derives_master_playlist_signaling_from_broader_codec_metadata(
         assert_eq!(
             read_text(&output_dir.join("playlist.m3u8")),
             format!(
-                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"{channels}\"\n#EXT-X-STREAM-INF:BANDWIDTH=1392,CODECS=\"{codecs}\",RESOLUTION=640x360,AUDIO=\"audio\"\nvideo/playlist.m3u8\n"
+                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"{channels}\"\n#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"{codecs}\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\nvideo/playlist.m3u8\n"
             ),
             "case={name}"
         );
@@ -1232,7 +1232,12 @@ fn divide_command_writes_supported_broader_video_family_outputs() {
         assert_eq!(
             read_text(&output_dir.join("playlist.m3u8")),
             format!(
-                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=704,CODECS=\"{codec}\",RESOLUTION=640x360\nvideo/playlist.m3u8\n"
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=704,AVERAGE-BANDWIDTH=704,CODECS=\"{codec}\",RESOLUTION=640x360,FRAME-RATE=1.000{}\nvideo/playlist.m3u8\n",
+                match name {
+                    "vp8" => ",VIDEO-RANGE=SDR",
+                    "vp9" => ",VIDEO-RANGE=PQ",
+                    _ => "",
+                }
             ),
             "case={name}"
         );
@@ -1430,6 +1435,16 @@ fn divide_command_warning_mode_reports_fragmented_decode_gap_and_duration_shift(
     let exit_code = divide::run(&args, &mut stderr);
 
     assert_eq!(exit_code, 0, "{}", String::from_utf8_lossy(&stderr));
+    let dash = read_text(&output_dir.join("manifest.mpd"));
+    assert!(dash.contains("<S t=\"3000000\" d=\"500000\" />"), "{dash}");
+    assert!(dash.contains("mediaPresentationDuration=\"PT3.5S\""));
+    assert!(!dash.contains("frameRate="));
+    let playlist = read_text(&output_dir.join("video/playlist.m3u8"));
+    assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY").count(), 1);
+    let master = read_text(&output_dir.join("playlist.m3u8"));
+    assert!(master.contains("FRAME-RATE=2.000"));
+    let bytes = fs::metadata(output_dir.join("video/1.mp4")).unwrap().len();
+    assert!(master.contains(&format!("AVERAGE-BANDWIDTH={},", (bytes * 32).div_ceil(3))));
     assert_eq!(
         String::from_utf8(stderr).unwrap(),
         concat!(
@@ -3160,7 +3175,11 @@ fn divide_preserves_base_codecs_and_only_signals_valid_dolby_configuration() {
         divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
         let master = read_text(&dir.path().join("playlist.m3u8"));
         let dash = read_text(&dir.path().join("manifest.mpd"));
-        assert_eq!(master.contains("VIDEO-RANGE=PQ"), header[0] == 1);
+        assert_eq!(
+            master.contains("VIDEO-RANGE=PQ"),
+            header[0] == 1 && brand != "db2g"
+        );
+        assert_eq!(master.contains("VIDEO-RANGE=SDR"), brand == "db2g");
         assert_eq!(dash.contains("xmlns:scte214="), !brand.is_empty());
         if brand.is_empty() {
             assert!(master.contains(&format!("CODECS=\"{codec}\"")));
@@ -3212,7 +3231,11 @@ fn audio_only_master_is_opt_in_and_respects_custom_names_and_base_url() {
         if let Some(name) = filename {
             let master = read_text(&output.join(name));
             assert!(master.contains("#EXT-X-STREAM-INF:BANDWIDTH="));
-            assert!(master.contains("CODECS=\"Opus\"\nhttps://example.test/audio/playlist.m3u8"));
+            assert!(master.contains(
+                "CODECS=\"Opus\",AUDIO=\"audio\"\nhttps://example.test/audio/playlist.m3u8"
+            ));
+            assert!(master.contains("#EXT-X-MEDIA:TYPE=AUDIO"));
+            assert!(master.contains("CHANNELS=\"2\""));
             assert!(!master.contains("RESOLUTION"));
         } else {
             assert!(!output.join("playlist.m3u8").exists());
@@ -3251,5 +3274,197 @@ fn divide_dash_timeline_rounds_boundaries_for_both_layouts() {
             dash.contains("mediaPresentationDuration=\"PT0.000068S\""),
             "{dash}"
         );
+    }
+}
+
+#[test]
+fn divide_normalizes_nonzero_decode_origin_and_distinguishes_explicit_resets() {
+    let data = build_fragmented_input_file(
+        vec![build_video_trak_with_profile(1, 640, 360, 0x64, 0, 31)],
+        vec![
+            build_track_segment(1, 500, 500, 8),
+            build_track_segment(1, 1000, 500, 8),
+            build_track_segment(1, 0, 500, 8),
+        ],
+    );
+    for layout in [
+        divide::DashManifestLayout::Template,
+        divide::DashManifestLayout::List,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = divide::DivideOutputOptions::default();
+        options.dash_manifest_layout = layout;
+        divide::divide_reader_with_options(&mut std::io::Cursor::new(&data), dir.path(), options)
+            .unwrap();
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        assert!(dash.contains("presentationTimeOffset=\"500000\""), "{dash}");
+        assert!(dash.contains("<S t=\"500000\" d=\"500000\" />"));
+        assert!(dash.contains("mediaPresentationDuration=\"PT1.5S\""));
+        assert!(dash.contains("frameRate=\"2/1\""));
+        let playlist = read_text(&dir.path().join("video/playlist.m3u8"));
+        assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY").count(), 1);
+    }
+}
+
+fn audio_manifests(format: &str, channels: u16, child: &str, data: &[u8]) -> (String, String) {
+    let trak = build_audio_trak_with_type_and_children(
+        2,
+        format,
+        channels,
+        48_000,
+        6,
+        &encode_raw_box(fourcc(child), data),
+    );
+    let input = build_video_and_custom_audio_divide_input_file(trak);
+    let dir = tempfile::tempdir().unwrap();
+    divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+    (
+        read_text(&dir.path().join("playlist.m3u8")),
+        read_text(&dir.path().join("manifest.mpd")),
+    )
+}
+
+#[test]
+fn divide_signals_joc_separately_from_the_ec3_channel_layout() {
+    for (extension, joc) in [
+        (&[1, 16][..], true),
+        (&[0, 16], false),
+        (&[1], false),
+        (&[1, 0], false),
+    ] {
+        let config = [&[0x18, 0, 0x20, 0x0f, 0][..], extension].concat();
+        let (master, dash) = audio_manifests("ec-3", 6, "dec3", &config);
+        assert!(
+            dash.contains("cicp:ChannelConfiguration\" value=\"6\""),
+            "{dash}"
+        );
+        assert_eq!(master.contains("CHANNELS=\"16/JOC\""), joc);
+        assert_eq!(master.contains("CHANNELS=\"6\""), !joc);
+        assert_eq!(dash.contains("EC3_ExtensionType:2018\" value=\"JOC\""), joc);
+        assert_eq!(
+            dash.contains("EC3_ExtensionComplexityIndex:2018\" value=\"16\""),
+            joc
+        );
+    }
+}
+
+#[test]
+fn divide_describes_ac4_presentations_and_handles_incomplete_configuration() {
+    for (version, extra, codec) in [(2, true, "ac-4.02.02.00"), (1, false, "ac-4.02.01.03")] {
+        let mut dsi = vec![
+            0x20,
+            0xba,
+            if extra { 2 } else { 1 },
+            0x40,
+            0,
+            0x7d,
+            0,
+            0x1f,
+            255,
+            255,
+            255,
+            0xe0,
+            version,
+            18,
+        ];
+        let body = [
+            if extra { 0xf8 } else { 0xfb },
+            0x80,
+            0,
+            0,
+            0x42,
+            0,
+            0,
+            2,
+            0x50,
+            0x10,
+            0,
+            0,
+            3,
+            0x10,
+            0x99,
+            0x5b,
+            0x80,
+            0xc0,
+        ];
+        dsi.extend(body);
+        if extra {
+            dsi.extend([1, 18]);
+            dsi.extend(body);
+        }
+        let (master, dash) = audio_manifests("ac-4", 2, "dac4", &dsi);
+        assert!(
+            master.contains(codec) && dash.contains(codec),
+            "{master} {dash}"
+        );
+        assert_eq!(master.contains("CHANNELS=\"2/IMSA\""), extra);
+        assert_eq!(
+            dash.contains("virtualized_content:2016\" value=\"1\""),
+            extra
+        );
+        dsi.pop();
+        let (master, dash) = audio_manifests("ac-4", 2, "dac4", &dsi);
+        assert!(!master.contains("IMSA") && !dash.contains("ac-4."));
+    }
+}
+
+#[test]
+fn divide_uses_dts_uhd_mask_when_present() {
+    for mask in [63, 0] {
+        let (_, dash) = audio_manifests("dtsx", 6, "udts", &[1, 32, 0, 0, 0, mask, 0x80, 0]);
+        assert_eq!(
+            dash.contains("tag:dts.com,2018:uhd:audio_channel_configuration\" value=\"0000003F\""),
+            mask == 63,
+            "{dash}"
+        );
+        assert_eq!(
+            dash.contains("audio_channel_configuration:2011\" value=\"6\""),
+            mask == 0
+        );
+    }
+}
+
+#[test]
+fn divide_signals_color_and_uses_the_base_layer_transfer_for_video_range() {
+    for (transfer, range, dv) in [
+        (16, "PQ", false),
+        (18, "HLG", false),
+        (1, "SDR", false),
+        (14, "HLG", true),
+        (18, "HLG", true),
+        (2, "", false),
+    ] {
+        let mut children = encode_supported_box(&av1_config(), &[]);
+        children.extend(encode_raw_box(
+            fourcc("colr"),
+            &[b'n', b'c', b'l', b'x', 0, 9, 0, transfer, 0, 9, 0],
+        ));
+        if dv {
+            children.extend(encode_raw_box(fourcc("dvvC"), &[1, 0, 20, 13, 64]));
+        }
+        let trak = build_video_trak_with_type_and_children(1, 640, 360, "av01", &children);
+        let input =
+            build_fragmented_input_file(vec![trak], vec![build_track_segment(1, 0, 1000, 8)]);
+        let dir = tempfile::tempdir().unwrap();
+        divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+        let master = read_text(&dir.path().join("playlist.m3u8"));
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        assert!(
+            dash.contains("cicp:ColourPrimaries\" value=\"9\"")
+                && dash.contains("cicp:MatrixCoefficients\" value=\"9\"")
+        );
+        if range.is_empty() {
+            assert!(
+                !master.contains("VIDEO-RANGE=") && !dash.contains("cicp:TransferCharacteristics")
+            );
+        } else {
+            assert!(master.contains(&format!("VIDEO-RANGE={range}")), "{master}");
+            assert!(dash.contains(&format!(
+                "cicp:TransferCharacteristics\" value=\"{transfer}\""
+            )));
+        }
+        if dv {
+            assert!(master.contains(if transfer == 14 { "/db4g" } else { "/db4h" }));
+        }
     }
 }

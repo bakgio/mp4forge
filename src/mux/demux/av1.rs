@@ -29,6 +29,7 @@ const AV1_COLOUR_TYPE_NCLX: FourCc = FourCc::from_bytes(*b"nclx");
 const OBU_SEQUENCE_HEADER: u8 = 1;
 const OBU_TEMPORAL_DELIMITER: u8 = 2;
 const OBU_FRAME_HEADER: u8 = 3;
+const OBU_METADATA: u8 = 5;
 const OBU_FRAME: u8 = 6;
 const RAW_AV1_OBU_TIMESCALE: u32 = 1_200_000;
 const RAW_AV1_OBU_SAMPLE_DURATION: u32 = 48_000;
@@ -139,6 +140,7 @@ pub(in crate::mux) async fn scan_transport_av1_segmented_async(
     let mut transformed_segments = Vec::with_capacity(sample_offsets.len());
     let mut samples = Vec::with_capacity(sample_offsets.len());
     let mut first_sample_bytes = None::<Vec<u8>>;
+    let mut reduced = false;
 
     for (index, &sample_offset) in sample_offsets.iter().enumerate() {
         let sample_end = sample_offsets.get(index + 1).copied().unwrap_or(total_size);
@@ -169,8 +171,11 @@ pub(in crate::mux) async fn scan_transport_av1_segmented_async(
             ));
         }
         if first_sample_bytes.is_none() {
+            reduced = parse_av1_sequence_header_from_sample(&normalized, spec)?
+                .reduced_still_picture_header;
             first_sample_bytes = Some(normalized.clone());
         }
+        let is_sync_sample = av1_sample_is_sync(&normalized, reduced, spec)?;
         let normalized_size = u32::try_from(normalized.len())
             .map_err(|_| MuxError::LayoutOverflow("transport-stream AV1 normalized sample"))?;
         transformed_segments.push(SegmentedMuxSourceSegment {
@@ -182,7 +187,7 @@ pub(in crate::mux) async fn scan_transport_av1_segmented_async(
             data_size: normalized_size,
             duration: 0,
             composition_time_offset: 0,
-            is_sync_sample: true,
+            is_sync_sample,
         });
         logical_size = logical_size.checked_add(u64::from(normalized_size)).ok_or(
             MuxError::LayoutOverflow("transport-stream AV1 transformed payload"),
@@ -323,175 +328,221 @@ async fn scan_av1_ivf_async(path: &Path, spec: &str) -> Result<ParsedAv1Track, M
     })
 }
 
+// Elementary streams have no sample index. Keep only the sequence header,
+// static HDR metadata and the first frame's access flags in memory.
+#[derive(Default)]
+struct RawAv1Builder {
+    segments: Vec<SegmentedMuxSourceSegment>,
+    samples: Vec<StagedSample>,
+    config: Vec<u8>,
+    static_hdr: [bool; 2],
+    sequence: Option<ParsedAv1SequenceHeader>,
+    pending: u32,
+    logical_size: u64,
+    sync: Option<bool>,
+}
+
+impl RawAv1Builder {
+    fn inspection_size(&self, header: &ParsedAv1ObuHeader, spec: &str) -> Result<u32, MuxError> {
+        match header.obu_type {
+            OBU_SEQUENCE_HEADER if header.payload_size > 4096 => {
+                Err(unsupported(spec, "AV1 sequence header is too large"))
+            }
+            OBU_SEQUENCE_HEADER => Ok(header.payload_size),
+            OBU_METADATA if self.samples.is_empty() && header.payload_size <= 36 => {
+                Ok(header.payload_size)
+            }
+            OBU_FRAME_HEADER | OBU_FRAME if self.sync.is_none() => Ok(header.payload_size.min(1)),
+            _ => Ok(0),
+        }
+    }
+
+    fn push(
+        &mut self,
+        offset: u64,
+        size: u32,
+        header: ParsedAv1ObuHeader,
+        payload: &[u8],
+        spec: &str,
+    ) -> Result<(), MuxError> {
+        match header.obu_type {
+            OBU_SEQUENCE_HEADER => {
+                let seq = parse_av1_sequence_header(payload, spec)?;
+                if let Some(first) = self.sequence {
+                    if first.picture_timing != seq.picture_timing
+                        || first.width != seq.width
+                        || first.height != seq.height
+                        || first.reduced_still_picture_header != seq.reduced_still_picture_header
+                    {
+                        return Err(unsupported(
+                            spec,
+                            "raw AV1 sequence changes timing, dimensions or still-picture mode",
+                        ));
+                    }
+                } else {
+                    self.config.extend_from_slice(&header.normalized_prefix);
+                    self.config.extend_from_slice(payload);
+                    self.sequence = Some(seq);
+                }
+            }
+            OBU_METADATA
+                if self.sequence.is_some()
+                    && self.samples.is_empty()
+                    && self.sync.is_none()
+                    && matches!(
+                        (payload.first(), payload.len()),
+                        (Some(1), 6) | (Some(2), 26)
+                    ) =>
+            {
+                let slot = if payload[0] == 1 { 0 } else { 1 };
+                if !self.static_hdr[slot] {
+                    self.config.extend_from_slice(&header.normalized_prefix);
+                    self.config.extend_from_slice(payload);
+                    self.static_hdr[slot] = true;
+                }
+            }
+            OBU_FRAME_HEADER | OBU_FRAME if self.sync.is_none() => {
+                let seq = self
+                    .sequence
+                    .ok_or_else(|| unsupported(spec, "AV1 frame precedes the sequence header"))?;
+                self.sync = Some(av1_frame_header_is_sync(
+                    payload,
+                    seq.reduced_still_picture_header,
+                    spec,
+                )?);
+            }
+            _ => {}
+        }
+        let (prefix, range) = if header.has_size_field {
+            (None, (offset, size))
+        } else {
+            (
+                Some(header.normalized_prefix),
+                (header.payload_offset, header.payload_size),
+            )
+        };
+        append_segmented_av1_bytes(
+            &mut self.segments,
+            &mut self.logical_size,
+            &mut self.pending,
+            prefix,
+            Some(range),
+        )
+    }
+
+    fn end_unit(&mut self) {
+        // Carry leading configuration into the next frame, without assigning it time.
+        if let Some(is_sync_sample) = self.sync.take() {
+            self.samples.push(StagedSample {
+                data_offset: self.logical_size - u64::from(self.pending),
+                data_size: std::mem::take(&mut self.pending),
+                duration: 0,
+                composition_time_offset: 0,
+                is_sync_sample,
+            });
+        }
+    }
+
+    fn finish(
+        mut self,
+        path: &Path,
+        spec: &str,
+        profile: RawAv1TrackProfile,
+    ) -> Result<ParsedAv1Track, MuxError> {
+        self.end_unit();
+        let Some(last) = self.samples.last_mut() else {
+            return Err(unsupported(
+                spec,
+                "raw AV1 input did not contain a video frame",
+            ));
+        };
+        last.data_size = last
+            .data_size
+            .checked_add(self.pending)
+            .ok_or(MuxError::LayoutOverflow("AV1 trailing metadata"))?;
+        let (timescale, duration) =
+            self.sequence
+                .and_then(|seq| seq.picture_timing)
+                .unwrap_or(match profile {
+                    RawAv1TrackProfile::Section5Obu => {
+                        (RAW_AV1_OBU_TIMESCALE, RAW_AV1_OBU_SAMPLE_DURATION)
+                    }
+                    RawAv1TrackProfile::AnnexB => {
+                        (RAW_AV1_ANNEX_B_TIMESCALE, RAW_AV1_ANNEX_B_SAMPLE_DURATION)
+                    }
+                });
+        for sample in &mut self.samples {
+            sample.duration = duration;
+        }
+        let (sample_entry_box, width, height) = build_raw_av1_sample_entry_box_from_sample(
+            profile,
+            &self.config,
+            &self.samples,
+            timescale,
+            spec,
+        )?;
+        Ok(ParsedAv1Track {
+            width,
+            height,
+            timescale,
+            sample_entry_box,
+            samples: self.samples,
+            source: ParsedAv1TrackSource::Segmented(SegmentedMuxSourceSpec {
+                path: path.to_path_buf(),
+                segments: self.segments,
+                total_size: self.logical_size,
+            }),
+        })
+    }
+}
+
 fn scan_av1_section5_sync(path: &Path, spec: &str) -> Result<ParsedAv1Track, MuxError> {
     let mut file = File::open(path)?;
     let file_size = file.metadata()?.len();
-    let mut offset = 0_u64;
-    let mut saw_temporal_delimiter = false;
-    let mut first_sample_bytes = Vec::new();
-    let mut current_sample_offset = None::<u64>;
-    let mut current_sample_size = 0_u32;
-    let mut samples = Vec::new();
-
+    let mut offset = 0;
+    let mut builder = RawAv1Builder::default();
     while offset < file_size {
-        let obu = read_section5_obu_sync(&mut file, file_size, offset, spec, samples.is_empty())?;
-        offset = offset
-            .checked_add(u64::from(obu.total_size))
-            .ok_or(MuxError::LayoutOverflow("raw AV1 OBU offset"))?;
+        let (obu, size) = read_av1_obu_header_sync(&mut file, file_size, offset, spec)?;
+        let end = obu.payload_end;
+        if end > file_size {
+            return Err(unsupported(
+                spec,
+                "raw AV1 OBU payload overruns the input length",
+            ));
+        }
         if obu.obu_type == OBU_TEMPORAL_DELIMITER {
-            saw_temporal_delimiter = true;
-            if let Some(sample_offset) = current_sample_offset.take() {
-                if current_sample_size == 0 {
-                    return Err(unsupported(
-                        spec,
-                        "raw AV1 OBU streams contained an empty temporal unit",
-                    ));
-                }
-                samples.push(StagedSample {
-                    data_offset: sample_offset,
-                    data_size: current_sample_size,
-                    duration: RAW_AV1_OBU_SAMPLE_DURATION,
-                    composition_time_offset: 0,
-                    is_sync_sample: true,
-                });
-                current_sample_size = 0;
+            builder.end_unit();
+        } else {
+            if offset == 0 {
+                return Err(unsupported(
+                    spec,
+                    "raw AV1 OBU streams must begin each temporal unit with a temporal-delimiter OBU",
+                ));
             }
-            continue;
+            let count = builder.inspection_size(&obu, spec)?;
+            let payload = if count == 0 {
+                Vec::new()
+            } else {
+                read_bytes_at_sync(
+                    &mut file,
+                    obu.payload_offset,
+                    count,
+                    spec,
+                    "AV1 OBU payload is truncated",
+                )?
+            };
+            builder.push(offset, size, obu, &payload, spec)?;
         }
-        if !saw_temporal_delimiter && current_sample_offset.is_none() && samples.is_empty() {
-            return Err(unsupported(
-                spec,
-                "raw AV1 OBU streams must begin each temporal unit with a temporal-delimiter OBU",
-            ));
-        }
-        if current_sample_offset.is_none() {
-            current_sample_offset = Some(obu.file_offset);
-        }
-        current_sample_size = current_sample_size
-            .checked_add(obu.total_size)
-            .ok_or(MuxError::LayoutOverflow("raw AV1 sample size"))?;
-        if samples.is_empty() {
-            first_sample_bytes.extend_from_slice(&obu.normalized_bytes);
-        }
+        offset = end;
     }
-
-    if let Some(sample_offset) = current_sample_offset.take() {
-        if current_sample_size == 0 {
-            return Err(unsupported(
-                spec,
-                "raw AV1 OBU streams contained an empty trailing temporal unit",
-            ));
-        }
-        samples.push(StagedSample {
-            data_offset: sample_offset,
-            data_size: current_sample_size,
-            duration: RAW_AV1_OBU_SAMPLE_DURATION,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        });
-    }
-
-    finalize_raw_av1_track(
-        path,
-        spec,
-        RawAv1TrackProfile::Section5Obu,
-        RAW_AV1_OBU_TIMESCALE,
-        first_sample_bytes,
-        samples,
-        ParsedAv1TrackSource::File,
-    )
-}
-
-#[cfg(feature = "async")]
-async fn scan_av1_section5_async(path: &Path, spec: &str) -> Result<ParsedAv1Track, MuxError> {
-    let mut file = TokioFile::open(path).await?;
-    let file_size = file.metadata().await?.len();
-    let mut offset = 0_u64;
-    let mut saw_temporal_delimiter = false;
-    let mut first_sample_bytes = Vec::new();
-    let mut current_sample_offset = None::<u64>;
-    let mut current_sample_size = 0_u32;
-    let mut samples = Vec::new();
-
-    while offset < file_size {
-        let obu =
-            read_section5_obu_async(&mut file, file_size, offset, spec, samples.is_empty()).await?;
-        offset = offset
-            .checked_add(u64::from(obu.total_size))
-            .ok_or(MuxError::LayoutOverflow("raw AV1 OBU offset"))?;
-        if obu.obu_type == OBU_TEMPORAL_DELIMITER {
-            saw_temporal_delimiter = true;
-            if let Some(sample_offset) = current_sample_offset.take() {
-                if current_sample_size == 0 {
-                    return Err(unsupported(
-                        spec,
-                        "raw AV1 OBU streams contained an empty temporal unit",
-                    ));
-                }
-                samples.push(StagedSample {
-                    data_offset: sample_offset,
-                    data_size: current_sample_size,
-                    duration: RAW_AV1_OBU_SAMPLE_DURATION,
-                    composition_time_offset: 0,
-                    is_sync_sample: true,
-                });
-                current_sample_size = 0;
-            }
-            continue;
-        }
-        if !saw_temporal_delimiter && current_sample_offset.is_none() && samples.is_empty() {
-            return Err(unsupported(
-                spec,
-                "raw AV1 OBU streams must begin each temporal unit with a temporal-delimiter OBU",
-            ));
-        }
-        if current_sample_offset.is_none() {
-            current_sample_offset = Some(obu.file_offset);
-        }
-        current_sample_size = current_sample_size
-            .checked_add(obu.total_size)
-            .ok_or(MuxError::LayoutOverflow("raw AV1 sample size"))?;
-        if samples.is_empty() {
-            first_sample_bytes.extend_from_slice(&obu.normalized_bytes);
-        }
-    }
-
-    if let Some(sample_offset) = current_sample_offset.take() {
-        if current_sample_size == 0 {
-            return Err(unsupported(
-                spec,
-                "raw AV1 OBU streams contained an empty trailing temporal unit",
-            ));
-        }
-        samples.push(StagedSample {
-            data_offset: sample_offset,
-            data_size: current_sample_size,
-            duration: RAW_AV1_OBU_SAMPLE_DURATION,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        });
-    }
-
-    finalize_raw_av1_track(
-        path,
-        spec,
-        RawAv1TrackProfile::Section5Obu,
-        RAW_AV1_OBU_TIMESCALE,
-        first_sample_bytes,
-        samples,
-        ParsedAv1TrackSource::File,
-    )
+    builder.finish(path, spec, RawAv1TrackProfile::Section5Obu)
 }
 
 fn scan_av1_annex_b_sync(path: &Path, spec: &str) -> Result<ParsedAv1Track, MuxError> {
     let mut file = File::open(path)?;
     let file_size = file.metadata()?.len();
     let mut offset = 0_u64;
-    let mut logical_size = 0_u64;
-    let mut segments = Vec::new();
-    let mut samples = Vec::new();
-    let mut first_sample_bytes = Vec::new();
-
+    let mut builder = RawAv1Builder::default();
     while offset < file_size {
         let (temporal_unit_size, temporal_unit_leb_size) =
             read_leb128_from_file_sync(&mut file, offset, spec, "AV1 temporal-unit size")?;
@@ -514,10 +565,7 @@ fn scan_av1_annex_b_sync(path: &Path, spec: &str) -> Result<ParsedAv1Track, MuxE
             ));
         }
 
-        let sample_offset = logical_size;
-        let mut sample_size = 0_u32;
-        let capture_first_sample = samples.is_empty();
-
+        let start = builder.logical_size;
         while offset < temporal_unit_end {
             let (frame_unit_size, frame_unit_leb_size) =
                 read_leb128_from_file_sync(&mut file, offset, spec, "AV1 frame-unit size")?;
@@ -560,61 +608,84 @@ fn scan_av1_annex_b_sync(path: &Path, spec: &str) -> Result<ParsedAv1Track, MuxE
                         "AV1 Annex B OBU payload overruns its frame unit",
                     ));
                 }
-                let parsed_obu = read_annex_b_obu_sync(
-                    &mut file,
-                    offset,
-                    u32::try_from(obu_size)
-                        .map_err(|_| MuxError::LayoutOverflow("AV1 Annex B OBU size"))?,
-                    spec,
-                    capture_first_sample,
-                )?;
+                let (obu, size) = read_av1_obu_header_sync(&mut file, obu_end, offset, spec)?;
+                if obu.payload_end != obu_end {
+                    return Err(unsupported(
+                        spec,
+                        "AV1 Annex B OBU used an internal size field that disagrees with the wrapper size",
+                    ));
+                }
+                if obu.obu_type != OBU_TEMPORAL_DELIMITER {
+                    let count = builder.inspection_size(&obu, spec)?;
+                    let payload = if count == 0 {
+                        Vec::new()
+                    } else {
+                        read_bytes_at_sync(
+                            &mut file,
+                            obu.payload_offset,
+                            count,
+                            spec,
+                            "AV1 OBU payload is truncated",
+                        )?
+                    };
+                    builder.push(offset, size, obu, &payload, spec)?;
+                }
                 offset = obu_end;
-                if parsed_obu.obu_type == OBU_TEMPORAL_DELIMITER {
-                    continue;
-                }
-                if sample_size == 0 && logical_size != sample_offset {
-                    return Err(MuxError::LayoutOverflow("AV1 sample logical offset"));
-                }
-                append_segmented_av1_bytes(
-                    &mut segments,
-                    &mut logical_size,
-                    &mut sample_size,
-                    parsed_obu.segment_prefix,
-                    parsed_obu.file_range,
-                )?;
-                if capture_first_sample {
-                    first_sample_bytes.extend_from_slice(&parsed_obu.normalized_bytes);
-                }
             }
         }
-        if offset != temporal_unit_end || sample_size == 0 {
+        if offset != temporal_unit_end || start == builder.logical_size {
             return Err(unsupported(
                 spec,
                 "AV1 Annex B temporal units must contribute at least one non-delimiter OBU sample payload",
             ));
         }
-        samples.push(StagedSample {
-            data_offset: sample_offset,
-            data_size: sample_size,
-            duration: RAW_AV1_ANNEX_B_SAMPLE_DURATION,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        });
+        builder.end_unit();
     }
+    builder.finish(path, spec, RawAv1TrackProfile::AnnexB)
+}
 
-    finalize_raw_av1_track(
-        path,
-        spec,
-        RawAv1TrackProfile::AnnexB,
-        RAW_AV1_ANNEX_B_TIMESCALE,
-        first_sample_bytes,
-        samples,
-        ParsedAv1TrackSource::Segmented(SegmentedMuxSourceSpec {
-            path: path.to_path_buf(),
-            segments,
-            total_size: logical_size,
-        }),
-    )
+#[cfg(feature = "async")]
+async fn scan_av1_section5_async(path: &Path, spec: &str) -> Result<ParsedAv1Track, MuxError> {
+    let mut file = TokioFile::open(path).await?;
+    let file_size = file.metadata().await?.len();
+    let mut offset = 0;
+    let mut builder = RawAv1Builder::default();
+    while offset < file_size {
+        let (obu, size) = read_av1_obu_header_async(&mut file, file_size, offset, spec).await?;
+        let end = obu.payload_end;
+        if end > file_size {
+            return Err(unsupported(
+                spec,
+                "raw AV1 OBU payload overruns the input length",
+            ));
+        }
+        if obu.obu_type == OBU_TEMPORAL_DELIMITER {
+            builder.end_unit();
+        } else {
+            if offset == 0 {
+                return Err(unsupported(
+                    spec,
+                    "raw AV1 OBU streams must begin each temporal unit with a temporal-delimiter OBU",
+                ));
+            }
+            let count = builder.inspection_size(&obu, spec)?;
+            let payload = if count == 0 {
+                Vec::new()
+            } else {
+                read_bytes_at_async(
+                    &mut file,
+                    obu.payload_offset,
+                    count,
+                    spec,
+                    "AV1 OBU payload is truncated",
+                )
+                .await?
+            };
+            builder.push(offset, size, obu, &payload, spec)?;
+        }
+        offset = end;
+    }
+    builder.finish(path, spec, RawAv1TrackProfile::Section5Obu)
 }
 
 #[cfg(feature = "async")]
@@ -622,11 +693,7 @@ async fn scan_av1_annex_b_async(path: &Path, spec: &str) -> Result<ParsedAv1Trac
     let mut file = TokioFile::open(path).await?;
     let file_size = file.metadata().await?.len();
     let mut offset = 0_u64;
-    let mut logical_size = 0_u64;
-    let mut segments = Vec::new();
-    let mut samples = Vec::new();
-    let mut first_sample_bytes = Vec::new();
-
+    let mut builder = RawAv1Builder::default();
     while offset < file_size {
         let (temporal_unit_size, temporal_unit_leb_size) =
             read_leb128_from_file_async(&mut file, offset, spec, "AV1 temporal-unit size").await?;
@@ -649,10 +716,7 @@ async fn scan_av1_annex_b_async(path: &Path, spec: &str) -> Result<ParsedAv1Trac
             ));
         }
 
-        let sample_offset = logical_size;
-        let mut sample_size = 0_u32;
-        let capture_first_sample = samples.is_empty();
-
+        let start = builder.logical_size;
         while offset < temporal_unit_end {
             let (frame_unit_size, frame_unit_leb_size) =
                 read_leb128_from_file_async(&mut file, offset, spec, "AV1 frame-unit size").await?;
@@ -695,91 +759,42 @@ async fn scan_av1_annex_b_async(path: &Path, spec: &str) -> Result<ParsedAv1Trac
                         "AV1 Annex B OBU payload overruns its frame unit",
                     ));
                 }
-                let parsed_obu = read_annex_b_obu_async(
-                    &mut file,
-                    offset,
-                    u32::try_from(obu_size)
-                        .map_err(|_| MuxError::LayoutOverflow("AV1 Annex B OBU size"))?,
-                    spec,
-                    capture_first_sample,
-                )
-                .await?;
+                let (obu, size) =
+                    read_av1_obu_header_async(&mut file, obu_end, offset, spec).await?;
+                if obu.payload_end != obu_end {
+                    return Err(unsupported(
+                        spec,
+                        "AV1 Annex B OBU used an internal size field that disagrees with the wrapper size",
+                    ));
+                }
+                if obu.obu_type != OBU_TEMPORAL_DELIMITER {
+                    let count = builder.inspection_size(&obu, spec)?;
+                    let payload = if count == 0 {
+                        Vec::new()
+                    } else {
+                        read_bytes_at_async(
+                            &mut file,
+                            obu.payload_offset,
+                            count,
+                            spec,
+                            "AV1 OBU payload is truncated",
+                        )
+                        .await?
+                    };
+                    builder.push(offset, size, obu, &payload, spec)?;
+                }
                 offset = obu_end;
-                if parsed_obu.obu_type == OBU_TEMPORAL_DELIMITER {
-                    continue;
-                }
-                append_segmented_av1_bytes(
-                    &mut segments,
-                    &mut logical_size,
-                    &mut sample_size,
-                    parsed_obu.segment_prefix,
-                    parsed_obu.file_range,
-                )?;
-                if capture_first_sample {
-                    first_sample_bytes.extend_from_slice(&parsed_obu.normalized_bytes);
-                }
             }
         }
-        if offset != temporal_unit_end || sample_size == 0 {
+        if offset != temporal_unit_end || start == builder.logical_size {
             return Err(unsupported(
                 spec,
                 "AV1 Annex B temporal units must contribute at least one non-delimiter OBU sample payload",
             ));
         }
-        samples.push(StagedSample {
-            data_offset: sample_offset,
-            data_size: sample_size,
-            duration: RAW_AV1_ANNEX_B_SAMPLE_DURATION,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        });
+        builder.end_unit();
     }
-
-    finalize_raw_av1_track(
-        path,
-        spec,
-        RawAv1TrackProfile::AnnexB,
-        RAW_AV1_ANNEX_B_TIMESCALE,
-        first_sample_bytes,
-        samples,
-        ParsedAv1TrackSource::Segmented(SegmentedMuxSourceSpec {
-            path: path.to_path_buf(),
-            segments,
-            total_size: logical_size,
-        }),
-    )
-}
-
-fn finalize_raw_av1_track(
-    _path: &Path,
-    spec: &str,
-    profile: RawAv1TrackProfile,
-    timescale: u32,
-    first_sample_bytes: Vec<u8>,
-    samples: Vec<StagedSample>,
-    source: ParsedAv1TrackSource,
-) -> Result<ParsedAv1Track, MuxError> {
-    if samples.is_empty() || first_sample_bytes.is_empty() {
-        return Err(unsupported(
-            spec,
-            "raw AV1 input did not produce any decodable sample payloads",
-        ));
-    }
-    let (sample_entry_box, width, height) = build_raw_av1_sample_entry_box_from_sample(
-        profile,
-        &first_sample_bytes,
-        &samples,
-        timescale,
-        spec,
-    )?;
-    Ok(ParsedAv1Track {
-        width,
-        height,
-        timescale,
-        sample_entry_box,
-        samples,
-        source,
-    })
+    builder.finish(path, spec, RawAv1TrackProfile::AnnexB)
 }
 
 fn scan_transport_av1_segmented_inner<F>(
@@ -804,6 +819,7 @@ where
     let mut transformed_segments = Vec::with_capacity(sample_offsets.len());
     let mut samples = Vec::with_capacity(sample_offsets.len());
     let mut first_sample_bytes = None::<Vec<u8>>;
+    let mut reduced = false;
 
     for (index, &sample_offset) in sample_offsets.iter().enumerate() {
         let sample_end = sample_offsets.get(index + 1).copied().unwrap_or(total_size);
@@ -829,8 +845,11 @@ where
             ));
         }
         if first_sample_bytes.is_none() {
+            reduced = parse_av1_sequence_header_from_sample(&normalized, spec)?
+                .reduced_still_picture_header;
             first_sample_bytes = Some(normalized.clone());
         }
+        let is_sync_sample = av1_sample_is_sync(&normalized, reduced, spec)?;
         let normalized_size = u32::try_from(normalized.len())
             .map_err(|_| MuxError::LayoutOverflow("transport-stream AV1 normalized sample"))?;
         transformed_segments.push(SegmentedMuxSourceSegment {
@@ -842,7 +861,7 @@ where
             data_size: normalized_size,
             duration: 0,
             composition_time_offset: 0,
-            is_sync_sample: true,
+            is_sync_sample,
         });
         logical_size = logical_size.checked_add(u64::from(normalized_size)).ok_or(
             MuxError::LayoutOverflow("transport-stream AV1 transformed payload"),
@@ -921,7 +940,8 @@ fn build_raw_av1_sample_entry_box_from_sample(
     timescale: u32,
     spec: &str,
 ) -> Result<(Vec<u8>, u16, u16), MuxError> {
-    let (config, colr, width, height) = parse_av1_sample_entry_details(sample, spec)?;
+    let (mut config, colr, width, height) = parse_av1_sample_entry_details(sample, spec)?;
+    config.config_obus = sample.to_vec();
     let mut child_boxes = vec![super::super::mp4::encode_typed_box(&config, &[])?];
     if matches!(profile, RawAv1TrackProfile::Section5Obu) {
         child_boxes.push(super::super::mp4::encode_typed_box(
@@ -1056,20 +1076,6 @@ fn validate_transport_av1_obu(obu: &[u8], spec: &str) -> Result<(), MuxError> {
     Ok(())
 }
 
-struct ParsedSection5Obu {
-    file_offset: u64,
-    total_size: u32,
-    obu_type: u8,
-    normalized_bytes: Vec<u8>,
-}
-
-struct ParsedAnnexBObu {
-    obu_type: u8,
-    segment_prefix: Option<Vec<u8>>,
-    file_range: Option<(u64, u32)>,
-    normalized_bytes: Vec<u8>,
-}
-
 fn parse_av1_sample_entry_details(
     sample: &[u8],
     spec: &str,
@@ -1185,7 +1191,10 @@ fn av1_sample_is_sync(
         }
         offset = payload_end;
     }
-    Ok(false)
+    Err(unsupported(
+        spec,
+        "AV1 access unit did not contain a video frame",
+    ))
 }
 
 fn av1_frame_header_is_sync(
@@ -1193,6 +1202,9 @@ fn av1_frame_header_is_sync(
     reduced_still_picture_header: bool,
     spec: &str,
 ) -> Result<bool, MuxError> {
+    if payload.is_empty() {
+        return Err(unsupported(spec, "AV1 frame header is empty"));
+    }
     if reduced_still_picture_header {
         return Ok(true);
     }
@@ -1201,7 +1213,8 @@ fn av1_frame_header_is_sync(
         return Ok(false);
     }
     let frame_type = bits.read_bits_u8(2, spec, "AV1 frame_type")?;
-    Ok(frame_type == 0)
+    let show_frame = bits.read_bit(spec, "AV1 show_frame")?;
+    Ok(frame_type == 0 && show_frame)
 }
 
 fn normalize_av1_ivf_sample_spans_sync(
@@ -1352,195 +1365,6 @@ fn apply_av1_ivf_span_trim(
         .ok_or(MuxError::LayoutOverflow("AV1 sample trim offset"))?;
     sample.data_size -= trim;
     Ok(())
-}
-
-fn read_section5_obu_sync(
-    file: &mut File,
-    file_size: u64,
-    offset: u64,
-    spec: &str,
-    capture_bytes: bool,
-) -> Result<ParsedSection5Obu, MuxError> {
-    let (parsed, total_size) = read_av1_obu_header_sync(file, file_size, offset, spec)?;
-    if parsed.payload_end > file_size {
-        return Err(unsupported(
-            spec,
-            "raw AV1 OBU payload overruns the input length",
-        ));
-    }
-    let normalized_bytes = if capture_bytes {
-        read_bytes_at_sync(
-            file,
-            offset,
-            total_size,
-            spec,
-            "raw AV1 OBU payload is truncated",
-        )?
-    } else {
-        Vec::new()
-    };
-    Ok(ParsedSection5Obu {
-        file_offset: offset,
-        total_size,
-        obu_type: parsed.obu_type,
-        normalized_bytes,
-    })
-}
-
-#[cfg(feature = "async")]
-async fn read_section5_obu_async(
-    file: &mut TokioFile,
-    file_size: u64,
-    offset: u64,
-    spec: &str,
-    capture_bytes: bool,
-) -> Result<ParsedSection5Obu, MuxError> {
-    let (parsed, total_size) = read_av1_obu_header_async(file, file_size, offset, spec).await?;
-    if parsed.payload_end > file_size {
-        return Err(unsupported(
-            spec,
-            "raw AV1 OBU payload overruns the input length",
-        ));
-    }
-    let normalized_bytes = if capture_bytes {
-        read_bytes_at_async(
-            file,
-            offset,
-            total_size,
-            spec,
-            "raw AV1 OBU payload is truncated",
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
-    Ok(ParsedSection5Obu {
-        file_offset: offset,
-        total_size,
-        obu_type: parsed.obu_type,
-        normalized_bytes,
-    })
-}
-
-fn read_annex_b_obu_sync(
-    file: &mut File,
-    obu_offset: u64,
-    obu_size: u32,
-    spec: &str,
-    capture_bytes: bool,
-) -> Result<ParsedAnnexBObu, MuxError> {
-    let obu_end = obu_offset
-        .checked_add(u64::from(obu_size))
-        .ok_or(MuxError::LayoutOverflow("AV1 Annex B OBU end"))?;
-    let (parsed, _) = read_av1_obu_header_sync(file, obu_end, obu_offset, spec)?;
-    if parsed.payload_end != obu_end {
-        return Err(unsupported(
-            spec,
-            "AV1 Annex B OBU used an internal size field that disagrees with the wrapper size",
-        ));
-    }
-    let normalized_bytes = if capture_bytes {
-        if parsed.has_size_field {
-            read_bytes_at_sync(
-                file,
-                obu_offset,
-                obu_size,
-                spec,
-                "AV1 Annex B OBU payload is truncated",
-            )?
-        } else {
-            let mut bytes = parsed.normalized_prefix.clone();
-            bytes.extend_from_slice(&read_bytes_at_sync(
-                file,
-                parsed.payload_offset,
-                parsed.payload_size,
-                spec,
-                "AV1 Annex B OBU payload is truncated",
-            )?);
-            bytes
-        }
-    } else {
-        Vec::new()
-    };
-    let (segment_prefix, file_range) = if parsed.obu_type == OBU_TEMPORAL_DELIMITER {
-        (None, None)
-    } else if parsed.has_size_field {
-        (None, Some((obu_offset, obu_size)))
-    } else {
-        (
-            Some(parsed.normalized_prefix),
-            Some((parsed.payload_offset, parsed.payload_size)),
-        )
-    };
-    Ok(ParsedAnnexBObu {
-        obu_type: parsed.obu_type,
-        segment_prefix,
-        file_range,
-        normalized_bytes,
-    })
-}
-
-#[cfg(feature = "async")]
-async fn read_annex_b_obu_async(
-    file: &mut TokioFile,
-    obu_offset: u64,
-    obu_size: u32,
-    spec: &str,
-    capture_bytes: bool,
-) -> Result<ParsedAnnexBObu, MuxError> {
-    let obu_end = obu_offset
-        .checked_add(u64::from(obu_size))
-        .ok_or(MuxError::LayoutOverflow("AV1 Annex B OBU end"))?;
-    let (parsed, _) = read_av1_obu_header_async(file, obu_end, obu_offset, spec).await?;
-    if parsed.payload_end != obu_end {
-        return Err(unsupported(
-            spec,
-            "AV1 Annex B OBU used an internal size field that disagrees with the wrapper size",
-        ));
-    }
-    let normalized_bytes = if capture_bytes {
-        if parsed.has_size_field {
-            read_bytes_at_async(
-                file,
-                obu_offset,
-                obu_size,
-                spec,
-                "AV1 Annex B OBU payload is truncated",
-            )
-            .await?
-        } else {
-            let mut bytes = parsed.normalized_prefix.clone();
-            bytes.extend_from_slice(
-                &read_bytes_at_async(
-                    file,
-                    parsed.payload_offset,
-                    parsed.payload_size,
-                    spec,
-                    "AV1 Annex B OBU payload is truncated",
-                )
-                .await?,
-            );
-            bytes
-        }
-    } else {
-        Vec::new()
-    };
-    let (segment_prefix, file_range) = if parsed.obu_type == OBU_TEMPORAL_DELIMITER {
-        (None, None)
-    } else if parsed.has_size_field {
-        (None, Some((obu_offset, obu_size)))
-    } else {
-        (
-            Some(parsed.normalized_prefix),
-            Some((parsed.payload_offset, parsed.payload_size)),
-        )
-    };
-    Ok(ParsedAnnexBObu {
-        obu_type: parsed.obu_type,
-        segment_prefix,
-        file_range,
-        normalized_bytes,
-    })
 }
 
 struct ParsedAv1ObuHeader {
@@ -2158,6 +1982,7 @@ fn find_av1_sequence_header_obu(
 
 #[derive(Clone, Copy)]
 struct ParsedAv1SequenceHeader {
+    picture_timing: Option<(u32, u32)>,
     seq_profile: u8,
     seq_level_idx_0: u8,
     seq_tier_0: u8,
@@ -2195,21 +2020,17 @@ fn parse_av1_sequence_header(
     let mut seq_tier_0 = 0;
     let mut initial_presentation_delay_minus_one = None;
     let seq_level_idx_0;
-    let decoder_model_info = if reduced_still_picture_header {
+    let mut picture_timing = None;
+    if reduced_still_picture_header {
         seq_level_idx_0 = bits.read_bits_u8(5, spec, "AV1 seq_level_idx_0")?;
-        None
     } else {
-        let timing_info_present_flag = bits.read_bit(spec, "AV1 timing_info_present_flag")?;
-        let decoder_model_info_present_flag = if timing_info_present_flag {
-            bits.read_bit(spec, "AV1 decoder_model_info_present_flag")?
-        } else {
-            false
-        };
-        let decoder_model_info = if timing_info_present_flag && decoder_model_info_present_flag {
-            skip_timing_info_and_decoder_model(&mut bits, spec)?
-        } else if timing_info_present_flag {
-            skip_timing_info_only(&mut bits, spec)?;
-            None
+        let decoder_model_info = if bits.read_bit(spec, "AV1 timing_info_present_flag")? {
+            picture_timing = read_picture_timing(&mut bits, spec)?;
+            if bits.read_bit(spec, "AV1 decoder_model_info_present_flag")? {
+                Some(read_decoder_model(&mut bits, spec)?)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2259,8 +2080,7 @@ fn parse_av1_sequence_header(
         seq_level_idx_0 = seq_level;
         seq_tier_0 = seq_tier;
         initial_presentation_delay_minus_one = initial_delay;
-        decoder_model_info
-    };
+    }
 
     let frame_width_bits_minus_1 = bits.read_bits_u8(4, spec, "AV1 frame_width_bits_minus_1")?;
     let frame_height_bits_minus_1 = bits.read_bits_u8(4, spec, "AV1 frame_height_bits_minus_1")?;
@@ -2302,7 +2122,7 @@ fn parse_av1_sequence_header(
         bits.skip_bits(1, spec, "AV1 enable_interintra_compound")?;
         bits.skip_bits(1, spec, "AV1 enable_masked_compound")?;
         bits.skip_bits(1, spec, "AV1 enable_warped_motion")?;
-        let enable_dual_filter = bits.read_bit(spec, "AV1 enable_dual_filter")?;
+        bits.skip_bits(1, spec, "AV1 enable_dual_filter")?;
         let enable_order_hint = bits.read_bit(spec, "AV1 enable_order_hint")?;
         if enable_order_hint {
             bits.skip_bits(1, spec, "AV1 enable_jnt_comp")?;
@@ -2321,9 +2141,6 @@ fn parse_av1_sequence_header(
                 bits.skip_bits(1, spec, "AV1 seq_force_integer_mv")?;
             }
         }
-        if enable_order_hint || enable_dual_filter {
-            let _ = decoder_model_info;
-        }
         if enable_order_hint {
             bits.skip_bits(3, spec, "AV1 order_hint_bits_minus_1")?;
         }
@@ -2336,6 +2153,7 @@ fn parse_av1_sequence_header(
     bits.skip_bits(1, spec, "AV1 film_grain_params_present")?;
 
     Ok(ParsedAv1SequenceHeader {
+        picture_timing,
         seq_profile,
         seq_level_idx_0,
         seq_tier_0,
@@ -2361,28 +2179,43 @@ struct Av1DecoderModelInfo {
     buffer_delay_length_minus_one: u8,
 }
 
-fn skip_timing_info_and_decoder_model(
+fn read_decoder_model(
     bits: &mut BitCursor<'_>,
     spec: &str,
-) -> Result<Option<Av1DecoderModelInfo>, MuxError> {
-    skip_timing_info_only(bits, spec)?;
+) -> Result<Av1DecoderModelInfo, MuxError> {
     let buffer_delay_length_minus_one =
         bits.read_bits_u8(5, spec, "AV1 buffer_delay_length_minus_one")?;
     bits.skip_bits(32, spec, "AV1 num_units_in_decoding_tick")?;
     bits.skip_bits(5, spec, "AV1 buffer_removal_time_length_minus_1")?;
     bits.skip_bits(5, spec, "AV1 frame_presentation_time_length_minus_1")?;
-    Ok(Some(Av1DecoderModelInfo {
+    Ok(Av1DecoderModelInfo {
         buffer_delay_length_minus_one,
-    }))
+    })
 }
 
-fn skip_timing_info_only(bits: &mut BitCursor<'_>, spec: &str) -> Result<(), MuxError> {
-    bits.skip_bits(32, spec, "AV1 num_units_in_display_tick")?;
-    bits.skip_bits(32, spec, "AV1 time_scale")?;
-    if bits.read_bit(spec, "AV1 equal_picture_interval")? {
-        let _ = read_uvlc(bits, spec, "AV1 num_ticks_per_picture_minus_1")?;
+// The timing block precedes the decoder model flag. Only an equal picture
+// interval supplies a duration for elementary streams without timestamps.
+fn read_picture_timing(
+    bits: &mut BitCursor<'_>,
+    spec: &str,
+) -> Result<Option<(u32, u32)>, MuxError> {
+    let units = bits.read_bits_u32(32, spec, "AV1 num_units_in_display_tick")?;
+    let scale = bits.read_bits_u32(32, spec, "AV1 time_scale")?;
+    if units == 0 || scale == 0 {
+        return Err(unsupported(
+            spec,
+            "AV1 timing requires a nonzero display tick and timescale",
+        ));
     }
-    Ok(())
+    if !bits.read_bit(spec, "AV1 equal_picture_interval")? {
+        return Ok(None);
+    }
+    let ticks = read_uvlc(bits, spec, "AV1 num_ticks_per_picture_minus_1")?;
+    let duration = ticks
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(units))
+        .ok_or(MuxError::LayoutOverflow("AV1 picture duration"))?;
+    Ok(Some((scale, duration)))
 }
 
 #[derive(Clone, Copy)]
@@ -2509,6 +2342,12 @@ fn read_uvlc(bits: &mut BitCursor<'_>, spec: &str, label: &str) -> Result<u32, M
     let mut leading_zeroes = 0usize;
     while !bits.read_bit(spec, label)? {
         leading_zeroes += 1;
+        if leading_zeroes == 32 {
+            return Err(unsupported(
+                spec,
+                "AV1 picture interval exceeds the supported range",
+            ));
+        }
     }
     if leading_zeroes == 0 {
         return Ok(0);

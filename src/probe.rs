@@ -121,6 +121,7 @@ const IACB: FourCc = FourCc::from_bytes(*b"iacb");
 const DAC3: FourCc = FourCc::from_bytes(*b"dac3");
 const DEC3: FourCc = FourCc::from_bytes(*b"dec3");
 const AC_4: FourCc = FourCc::from_bytes(*b"ac-4");
+const UDTS: FourCc = FourCc::from_bytes(*b"udts");
 const DAC4: FourCc = FourCc::from_bytes(*b"dac4");
 const ALAC: FourCc = FourCc::from_bytes(*b"alac");
 const MLPA: FourCc = FourCc::from_bytes(*b"mlpa");
@@ -933,9 +934,19 @@ struct TrackMediaCharacteristicRefs<'a> {
     smdm: Option<&'a SmDm>,
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct AudioSignaling {
+    pub channel_layout: Option<u8>,
+    pub joc_complexity: Option<u8>,
+    pub ac4: Option<crate::boxes::etsi_ts_103_190::Ac4Presentation>,
+    pub dts_mask: Option<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct TrackConfig {
-    pub channel_layout: Option<u8>,
+    pub audio: AudioSignaling,
+    pub hevc_color: Option<[u16; 3]>,
+    pub frame_duration_range: Option<(u32, u32)>,
     pub dolby_vision: Option<crate::boxes::dolby::DolbyVisionConfig>,
     pub sample_rate: Option<u32>,
     pub iamf: Option<crate::boxes::iamf::Iacb>,
@@ -1939,11 +1950,17 @@ pub(crate) fn probe_media_with_config<R: Read + Seek>(
                 descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
-                summary.segments.extend(
-                    probe_moof(reader, &info, &descriptions.defaults)?
-                        .into_iter()
-                        .map(|parsed| descriptions.record_fragment(parsed)),
-                );
+                for parsed in probe_moof(reader, &info, &descriptions.defaults)? {
+                    let track = config.entry(parsed.summary.track_id).or_default();
+                    for &duration in &parsed.sample_durations {
+                        let range = track
+                            .frame_duration_range
+                            .get_or_insert((duration, duration));
+                        range.0 = range.0.min(duration);
+                        range.1 = range.1.max(duration);
+                    }
+                    summary.segments.push(descriptions.record_fragment(parsed));
+                }
             }
             MDAT => {
                 mdat_appeared = true;
@@ -3082,7 +3099,9 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDIA, MINF, STBL, STSD, DTSM]),
         BoxPath::from([MDIA, MINF, STBL, STSD, DTS_MINUS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, DTSX]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, DTSX, UDTS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, DTSY]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, DTSY, UDTS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, FLAC]),
         BoxPath::from([MDIA, MINF, STBL, STSD, FLAC, DFLA]),
         BoxPath::from([MDIA, MINF, STBL, STSD, MP4S]),
@@ -3100,6 +3119,7 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDIA, MINF, STBL, STSD, FPCM]),
         BoxPath::from([MDIA, MINF, STBL, STSD, FPCM, PCMC]),
         BoxPath::from([MDIA, MINF, STBL, STSD, ENCA]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, ENCA, UDTS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, ENCA, ESDS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, ENCA, WAVE, ESDS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, ENCA, DOPS]),
@@ -3314,14 +3334,10 @@ fn probe_trak_media_characteristics<R>(
 where
     R: Read + Seek,
 {
-    let track = probe_trak_rich_details(reader, parent, options, descriptions)?;
-    if track.config.sample_rate.is_some()
-        || track.config.iamf.is_some()
-        || track.config.dolby_vision.is_some()
-        || track.config.channel_layout.is_some()
-    {
-        config.insert(track.summary.summary.track_id, track.config);
-    }
+    let mut track = probe_trak_rich_details(reader, parent, options, descriptions)?;
+    let entry = config.entry(track.summary.summary.track_id).or_default();
+    track.config.frame_duration_range = entry.frame_duration_range;
+    *entry = track.config;
     Ok(MediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3593,7 +3609,24 @@ fn parse_trak_rich_details(
                 avcc = Some(downcast_clone::<AVCDecoderConfiguration>(&extracted)?);
             }
             HVCC => {
-                hvcc = Some(downcast_clone::<HEVCDecoderConfiguration>(&extracted)?);
+                let parsed = downcast_clone::<HEVCDecoderConfiguration>(&extracted)?;
+                config.hevc_color = parsed
+                    .nalu_arrays
+                    .iter()
+                    .filter(|a| a.nalu_type == 33)
+                    .flat_map(|array| &array.nalus)
+                    .find_map(|nal| {
+                        let color =
+                            crate::hevc::parse_h265_sps_configuration(&nal.nal_unit, "hvcC")
+                                .ok()?
+                                .color_info?;
+                        Some([
+                            color.colour_primaries,
+                            color.transfer_characteristics,
+                            color.matrix_coefficients,
+                        ])
+                    });
+                hvcc = Some(parsed);
             }
             HEV1 => {
                 track.codec_family = TrackCodecFamily::Hevc;
@@ -3749,7 +3782,13 @@ fn parse_trak_rich_details(
             DEC3 => {
                 let dec3 = downcast_clone::<crate::boxes::etsi_ts_102_366::Dec3>(&extracted)?;
                 ec3_channels = ec3_channel_count(&dec3);
-                config.channel_layout = dec3
+                if let [flags, complexity, ..] = dec3.reserved.as_slice()
+                    && flags & 1 != 0
+                    && *complexity != 0
+                {
+                    config.audio.joc_complexity = Some(*complexity);
+                }
+                config.audio.channel_layout = dec3
                     .ec3_substreams
                     .first()
                     .filter(|s| s.num_dep_sub == 0)
@@ -3758,6 +3797,15 @@ fn parse_trak_rich_details(
             EC_3 => {
                 track.sample_entry_type = Some(EC_3);
                 audio_sample_entry = Some(downcast_clone::<AudioSampleEntry>(&extracted)?);
+            }
+            UDTS => {
+                let mask = downcast_clone::<crate::boxes::dts::Udts>(&extracted)?.channel_mask;
+                config.audio.dts_mask = (mask != 0).then_some(mask);
+            }
+            DAC4 => {
+                config.audio.ac4 =
+                    downcast_clone::<crate::boxes::etsi_ts_103_190::Dac4>(&extracted)?
+                        .presentation();
             }
             AC_4 => {
                 track.sample_entry_type = Some(AC_4);
@@ -3846,7 +3894,8 @@ fn parse_trak_rich_details(
             IACB => config.iamf = Some(downcast_clone(&extracted)?),
             DAC3 => {
                 let parsed = downcast_clone::<Dac3>(&extracted)?;
-                config.channel_layout = dolby_channel_layout(parsed.acmod, parsed.lfe_on != 0);
+                config.audio.channel_layout =
+                    dolby_channel_layout(parsed.acmod, parsed.lfe_on != 0);
                 dac3 = Some(parsed);
             }
             IPCM => {

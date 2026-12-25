@@ -69,10 +69,12 @@ pub mod fourcc;
 mod fragment;
 /// MP4 box header parsing and encoding helpers.
 pub mod header;
+mod hevc;
 /// Feature-gated mux planning, real container assembly, and staged payload-copy helpers.
 #[cfg(feature = "mux")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mux")))]
 pub mod mux;
+mod nal;
 /// File-summary helpers built on the extraction and box layers.
 mod pending_output;
 pub mod probe;

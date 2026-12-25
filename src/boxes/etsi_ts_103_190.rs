@@ -29,6 +29,66 @@ pub struct Dac4 {
     pub data: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Ac4Presentation {
+    pub bitstream_version: u8,
+    pub version: u8,
+    pub mdcompat: u8,
+}
+
+impl Dac4 {
+    // Read only the presentation prefix needed for manifest signaling. Keep
+    // unknown DSI versions and ambiguous presentation sets opaque.
+    pub(crate) fn presentation(&self) -> Option<Ac4Presentation> {
+        let data = &self.data;
+        let &[first, second, third, flags, ..] = data.as_slice() else {
+            return None;
+        };
+        let bitstream_version = ((first & 31) << 2) | (second >> 6);
+        let count = u16::from_be_bytes([second & 1, third]);
+        if first >> 5 != 1 || bitstream_version != 2 || !matches!(count, 1 | 2) {
+            return None;
+        }
+        // 24 header bits, b_program_id, optional ID and UUID, then 66
+        // bitrate bits padded to the next byte boundary.
+        let mut offset = 12;
+        if flags & 0x80 != 0 {
+            offset += 2;
+            if data.get(5)? & 0x40 != 0 {
+                offset += 16;
+            }
+        }
+        let mut selected = None;
+        for index in 0..count {
+            let version = *data.get(offset)?;
+            let mut size = usize::from(*data.get(offset + 1)?);
+            offset += 2;
+            if size == 255 {
+                size += usize::from(u16::from_be_bytes(
+                    data.get(offset..offset + 2)?.try_into().ok()?,
+                ));
+                offset += 2;
+            }
+            let prefix = *data.get(offset..offset + size)?.first()?;
+            offset += size;
+            // IMS may be followed by one legacy presentation.
+            if index == 0 {
+                if !matches!(version, 1 | 2) || (version == 1 && count == 2) || prefix >> 3 == 6 {
+                    return None;
+                }
+                selected = Some(Ac4Presentation {
+                    bitstream_version,
+                    version,
+                    mdcompat: prefix & 7,
+                });
+            } else if version != 1 {
+                return None;
+            }
+        }
+        selected
+    }
+}
+
 impl FieldHooks for Dac4 {}
 
 impl ImmutableBox for Dac4 {

@@ -61,15 +61,15 @@ use tokio::io::AsyncWriteExt;
 
 use support::{
     TestAviAvc1Stream, TestAviH264Stream, TestAviMp4vStream, TestAviPcmStream, TestMuxSample,
-    TestQcpCodecKind, TestTempPath, build_test_ac4_sample_payload_bytes,
-    build_test_av1_sequence_header_obu, build_test_mp4v_decoder_specific_info,
-    build_test_mp4v_decoder_specific_info_with_vol_control, build_test_mpeg2v_bytes,
-    build_test_truehd_stream_bytes, build_test_vp8_keyframe, build_test_vp9_keyframe,
-    build_test_vp10_keyframe, encode_raw_box, encode_supported_box, fixture_path, fourcc,
-    temp_output_dir, write_single_track_mp4_input, write_temp_file, write_temp_file_with_extension,
-    write_test_ac3_44100_file, write_test_ac3_file, write_test_ac4_file, write_test_adts_file,
-    write_test_aifc_alaw_file, write_test_aifc_alaw_file_with_declared_bits,
-    write_test_aifc_float64_file, write_test_aifc_pcm_file, write_test_aifc_ulaw_file,
+    TestQcpCodecKind, TestTempPath, build_test_ac4_sample_payload_bytes, build_test_av1_frame,
+    build_test_mp4v_decoder_specific_info, build_test_mp4v_decoder_specific_info_with_vol_control,
+    build_test_mpeg2v_bytes, build_test_truehd_stream_bytes, build_test_vp8_keyframe,
+    build_test_vp9_keyframe, build_test_vp10_keyframe, encode_raw_box, encode_supported_box,
+    fixture_path, fourcc, temp_output_dir, write_single_track_mp4_input, write_temp_file,
+    write_temp_file_with_extension, write_test_ac3_44100_file, write_test_ac3_file,
+    write_test_ac4_file, write_test_adts_file, write_test_aifc_alaw_file,
+    write_test_aifc_alaw_file_with_declared_bits, write_test_aifc_float64_file,
+    write_test_aifc_pcm_file, write_test_aifc_ulaw_file,
     write_test_aifc_ulaw_file_with_declared_bits, write_test_aiff_pcm_file, write_test_amr_file,
     write_test_amr_wb_file, write_test_av1_annex_b_file, write_test_av1_ivf_file,
     write_test_av1_obu_file, write_test_avi_ac3_file, write_test_avi_alaw_file,
@@ -3926,8 +3926,8 @@ fn mux_to_path_imports_path_only_transport_stream_mpeg2v_inputs() {
 
 #[test]
 fn mux_to_path_imports_path_only_transport_stream_av1_inputs() {
-    let frame_a = build_test_av1_sequence_header_obu(320, 240);
-    let frame_b = build_test_av1_sequence_header_obu(320, 240);
+    let frame_a = build_test_av1_frame(320, 240);
+    let frame_b = build_test_av1_frame(320, 240);
     let ts_input = write_test_transport_stream_av1_file(
         "mux-transport-stream-av1-input",
         &[&frame_a, &frame_b],
@@ -14240,8 +14240,8 @@ fn mux_to_path_imports_path_first_ivf_video_inputs() {
             "av01",
             "mux-raw-av1",
             vec![
-                build_test_av1_sequence_header_obu(640, 360),
-                build_test_av1_sequence_header_obu(640, 360),
+                build_test_av1_frame(640, 360),
+                build_test_av1_frame(640, 360),
             ],
             write_test_av1_ivf_file as fn(&str, u16, u16, &[u64], &[&[u8]]) -> TestTempPath,
         ),
@@ -14462,7 +14462,7 @@ fn mux_to_path_imports_single_sample_ivf_video_inputs_with_zero_duration() {
         (
             "av01",
             "mux-raw-single-av1",
-            vec![build_test_av1_sequence_header_obu(640, 360)],
+            vec![build_test_av1_frame(640, 360)],
             write_test_av1_ivf_file as fn(&str, u16, u16, &[u64], &[&[u8]]) -> TestTempPath,
         ),
         (
@@ -14529,7 +14529,7 @@ fn mux_to_path_imports_single_sample_ivf_video_inputs_with_zero_duration() {
 #[test]
 fn mux_to_path_strips_leading_temporal_delimiter_obus_from_direct_av1_samples() {
     let mut frame = vec![0x12, 0x00];
-    frame.extend_from_slice(&build_test_av1_sequence_header_obu(320, 240));
+    frame.extend_from_slice(&build_test_av1_frame(320, 240));
     let input = write_test_av1_ivf_file("mux-av1-temporal-delimiter", 320, 240, &[0], &[&frame]);
     let output_path = write_temp_file("mux-av1-temporal-delimiter-output", &[]);
     let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)]);
@@ -14540,14 +14540,14 @@ fn mux_to_path_strips_leading_temporal_delimiter_obus_from_direct_av1_samples() 
     let root_boxes = read_root_boxes(&output_bytes);
     assert_eq!(
         mdat_payload(&output_bytes, root_boxes[2]),
-        build_test_av1_sequence_header_obu(320, 240)
+        build_test_av1_frame(320, 240)
     );
 }
 
 #[test]
 fn mux_to_path_imports_path_first_raw_av1_obu_inputs() {
-    let frame_a = build_test_av1_sequence_header_obu(640, 360);
-    let frame_b = build_test_av1_sequence_header_obu(640, 360);
+    let frame_a = build_test_av1_frame(640, 360);
+    let frame_b = build_test_av1_frame(640, 360);
     let input = write_test_av1_obu_file("mux-raw-av1-obu-input", &[&frame_a, &frame_b]);
     let output_path = write_temp_file("mux-raw-av1-obu-output", &[]);
     let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)]);
@@ -14643,8 +14643,8 @@ fn mux_to_path_imports_path_first_raw_av1_obu_inputs() {
 
 #[test]
 fn mux_to_path_imports_path_first_raw_av1_annexb_inputs() {
-    let frame_a = build_test_av1_sequence_header_obu(640, 360);
-    let frame_b = build_test_av1_sequence_header_obu(640, 360);
+    let frame_a = build_test_av1_frame(640, 360);
+    let frame_b = build_test_av1_frame(640, 360);
     let input = write_test_av1_annex_b_file("mux-raw-av1-annexb-input", &[&frame_a, &frame_b]);
     let output_path = write_temp_file("mux-raw-av1-annexb-output", &[]);
     let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)]);
@@ -15433,8 +15433,8 @@ async fn write_mp4_mux_to_path_async_matches_sync_container_output() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mux_to_path_async_matches_sync_path_first_track_output() {
     let audio_input = write_test_adts_file("mux-async-audio-input", &[b"abc", b"defg"]);
-    let av1_frame_a = build_test_av1_sequence_header_obu(640, 360);
-    let av1_frame_b = build_test_av1_sequence_header_obu(640, 360);
+    let av1_frame_a = build_test_av1_frame(640, 360);
+    let av1_frame_b = build_test_av1_frame(640, 360);
     let video_input = write_test_av1_ivf_file(
         "mux-async-video-input",
         640,
@@ -15458,8 +15458,8 @@ async fn mux_to_path_async_matches_sync_path_first_track_output() {
 #[cfg(feature = "async")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mux_to_path_async_matches_sync_raw_av1_annexb_output() {
-    let frame_a = build_test_av1_sequence_header_obu(640, 360);
-    let frame_b = build_test_av1_sequence_header_obu(640, 360);
+    let frame_a = build_test_av1_frame(640, 360);
+    let frame_b = build_test_av1_frame(640, 360);
     let input = write_test_av1_annex_b_file(
         "mux-async-av1-annexb-input",
         &[frame_a.as_slice(), frame_b.as_slice()],
@@ -15632,8 +15632,8 @@ async fn mux_to_path_async_rejects_transport_stream_pat_sections_with_bad_crc() 
 #[cfg(feature = "async")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mux_to_path_async_matches_sync_transport_stream_av1_output() {
-    let frame_a = build_test_av1_sequence_header_obu(320, 240);
-    let frame_b = build_test_av1_sequence_header_obu(320, 240);
+    let frame_a = build_test_av1_frame(320, 240);
+    let frame_b = build_test_av1_frame(320, 240);
     let ts_input = write_test_transport_stream_av1_file(
         "mux-async-transport-stream-av1-input",
         &[&frame_a, &frame_b],
@@ -19249,4 +19249,94 @@ fn adts_high_rate_and_eight_channels_survive_flat_and_fragmented_mux() {
         }
         fs::remove_file(input).unwrap();
     }
+}
+
+fn timed_av1_config(model: bool) -> Vec<u8> {
+    // Profile 0, explicit 30000/1001 timing, one operating point.
+    let mut bits = format!("000001{:032b}{:032b}11", 1001, 30000);
+    if model {
+        bits.push_str(&format!("1{:05b}{:032b}{:010b}", 3, 1001, 0));
+    } else {
+        bits.push('0');
+    }
+    bits.push_str("00000000000000000000000");
+    if model {
+        bits.push_str("1000000000");
+    }
+    bits.push_str(&format!("10000111{:09b}{:08b}", 319, 239));
+    // No frame IDs, order hints, screen content tools or colour description.
+    bits.push_str("00000000000000000000001");
+    while !bits.len().is_multiple_of(8) {
+        bits.push('0');
+    }
+    let mut config = vec![0x0a, (bits.len() / 8) as u8];
+    config.extend(
+        bits.as_bytes()
+            .chunks_exact(8)
+            .map(|v| u8::from_str_radix(std::str::from_utf8(v).unwrap(), 2).unwrap()),
+    );
+    config
+}
+
+#[test]
+fn raw_av1_configuration_is_untimed_and_only_shown_keys_are_sync() {
+    for model in [false, true] {
+        let mut config = timed_av1_config(model);
+        config.extend_from_slice(&[0x2a, 6, 1, 0, 50, 0, 20, 0x80]);
+        let key = [0x32, 1, 0x10];
+        let inter = [0x32, 1, 0x30];
+        let repeat = [0x1a, 1, 0x80];
+        let units: &[&[u8]] = &[&config, &key, &inter, &repeat, &key];
+        for path in [
+            write_test_av1_obu_file("av1-timing", units),
+            write_test_av1_annex_b_file("av1-annex-timing", units),
+        ] {
+            let output = write_temp_file("av1-timed-output", &[]);
+            mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&path)]), &output).unwrap();
+            let data = fs::read(output).unwrap();
+            let mdhd = extract_boxes::<Mdhd>(
+                &data,
+                BoxPath::from([
+                    fourcc("moov"),
+                    fourcc("trak"),
+                    fourcc("mdia"),
+                    fourcc("mdhd"),
+                ]),
+            );
+            assert_eq!(mdhd[0].timescale, 30000);
+            let stbl =
+                |child| BoxPath::from(["moov", "trak", "mdia", "minf", "stbl", child].map(fourcc));
+            let stss = extract_boxes::<Stss>(&data, stbl("stss"));
+            assert_eq!(stss[0].sample_number, vec![1, 4]);
+            let stts = extract_boxes::<Stts>(&data, stbl("stts"));
+            assert_eq!(
+                stts[0].entries,
+                vec![SttsEntry {
+                    sample_count: 4,
+                    sample_delta: 1001
+                }]
+            );
+            let av1c = extract_boxes::<AV1CodecConfiguration>(
+                &data,
+                BoxPath::from(
+                    [
+                        "moov", "trak", "mdia", "minf", "stbl", "stsd", "av01", "av1C",
+                    ]
+                    .map(fourcc),
+                ),
+            );
+            assert_eq!(av1c[0].config_obus, config);
+            let root = read_root_boxes(&data);
+            assert_eq!(mdat_payload(&data, root[2]), units.concat());
+        }
+    }
+}
+
+#[test]
+fn raw_av1_rejects_configuration_without_a_frame() {
+    let input = write_test_av1_obu_file("av1-metadata-only", &[&timed_av1_config(false)]);
+    let output = write_temp_file("av1-no-video", &[]);
+    let error =
+        mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&input)]), &output).unwrap_err();
+    assert!(error.to_string().contains("did not contain a video frame"));
 }

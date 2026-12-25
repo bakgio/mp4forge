@@ -140,10 +140,16 @@ VP8, VP9, Dolby Vision, and IAMF codec strings when available. Compatible Dolby 
 retain their base codec and advertise the supplemental codec and profile separately. HLS resolution
 accounts for non-square pixels. DASH retains coded dimensions and signals the aspect ratios.
 
-Audio-only HLS output normally includes just the media playlists. Use \`--hls-audio-only-master\`
-to add a root playlist and \`--hls-master-playlist-name <name.m3u8>\` to choose its name.
-DASH includes known audio channel counts or layouts. Both DASH segment templates and lists
-use a timeline rounded at cumulative segment boundaries.
+HLS master playlists include peak and average bandwidth, the peak frame rate when known,
+and video range derived from color or Dolby Vision metadata. Audio-only HLS output defaults
+to media playlists. Use `--hls-audio-only-master` to include a master with audio renditions
+and `--hls-master-playlist-name <name.m3u8>` to choose its name.
+
+DASH includes known color properties, constant frame rates, audio layouts and DTS-UHD masks.
+Both formats signal E-AC-3 JOC and AC-4 immersive stereo when the decoder configuration
+identifies them. DASH segment templates and lists preserve the relative track start times and
+forward gaps, with rounding at cumulative segment boundaries. HLS marks timeline jumps
+with `#EXT-X-DISCONTINUITY`.
 
 For a single unit-rate edit with a positive media start, \`divide\` and top-level \`sidx\` refresh
 count the visible portion of each sample, including reordered video frames. Media bytes are preserved.

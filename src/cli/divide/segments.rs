@@ -184,9 +184,11 @@ impl Segment {
             .ok_or_else(|| invalid("fragment count changed during division"))?;
         let duration = track.timeline.seconds(ticks);
         if duration > 0.0 {
+            let bytes = file.stream_position()?;
+            track.media_bytes += u128::from(bytes);
             track.bandwidth = track
                 .bandwidth
-                .max((file.stream_position()? as f64 * 8.0 / duration).ceil() as u64);
+                .max((bytes as f64 * 8.0 / duration).ceil() as u64);
         }
         track.next_segment_index = index.checked_add(1).ok_or(DivideError::NumericOverflow)?;
         Ok(())
