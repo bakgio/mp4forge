@@ -3605,3 +3605,129 @@ fn divide_normalizes_aliases_before_selecting_default_audio() {
         assert!(dash.contains(&format!("lang=\"{expected}\"")));
     }
 }
+
+#[test]
+fn resumed_static_manifest_includes_time_before_current_period() {
+    let source = write_temp_file("static-session", &build_divide_input_file());
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("first.session");
+    for (name, option) in [
+        ("first", "--dash-session-save"),
+        ("second", "--dash-session-load"),
+    ] {
+        let out = root.path().join(name);
+        let mut errors = Vec::new();
+        let args = [
+            option.to_owned(),
+            state.to_string_lossy().to_string(),
+            source.to_string_lossy().to_string(),
+            out.to_string_lossy().to_string(),
+        ];
+        assert_eq!(
+            divide::run(&args, &mut errors),
+            0,
+            "{}",
+            String::from_utf8_lossy(&errors)
+        );
+    }
+    let mpd = read_text(&root.path().join("second/manifest.mpd"));
+    assert!(mpd.contains("mediaPresentationDuration=\"PT4S\""), "{mpd}");
+    assert!(mpd.contains("start=\"PT2S\" duration=\"PT2S\""));
+}
+
+#[test]
+fn peak_rate_uses_contiguous_windows_and_excludes_short_tail_spikes() {
+    for short_pair in [true, false] {
+        let mut segments = vec![build_track_segment(1, 0, 2000, 200)];
+        segments.push(build_track_segment(1, 2000, 300, 1000));
+        if short_pair {
+            segments.push(build_track_segment(1, 2300, 700, 50));
+        }
+        let bytes: Vec<_> = segments.iter().map(|s| s.len() as u64).collect();
+        let input = build_fragmented_input_file(
+            vec![build_video_trak_with_profile(1, 640, 360, 100, 0, 31)],
+            segments,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+        let playlist = read_text(&dir.path().join("playlist.m3u8"));
+        let peak = if short_pair {
+            (bytes[1] + bytes[2]) * 8
+        } else {
+            ((bytes[0] + bytes[1]) * 80).div_ceil(23)
+        };
+        let average = (bytes.iter().sum::<u64>() * 80).div_ceil(if short_pair { 30 } else { 23 });
+        assert!(
+            playlist.contains(&format!(":BANDWIDTH={peak},AVERAGE-BANDWIDTH={average},")),
+            "{playlist}"
+        );
+        assert!(
+            read_text(&dir.path().join("manifest.mpd")).contains(&format!("bandwidth=\"{peak}\""))
+        );
+    }
+}
+
+fn absolute_audio_segment(start: i64, data: &[u8]) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{TRUN_DATA_OFFSET_PRESENT, UUID_FRAGMENT_ABSOLUTE_TIMING};
+    let mut tfhd = Tfhd::default();
+    tfhd.track_id = 1;
+    tfhd.default_sample_duration = 1000;
+    tfhd.default_sample_size = data.len() as u32;
+    tfhd.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT);
+    let mut stamp = UUID_FRAGMENT_ABSOLUTE_TIMING.to_vec();
+    stamp.extend([1, 0, 0, 0]);
+    stamp.extend(start.to_be_bytes());
+    stamp.extend(1000u64.to_be_bytes());
+    let make_moof = |offset| {
+        let mut trun = Trun::default();
+        trun.sample_count = 1;
+        trun.set_flags(TRUN_DATA_OFFSET_PRESENT);
+        trun.data_offset = offset;
+        let traf = encode_raw_box(
+            fourcc("traf"),
+            &[
+                encode_supported_box(&tfhd, &[]),
+                encode_supported_box(&trun, &[]),
+                encode_raw_box(fourcc("uuid"), &stamp),
+            ]
+            .concat(),
+        );
+        encode_raw_box(fourcc("moof"), &traf)
+    };
+    let offset = make_moof(0).len() as i32 + 8;
+    [make_moof(offset), encode_raw_box(fourcc("mdat"), data)].concat()
+}
+
+#[test]
+fn absolute_fragments_gain_continuous_decode_times_and_a_single_preroll_edit() {
+    use mp4forge::boxes::iso14496_12::Elst;
+    use mp4forge::extract::extract_box_as_bytes;
+    let input = build_fragmented_input_file(
+        vec![build_audio_trak(1, 2, 0x40, &[0x11, 0x90])],
+        vec![
+            absolute_audio_segment(-25, b"lead"),
+            absolute_audio_segment(975, b"rest"),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+    let audio = dir.path().join("audio");
+    let init = fs::read(audio.join("init.mp4")).unwrap();
+    let edits = extract_box_as_bytes::<Elst>(&init, BoxPath::parse("moov/trak/edts/elst").unwrap())
+        .unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].media_time(0), 25);
+    for (i, payload) in [b"lead", b"rest"].into_iter().enumerate() {
+        let data = fs::read(audio.join(format!("{i}.mp4"))).unwrap();
+        let tfdt =
+            extract_box_as_bytes::<Tfdt>(&data, BoxPath::parse("moof/traf/tfdt").unwrap()).unwrap();
+        assert_eq!(tfdt.len(), 1);
+        assert_eq!(tfdt[0].base_media_decode_time(), i as u64 * 1000);
+        let trun =
+            extract_box_as_bytes::<Trun>(&data, BoxPath::parse("moof/traf/trun").unwrap()).unwrap();
+        assert_eq!(&data[trun[0].data_offset as usize..], payload);
+    }
+    let hls = read_text(&audio.join("playlist.m3u8"));
+    assert!(hls.contains("#EXTINF:0.975000,"));
+    assert!(!hls.contains("DISCONTINUITY"));
+}

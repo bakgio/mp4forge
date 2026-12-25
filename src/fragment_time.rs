@@ -2,7 +2,7 @@
 #[cfg(feature = "async")]
 use crate::async_io::AsyncReadSeek;
 use crate::boxes::iso14496_12::{
-    UUID_FRAGMENT_ABSOLUTE_TIMING, decode_uuid_fragment_absolute_timing,
+    Elst, UUID_FRAGMENT_ABSOLUTE_TIMING, decode_uuid_fragment_absolute_timing,
 };
 #[cfg(feature = "async")]
 use crate::extract::extract_boxes_async;
@@ -121,4 +121,52 @@ pub(crate) async fn fallback_async<R: AsyncReadSeek>(
         accept(&mut result, payload)?;
     }
     Ok(result)
+}
+
+/// A single unit-rate media interval, optionally preceded by an empty edit.
+/// Both fields are in media ticks. The delay does not trim any samples.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PresentationEdit {
+    pub delay: u64,
+    pub trim: u64,
+}
+
+impl PresentationEdit {
+    pub fn has_delay(list: &Elst) -> bool {
+        matches!(list.entries.as_slice(), [empty, play]
+            if empty.media_rate_integer == 1 && play.media_rate_integer == 1
+            && list.media_time(0) == -1 && list.media_time(1) >= 0)
+    }
+
+    pub fn from_lists(lists: &[Elst], movie_scale: u32, media_scale: u32) -> io::Result<Self> {
+        let [list] = lists else {
+            return Ok(Self::default());
+        };
+        let (delay, index) = if Self::has_delay(list) {
+            if movie_scale == 0 || media_scale == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing edit timescale",
+                ));
+            }
+            let ticks = (u128::from(list.segment_duration(0)) * u128::from(media_scale)
+                + u128::from(movie_scale / 2))
+                / u128::from(movie_scale);
+            (
+                u64::try_from(ticks).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "edit delay overflow")
+                })?,
+                1,
+            )
+        } else if matches!(list.entries.as_slice(), [play] if play.media_rate_integer == 1 && list.media_time(0) >= 0)
+        {
+            (0, 0)
+        } else {
+            return Ok(Self::default());
+        };
+        Ok(Self {
+            delay,
+            trim: list.media_time(index) as u64,
+        })
+    }
 }

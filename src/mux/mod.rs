@@ -1,16 +1,45 @@
-//! Feature-gated mux planning, real MP4 container assembly, and sample-reader helpers.
+//! Assemble tracks into a flat or fragmented MP4 with the `mux` feature.
 //!
-//! The additive `mux` feature exposes two layers:
-//! - low-level staged media-item planning plus payload-copy helpers
-//! - higher-level real MP4 mux helpers that assemble `ftyp`, `moov`, and `mdat`
+//! Build a [`MuxRequest`] from [`MuxTrackSpec`] inputs. Use [`mux_to_path`] for a single file
+//! or [`mux_fragmented_to_paths`] for separate initialization and media files. Select a
+//! [`MuxOutputLayout`] and, if needed, a segment or fragment target with [`MuxDurationMode`].
 //!
-//! Internally, both layers build on one mux event graph that carries stream descriptions, ordered
-//! sample events, and boundary events. The task-level sample-reader helpers live under
-//! [`crate::mux::sample_reader`], the public direct-ingest inspection and export helpers plus the
-//! additive packet-focused report surface live under [`crate::mux::inspect`], the public
-//! elementary sample rewrite helpers and elementary export helpers live under
-//! [`crate::mux::rewrite`], and the real file-backed mux surface builds actual MP4 container
-//! output on top of the same internal event flow.
+//! The CLI accepts one `--track` per input. A plain MP4 path imports all supported tracks.
+//! Append `#video`, `#audio`, `#audio:N`, `#text`, `#text:N` or `#track:ID` to select one track.
+//!
+//! # Input formats
+//!
+//! - MP4 import preserves encoded sample entries, including DTS variants. Fragmented output
+//!   retains extended language tags, track layers, video display matrices and a leading empty
+//!   edit followed by a unit-rate media edit.
+//! - Local DASH supports self-contained MP4 representations with `BaseURL` and `SegmentBase`.
+//!   Declared initialization and index ranges are inclusive, must not overlap and must contain
+//!   a complete `moov` and `sidx`, respectively. This mode excludes external initialization files
+//!   and standalone subtitle sidecars.
+//! - AVI supports selected audio streams and H.263, JPEG, PNG, MPEG-4 Part 2 and H.264 video.
+//!   MPEG-PS and MPEG-TS support MPEG audio and MPEG-4 Part 2, H.264, HEVC and VVC video.
+//!   MPEG-PS also supports LPCM. MPEG-TS also supports MPEG-2, AV1, AVS3, AAC LATM, MHAS,
+//!   AC-3, E-AC-3, AC-4, DTS and TrueHD.
+//! - Elementary video inputs include H.263, MPEG-2, MPEG-4 Part 2, Annex B H.264/HEVC/VVC,
+//!   AV1 OBU and Annex B, and ProRes. IVF supports AV1, VP8, VP9 and VP10. Still images
+//!   include JPEG and PNG. Use [`MuxTrackSpec::RawVideo`] for uncompressed video.
+//! - Audio inputs include AAC ADTS and LATM, MP3, AC-3, E-AC-3, AC-4, AMR, AMR-WB, QCP,
+//!   DTS core, TrueHD, MHAS with a leading sync packet, IAMF, WAVE, AIFF, AIFC, native FLAC
+//!   and CAF with ALAC. Ogg supports FLAC, Opus, Vorbis, Speex and Theora.
+//!
+//! # Timing and metadata
+//!
+//! Raw ProRes derives pixel aspect ratio from the display aspect ratio and coded dimensions.
+//! AV1 from raw streams, IVF and MPEG-TS carries initial content light level and mastering
+//! display metadata in `av1C`. Dynamic metadata stays in the samples.
+//!
+//! AIFC A-law and mu-law decode to 16-bit little-endian PCM with one tick per frame.
+//! Standalone ADTS, MP3, AC-3 and E-AC-3 inputs accept leading ID3v2 tags. HLS packed audio
+//! with a private timestamp requires playlist context and cannot be imported on its own.
+//!
+//! Use [`inspect`] to examine inputs, [`sample_reader`] to read planned samples and [`rewrite`]
+//! to export elementary streams. Pass [`MuxTrackConfig`] values to the sample reader to retain
+//! text and subtitle track identity.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -1736,6 +1765,13 @@ const fn default_alternate_group_for_kind(kind: MuxTrackKind) -> i16 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FragmentedEdit {
+    edts: Vec<u8>,
+    delay_media: u64,
+    delay_movie: u64,
+}
+
 /// Per-track configuration for the real MP4 mux surface.
 ///
 /// The muxer accepts a primary encoded sample-entry box and can retain additional entries for
@@ -1754,6 +1790,7 @@ pub struct MuxTrackConfig {
     tkhd_flags: u32,
     layer: i16,
     extended_language_box: Option<Vec<u8>>,
+    fragmented_edit: Option<FragmentedEdit>,
     rescaled_edit_duration: Option<u64>,
     alternate_group: i16,
     volume: i16,
@@ -1823,6 +1860,7 @@ impl MuxTrackConfig {
             tkhd_flags: DEFAULT_TKHD_FLAGS,
             layer: 0,
             extended_language_box: None,
+            fragmented_edit: None,
             rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Audio),
             volume: 0x0100,
@@ -1871,6 +1909,7 @@ impl MuxTrackConfig {
             tkhd_flags: DEFAULT_TKHD_FLAGS,
             layer: 0,
             extended_language_box: None,
+            fragmented_edit: None,
             rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Video),
             volume: 0,
@@ -1919,6 +1958,7 @@ impl MuxTrackConfig {
             tkhd_flags: DEFAULT_TKHD_FLAGS,
             layer: 0,
             extended_language_box: None,
+            fragmented_edit: None,
             rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Text),
             volume: 0,
@@ -1967,6 +2007,7 @@ impl MuxTrackConfig {
             tkhd_flags: DEFAULT_TKHD_FLAGS,
             layer: 0,
             extended_language_box: None,
+            fragmented_edit: None,
             rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Subtitle),
             volume: 0,

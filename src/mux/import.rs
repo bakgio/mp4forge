@@ -1957,6 +1957,15 @@ fn finish_prepared_request(
                 preserved_flat_trak_boxes,
             )?;
         }
+        let fragmented_edit = if request.output_layout() == MuxOutputLayout::Fragmented {
+            prepare_fragmented_edit(
+                imported_track,
+                &preserved_flat_trak_boxes,
+                super::mp4::flat_movie_header_timescale(&file_config),
+            )?
+        } else {
+            None
+        };
         let rescaled_edit_duration = prepare_flat_edit_boxes(
             imported_track,
             super::mp4::flat_movie_header_timescale(&file_config),
@@ -2005,13 +2014,26 @@ fn finish_prepared_request(
             movie_timescale,
             allow_inexact_movie_scaling,
         )?;
-        let duration_start_time_ticks = imported_timing_start_time_ticks(
+        let mut duration_start_time_ticks = imported_timing_start_time_ticks(
             track_id,
             imported_track,
             request.output_layout(),
             movie_timescale,
             allow_inexact_movie_scaling,
         )?;
+        if let Some(edit) = &fragmented_edit {
+            let delay = scale_track_time_to_movie(
+                track_id,
+                i64::try_from(edit.delay_movie)
+                    .map_err(|_| MuxError::LayoutOverflow("edit delay"))?,
+                super::mp4::flat_movie_header_timescale(&file_config),
+                movie_timescale,
+                true,
+            )?;
+            duration_start_time_ticks = duration_start_time_ticks
+                .checked_add(delay)
+                .ok_or(MuxError::LayoutOverflow("edit delay"))?;
+        }
         let mut fragmented_reference_group_fragment_counts = None;
         let mut preserved_flat_stsc_override = None::<Stsc>;
         let mut decode_time = fragmented_decode_time_offset;
@@ -2756,15 +2778,14 @@ fn finish_prepared_request(
         let mut config = config
             .with_preserved_flat_stbl_boxes(preserved_flat_stbl_boxes)
             .with_preserved_flat_trak_boxes(preserved_flat_trak_boxes);
-        if request.output_layout() == MuxOutputLayout::Flat {
-            config.layer = imported_track
-                .mux_policy
-                .header_policy()
-                .map_or(0, |policy| policy.layer);
-            config.extended_language_box =
-                imported_mp4_carry.and_then(|carry| carry.extended_language_box.clone());
-            config.rescaled_edit_duration = rescaled_edit_duration;
-        }
+        config.layer = imported_track
+            .mux_policy
+            .header_policy()
+            .map_or(0, |policy| policy.layer);
+        config.extended_language_box =
+            imported_mp4_carry.and_then(|carry| carry.extended_language_box.clone());
+        config.fragmented_edit = fragmented_edit;
+        config.rescaled_edit_duration = rescaled_edit_duration;
         track_configs.push(config);
     }
 
@@ -7864,6 +7885,41 @@ fn remap_tref_box(
     Ok(remapped)
 }
 
+// Preserve a leading empty edit independently of the media trim. Fragment
+// decode timestamps stay in the original media timeline.
+fn prepare_fragmented_edit(
+    track: &ImportedTrack,
+    boxes: &[Vec<u8>],
+    movie_scale: u32,
+) -> Result<Option<super::FragmentedEdit>, MuxError> {
+    use crate::fragment_time::PresentationEdit;
+    let Some(bytes) = boxes.iter().find(|b| box_header_type(b) == Some(EDTS)) else {
+        return Ok(None);
+    };
+    let mut edts = bytes.clone();
+    let path = BoxPath::from([EDTS, ELST]);
+    let mut lists = extract_box_as::<_, Elst>(&mut Cursor::new(&edts), None, path.clone())?;
+    if !matches!(lists.as_slice(), [list] if PresentationEdit::has_delay(list)) {
+        return Ok(None);
+    }
+    let source_scale = track
+        .mux_policy
+        .header_policy()
+        .and_then(|p| p.source_movie_timescale)
+        .filter(|&scale| scale != 0)
+        .ok_or(MuxError::InvalidMovieTimescale)?;
+    if source_scale != movie_scale {
+        rescale_edit_list(&mut edts, source_scale, movie_scale)?;
+        lists = extract_box_as::<_, Elst>(&mut Cursor::new(&edts), None, path)?;
+    }
+    let edit = PresentationEdit::from_lists(&lists, movie_scale, track.timescale)?;
+    Ok(Some(super::FragmentedEdit {
+        edts,
+        delay_movie: lists[0].segment_duration(0),
+        delay_media: edit.delay,
+    }))
+}
+
 fn prepare_flat_edit_boxes(
     imported_track: &ImportedTrack,
     movie_timescale: u32,
@@ -7890,10 +7946,10 @@ fn prepare_flat_edit_boxes(
     else {
         return Ok(None);
     };
-    rescale_flat_edit_list(edts, source_timescale, movie_timescale)
+    rescale_edit_list(edts, source_timescale, movie_timescale)
 }
 
-fn rescale_flat_edit_list(
+fn rescale_edit_list(
     edts: &mut Vec<u8>,
     source_scale: u32,
     output_scale: u32,

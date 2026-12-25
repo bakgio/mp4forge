@@ -2,11 +2,16 @@
 
 use super::*;
 use crate::boxes::iso14496_12::{
-    TFHD_BASE_DATA_OFFSET_PRESENT, TFHD_DEFAULT_BASE_IS_MOOF, TRUN_DATA_OFFSET_PRESENT, Trex, Trun,
+    Elst, ElstEntry, TFHD_BASE_DATA_OFFSET_PRESENT, TFHD_DEFAULT_BASE_IS_MOOF,
+    TRUN_DATA_OFFSET_PRESENT, Tfdt, Trex, Trun, UUID_FRAGMENT_ABSOLUTE_TIMING,
 };
 use crate::codec::{CodecBox, ImmutableBox, MutableBox, marshal, unmarshal};
 use crate::header::box_header_size_for_payload;
 
+const TFDT: FourCc = FourCc::from_bytes(*b"tfdt");
+const UUID: FourCc = FourCc::from_bytes(*b"uuid");
+const EDTS: FourCc = FourCc::from_bytes(*b"edts");
+const ELST: FourCc = FourCc::from_bytes(*b"elst");
 const TRAF: FourCc = FourCc::from_bytes(*b"traf");
 const TRUN: FourCc = FourCc::from_bytes(*b"trun");
 const TREX: FourCc = FourCc::from_bytes(*b"trex");
@@ -126,6 +131,75 @@ fn add_typed<B: CodecBox>(buf: &mut Vec<u8>, value: &B) -> Result<(), DivideErro
     Ok(())
 }
 
+// Absolute timestamps can start before zero. Bias the entire track by the
+// lead-in and remove it once in the initialization segment.
+fn add_preroll_edit(buf: &mut Vec<u8>, mut list: Elst, preroll: u64) -> Result<(), DivideError> {
+    if list.entries.is_empty() {
+        list.entry_count = 1;
+        list.entries.push(ElstEntry {
+            media_rate_integer: 1,
+            ..Default::default()
+        });
+    }
+    let index = if PresentationEdit::has_delay(&list) {
+        1
+    } else if list.entries.len() == 1
+        && list.entries[0].media_rate_integer == 1
+        && list.media_time(0) >= 0
+    {
+        0
+    } else {
+        return Err(invalid(
+            "cannot apply fragment preroll to a complex edit list",
+        ));
+    };
+    for i in 0..list.entries.len() {
+        list.entries[i].segment_duration_v1 = list.segment_duration(i);
+        list.entries[i].media_time_v1 = list.media_time(i);
+    }
+    list.set_version(1);
+    let time = list
+        .media_time(index)
+        .checked_add_unsigned(preroll)
+        .ok_or(DivideError::NumericOverflow)?;
+    list.entries[index].media_time_v1 = time;
+    add_typed(buf, &list)
+}
+
+pub(super) fn track_with_preroll<R: Read + Seek>(
+    reader: &mut R,
+    trak: BoxInfo,
+    preroll: u64,
+) -> Result<Vec<u8>, DivideError> {
+    let mut body = Vec::new();
+    let mut edits = Vec::new();
+    let mut found = false;
+    for child in children(reader, trak)? {
+        if child.box_type() != EDTS {
+            body.extend(read_raw_box_bytes(reader, &child)?);
+            continue;
+        }
+        for item in children(reader, child)? {
+            if item.box_type() == ELST {
+                if found {
+                    return Err(invalid("multiple edit lists for fragment preroll"));
+                }
+                add_preroll_edit(&mut edits, decode(reader, item)?, preroll)?;
+                found = true;
+            } else {
+                edits.extend(read_raw_box_bytes(reader, &item)?);
+            }
+        }
+    }
+    if !found {
+        add_preroll_edit(&mut edits, Elst::default(), preroll)?;
+    }
+    add_box(&mut body, EDTS, &edits);
+    let mut bytes = Vec::new();
+    add_box(&mut bytes, TRAK, &body);
+    Ok(bytes)
+}
+
 pub(super) fn write_mvex<R: Read + Seek>(
     reader: &mut R,
     info: BoxInfo,
@@ -178,19 +252,10 @@ impl Segment {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             }
         }
-        let ticks = *track
-            .timeline
-            .ticks
-            .get(index - track.first_segment_index)
-            .ok_or_else(|| invalid("fragment count changed during division"))?;
-        let duration = track.timeline.seconds(ticks);
-        if duration > 0.0 {
-            let bytes = file.stream_position()?;
-            track.media_bytes += u128::from(bytes);
-            track.bandwidth = track
-                .bandwidth
-                .max((bytes as f64 * 8.0 / duration).ceil() as u64);
+        if track.segment_bytes.len() >= track.timeline.ticks.len() {
+            return Err(invalid("fragment count changed during division"));
         }
+        track.segment_bytes.push(file.stream_position()?);
         track.next_segment_index = index.checked_add(1).ok_or(DivideError::NumericOverflow)?;
         Ok(())
     }
@@ -210,6 +275,7 @@ impl Fragment<'_> {
         reader: &mut R,
         parts: &[BoxInfo],
         header: Tfhd,
+        decode_time: Option<u64>,
     ) -> Result<Segment, DivideError> {
         let flags = header.flags();
         let trex_size = self
@@ -221,6 +287,12 @@ impl Fragment<'_> {
         rebased.set_flags((flags & !TFHD_BASE_DATA_OFFSET_PRESENT) | TFHD_DEFAULT_BASE_IS_MOOF);
         let mut traf = Vec::new();
         add_typed(&mut traf, &rebased)?;
+        if let Some(time) = decode_time {
+            let mut tfdt = Tfdt::default();
+            tfdt.set_version(1);
+            tfdt.base_media_decode_time_v1 = time;
+            add_typed(&mut traf, &tfdt)?;
+        }
         let mut base = self.previous_end;
         let mut next = base;
         let mut size = 0u64;
@@ -229,6 +301,20 @@ impl Fragment<'_> {
         for &part in parts {
             match part.box_type() {
                 TFHD => {}
+                TFDT if decode_time.is_some() => {}
+                UUID if decode_time.is_some() => {
+                    let mut id = [0; 16];
+                    if part.payload_size()? < 16 {
+                        return Err(invalid("truncated fragment UUID"));
+                    }
+                    part.seek_to_payload(reader)?;
+                    reader.read_exact(&mut id)?;
+                    if id != UUID_FRAGMENT_ABSOLUTE_TIMING {
+                        return Err(invalid(
+                            "cannot relocate a divided fragment with auxiliary offsets or private data",
+                        ));
+                    }
+                }
                 TRUN => {
                     let mut run: Trun = decode(reader, part)?;
                     let length = crate::fragment::run_size(&run, &header, trex_size)
@@ -316,6 +402,7 @@ fn visit<R: Read + Seek>(
     let end = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
     let mut pending = None;
+    let mut prerolls = BTreeMap::new();
     let mut defaults = BTreeMap::new();
     while reader.stream_position()? < end {
         let info = BoxInfo::read(reader)?;
@@ -370,8 +457,38 @@ fn visit<R: Read + Seek>(
                     if headers.next().is_some() {
                         return Err(invalid("track fragment has multiple track headers"));
                     }
+                    let explicit = parts.iter().find(|p| p.box_type() == TFDT);
+                    let fallback =
+                        if explicit.is_none() && parts.iter().any(|p| p.box_type() == UUID) {
+                            crate::fragment_time::fallback(reader, &traf)?
+                        } else {
+                            None
+                        };
+                    let bias = *prerolls
+                        .entry(header.track_id)
+                        .or_insert_with(|| fallback.map_or(0, |t| t.preroll));
+                    let decode_time = if let Some(time) = fallback {
+                        Some(
+                            time.start
+                                .checked_add(bias)
+                                .and_then(|v| v.checked_sub(time.preroll))
+                                .ok_or(DivideError::NumericOverflow)?,
+                        )
+                    } else if bias != 0
+                        && let Some(info) = explicit
+                    {
+                        let time: Tfdt = decode(reader, *info)?;
+                        Some(
+                            time.base_media_decode_time()
+                                .checked_add(bias)
+                                .ok_or(DivideError::NumericOverflow)?,
+                        )
+                    } else {
+                        None
+                    };
                     // Ordinary adjacent, self-relative fragments are already standalone.
                     let segment = if single
+                        && decode_time.is_none()
                         && header.flags() & TFHD_BASE_DATA_OFFSET_PRESENT == 0
                         && moof.offset() + moof.size() == info.offset()
                     {
@@ -381,7 +498,7 @@ fn visit<R: Read + Seek>(
                             ranges: vec![(moof.offset(), moof.size() + info.size())],
                         }
                     } else {
-                        fragment.split(reader, &parts, header)?
+                        fragment.split(reader, &parts, header, decode_time)?
                     };
                     accept(reader, segment)?;
                 }
@@ -400,6 +517,17 @@ pub(super) fn validate<R: Read + Seek>(
     reader: &mut R,
     plans: &[ValidatedTrackPlan],
 ) -> Result<(), DivideError> {
+    if plans.iter().any(|p| p.timeline.preroll != 0) {
+        for trak in crate::extract::extract_boxes(reader, None, &[BoxPath::from([MOOV, TRAK])])? {
+            let id = trak_track_id(reader, &trak)?;
+            if let Some(plan) = plans
+                .iter()
+                .find(|p| p.validation.track_id == id && p.timeline.preroll != 0)
+            {
+                track_with_preroll(reader, trak, plan.timeline.preroll)?;
+            }
+        }
+    }
     let mut remaining: BTreeMap<_, _> = plans
         .iter()
         .map(|plan| (plan.validation.track_id, plan.validation.segment_count))
@@ -428,5 +556,9 @@ pub(super) fn write<R: Read + Seek>(
             .get_mut(&segment.track)
             .ok_or(DivideError::UnknownTrack(segment.track))?;
         segment.emit(reader, track)
-    })
+    })?;
+    for track in tracks.values_mut() {
+        track.bandwidth = track.peak_bandwidth();
+    }
+    Ok(())
 }

@@ -389,9 +389,12 @@ pub(super) fn build_prores_sample_entry_box(
     width: u16,
     height: u16,
     compressor_name: &[u8],
-    colour_primaries: u16,
-    transfer_characteristics: u16,
-    matrix_coefficients: u16,
+    pixel_aspect: (u32, u32),
+    [
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+    ]: [u16; 3],
 ) -> Result<Vec<u8>, MuxError> {
     let mut compressorname = [0_u8; 32];
     let visible_len = compressor_name.len().min(31);
@@ -404,7 +407,7 @@ pub(super) fn build_prores_sample_entry_box(
     {
         child_boxes.push(build_auxi_alpha_box()?);
     }
-    child_boxes.push(build_pasp_box(1, 1)?);
+    child_boxes.push(build_pasp_box(pixel_aspect.0, pixel_aspect.1)?);
     child_boxes.push(build_nclc_colr_box(
         colour_primaries,
         transfer_characteristics,

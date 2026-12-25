@@ -19439,3 +19439,172 @@ fn absolute_time_audio_import_preserves_leading_samples_and_trims_playback() {
     assert_eq!(report.duration * 1000, 15 * u64::from(report.timescale));
     assert_eq!(mdat_payload(&data, read_root_boxes(&data)[2]), b"a1a2");
 }
+
+fn verify_fragmented_delay(output: &Path) {
+    let bytes = fs::read(output).unwrap();
+    let probe = mp4forge::probe::probe_bytes(&bytes).unwrap();
+    assert_eq!(probe.tracks.len(), 2);
+    for (track, delay) in probe.tracks.iter().zip([7, 21]) {
+        assert_eq!(track.edit_list.len(), 2);
+        assert_eq!(track.edit_list[0].media_time, -1);
+        assert_eq!(
+            track.edit_list[0].segment_duration * 1000,
+            delay * u64::from(probe.timescale)
+        );
+        assert_eq!(track.edit_list[1].media_time, 0);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    mp4forge::cli::divide::divide_reader(&mut Cursor::new(&bytes), dir.path()).unwrap();
+    let manifest = fs::read_to_string(dir.path().join("manifest.mpd")).unwrap();
+    assert!(
+        manifest.contains("presentationTimeOffset=\"7000\""),
+        "{manifest}"
+    );
+    assert!(manifest.contains("<S t=\"21000\""), "{manifest}");
+}
+
+#[test]
+fn fragmented_import_preserves_leading_empty_edits_and_index_timing() {
+    for name in ["av1_opus.mp4", "vp9_opus.mp4"] {
+        let input = fixture_path(name);
+        let output = write_temp_file("delayed-fragments", &[]);
+        let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)])
+            .with_output_layout(MuxOutputLayout::Fragmented)
+            .with_duration_mode(MuxDurationMode::Fragment { seconds: 1.0 });
+        mux_to_path(&request, &output).unwrap();
+        verify_fragmented_delay(&output);
+        #[cfg(feature = "async")]
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(mux_to_path_async(&request, &output)).unwrap();
+            verify_fragmented_delay(&output);
+        }
+        let audio = MuxRequest::new(vec![MuxTrackSpec::mp4(
+            &input,
+            MuxMp4TrackSelector::Audio { occurrence: 1 },
+        )])
+        .with_output_layout(MuxOutputLayout::Fragmented)
+        .with_duration_mode(MuxDurationMode::Fragment { seconds: 1.0 });
+        mux_to_path(&audio, &output).unwrap();
+        let data = fs::read(&output).unwrap();
+        let indexes = extract_boxes::<Sidx>(&data, BoxPath::from([fourcc("sidx")]));
+        assert_eq!(indexes[0].earliest_presentation_time(), 1008);
+        let analysis = mp4forge::sidx::analyze_top_level_sidx_update_bytes(&data).unwrap();
+        assert_eq!(analysis.segments[0].presentation_time, 1008);
+        assert_eq!(analysis.segments[0].base_decode_time, 0);
+    }
+}
+
+#[test]
+fn fragmented_init_retains_extended_language_layer_and_video_matrix() {
+    let (source, _media) = external_audio_pair();
+    let video = build_video_input_file("rotated-video", fourcc("isom"), &[b"frame"]);
+    let mut bytes = fs::read(&video).unwrap();
+    let path = ["moov", "trak", "tkhd"].map(fourcc);
+    let mut header = extract_boxes::<Tkhd>(&bytes, BoxPath::from(path)).remove(0);
+    header.matrix = [0, 65536, 0, -65536, 0, 0, 360 << 16, 0, 1 << 30];
+    bytes = replace_same_size_box_at_path(&bytes, &path, &encode_supported_box(&header, &[]));
+    let rotated = write_temp_file("rotated", &bytes);
+    let output = write_temp_file("preserved-fragmented-init", &[]);
+    let request = MuxRequest::new(vec![
+        MuxTrackSpec::path(&rotated),
+        MuxTrackSpec::mp4(&source, MuxMp4TrackSelector::Audio { occurrence: 1 }),
+    ])
+    .with_output_layout(MuxOutputLayout::Fragmented)
+    .with_duration_mode(MuxDurationMode::Fragment { seconds: 1.0 });
+    mux_to_path(&request, &output).unwrap();
+    let data = fs::read(output).unwrap();
+    let headers = extract_boxes::<Tkhd>(&data, BoxPath::from(path));
+    assert_eq!(headers[0].matrix, header.matrix);
+    assert_eq!(headers[1].layer, -1);
+    let tags = extract_boxes::<mp4forge::boxes::iso14496_12::Elng>(
+        &data,
+        BoxPath::parse("moov/trak/mdia/elng").unwrap(),
+    );
+    assert_eq!(tags[0].extended_language, "zh-Hant-TW");
+}
+
+#[test]
+fn local_single_file_manifest_uses_validated_initialization_and_index_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = build_audio_input_file("single-source", fourcc("isom"), &[b"ab", b"cd"]);
+    let source = dir.path().join("sound.mp4");
+    let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)])
+        .with_output_layout(MuxOutputLayout::Fragmented)
+        .with_duration_mode(MuxDurationMode::Fragment { seconds: 1.0 });
+    mux_to_path(&request, &source).unwrap();
+    let data = fs::read(&source).unwrap();
+    let (start, size) = find_first_box_at_path(&data, &[fourcc("sidx")]).unwrap();
+    let manifest = dir.path().join("local.mpd");
+    let write_manifest = |init: &str, index: &str| {
+        fs::write(&manifest,format!(
+            r#"<MPD type="static"><Period><AdaptationSet><SegmentBase indexRange="{index}"><Initialization range="{init}"/></SegmentBase><Representation id="1"><BaseURL>sound.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"#
+        )).unwrap();
+    };
+    let init = format!("0-{}", start - 1);
+    let index = format!("{}-{}", start, start + size - 1);
+    write_manifest(&init, &index);
+    let output = dir.path().join("out.mp4");
+    let job = MuxRequest::new(vec![MuxTrackSpec::path(&manifest)]);
+    mux_to_path(&job, &output).unwrap();
+    let flat = fs::read(&output).unwrap();
+    assert_eq!(mdat_payload(&flat, read_root_boxes(&flat)[2]), b"abcd");
+    #[cfg(feature = "async")]
+    {
+        let other = dir.path().join("async.mp4");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(mux_to_path_async(&job, &other)).unwrap();
+        assert_mp4_files_match_ignoring_time_fields(&output, &other);
+    }
+    for (head, range) in [
+        ("0-2", index.as_str()),
+        (&init, "10-1"),
+        (&init, "0-1"),
+        (&init, "10-999999"),
+        (&init, "missing"),
+    ] {
+        write_manifest(head, range);
+        let err = mux_to_path(&job, &output).unwrap_err();
+        assert!(err.to_string().contains("SegmentBase"), "{err}");
+        assert_eq!(fs::read(&output).unwrap(), flat);
+    }
+}
+
+#[test]
+fn prores_aspect_and_nclc_are_visible_to_probe_without_assuming_range() {
+    for (code, ratio) in [(0, (1, 1)), (2, (8, 9)), (3, (32, 27))] {
+        let mut frame = build_test_prores_frame_bytes(720, 480, 2);
+        frame[21] = code << 4 | 4;
+        frame[22..25].copy_from_slice(&[9, 16, 9]);
+        let input = write_temp_file_with_extension("prores-display", "apch", &frame);
+        let output = write_temp_file("prores-display-movie", &[]);
+        mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&input)]), &output).unwrap();
+        let report =
+            mp4forge::probe::probe_media_characteristics_bytes(&fs::read(output).unwrap()).unwrap();
+        let track = &report.tracks[0];
+        assert_eq!(track.summary.display_width, Some(720));
+        let aspect = track
+            .media_characteristics
+            .pixel_aspect_ratio
+            .as_ref()
+            .unwrap();
+        assert_eq!((aspect.h_spacing, aspect.v_spacing), ratio);
+        let color = track.media_characteristics.color.as_ref().unwrap();
+        assert_eq!(color.colour_type, fourcc("nclc"));
+        assert_eq!(
+            (
+                color.colour_primaries,
+                color.transfer_characteristics,
+                color.matrix_coefficients
+            ),
+            (Some(9), Some(16), Some(9))
+        );
+        assert_eq!(color.full_range, None);
+    }
+}

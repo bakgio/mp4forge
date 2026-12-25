@@ -35,6 +35,7 @@ struct ProresTrackConfig {
     height: u16,
     timescale: u32,
     duration: u32,
+    pixel_aspect: (u32, u32),
     colour_primaries: u16,
     transfer_characteristics: u16,
     matrix_coefficients: u16,
@@ -142,9 +143,12 @@ fn parse_prores_file_sync(
         config.width,
         config.height,
         prores_compressor_name(config.sample_entry_type),
-        config.colour_primaries,
-        config.transfer_characteristics,
-        config.matrix_coefficients,
+        config.pixel_aspect,
+        [
+            config.colour_primaries,
+            config.transfer_characteristics,
+            config.matrix_coefficients,
+        ],
     )?;
     Ok(ParsedProresTrack {
         width: config.width,
@@ -236,9 +240,12 @@ async fn parse_prores_file_async(
         config.width,
         config.height,
         prores_compressor_name(config.sample_entry_type),
-        config.colour_primaries,
-        config.transfer_characteristics,
-        config.matrix_coefficients,
+        config.pixel_aspect,
+        [
+            config.colour_primaries,
+            config.transfer_characteristics,
+            config.matrix_coefficients,
+        ],
     )?;
     Ok(ParsedProresTrack {
         width: config.width,
@@ -278,6 +285,19 @@ fn parse_prores_frame_header(
         ));
     }
     let chroma_format = header[20] >> 6;
+    // The high nibble describes display aspect, while pasp describes pixels.
+    let pixel_aspect = match header[21] >> 4 {
+        code @ (2 | 3) => {
+            let (w, h) = if code == 2 { (4, 3) } else { (16, 9) };
+            let (x, y) = (w * u32::from(height), h * u32::from(width));
+            let (mut a, mut b) = (x, y);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            (x / a, y / a)
+        }
+        _ => (1, 1),
+    };
     let framerate_code = header[21] & 0x0F;
     let (timescale, duration) = prores_frame_rate(framerate_code);
     let colour_primaries = normalize_prores_colour_component(header[22]);
@@ -290,6 +310,7 @@ fn parse_prores_frame_header(
         height,
         timescale,
         duration,
+        pixel_aspect,
         colour_primaries,
         transfer_characteristics,
         matrix_coefficients,

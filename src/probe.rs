@@ -1,5 +1,24 @@
-//! File-summary helpers built on the extraction and box layers, with byte-slice convenience entry
-//! points for in-memory probe flows.
+//! Inspect MP4 tracks, samples and fragments using [`probe`] or [`probe_bytes`].
+//!
+//! For large files, pass [`ProbeOptions::lightweight`] to [`probe_with_options`] to skip
+//! sample, chunk and fragment expansion. The CLI equivalent is `mp4forge probe -detail light`.
+//!
+//! # Timing
+//!
+//! A full probe derives unspecified (all-ones) media durations from sample timing and an
+//! unspecified movie duration from the longest track. Missing timing yields zero. The raw
+//! boxes retain their original values. For Smooth Streaming fragments without `tfdt`, the
+//! absolute timing UUID supplies the start time. A negative start crossing zero is preroll.
+//!
+//! For fragmented files, [`TrackInfo::sample_duration_with_fragments`] sums sample durations
+//! before edits. This is the CLI's `SampleDuration`. A known header `Duration` is kept separately.
+//!
+//! # Media characteristics
+//!
+//! Use [`probe_media_characteristics`] for bitrate, color, pixel aspect ratio and field order.
+//! An `nclc` entry supplies three color codes and leaves the full-range flag unspecified.
+//! The CLI reads sample rates above 65,535 Hz from `srat`. [`DetailedTrackInfo::sample_rate`]
+//! is absent when the value exceeds its 16-bit range.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -563,11 +582,11 @@ pub struct DeclaredBitrateInfo {
 pub struct ColorInfo {
     /// Active colour-type discriminator such as `nclx`, `rICC`, or `prof`.
     pub colour_type: FourCc,
-    /// Colour-primaries code when `ColourType` is `nclx`.
+    /// Colour-primaries code when `ColourType` is `nclx` or `nclc`.
     pub colour_primaries: Option<u16>,
-    /// Transfer-characteristics code when `ColourType` is `nclx`.
+    /// Transfer-characteristics code when `ColourType` is `nclx` or `nclc`.
     pub transfer_characteristics: Option<u16>,
-    /// Matrix-coefficients code when `ColourType` is `nclx`.
+    /// Matrix-coefficients code when `ColourType` is `nclx` or `nclc`.
     pub matrix_coefficients: Option<u16>,
     /// Full-range flag when `ColourType` is `nclx`.
     pub full_range: Option<bool>,
@@ -3208,7 +3227,12 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDIA, MINF, STBL, STSD, WVTT, VLAB]),
     ];
 
-    for sample_entry in visual_sample_entries {
+    let prores =
+        [*b"apco", *b"apcn", *b"apch", *b"apcs", *b"ap4x", *b"ap4h"].map(FourCc::from_bytes);
+    for entry in prores {
+        paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, entry]));
+    }
+    for sample_entry in visual_sample_entries.into_iter().chain(prores) {
         paths.extend([
             BoxPath::from([MDIA, MINF, STBL, STSD, sample_entry, BTRT]),
             BoxPath::from([MDIA, MINF, STBL, STSD, sample_entry, CLAP]),
@@ -4571,6 +4595,19 @@ fn track_clean_aperture_info(value: &Clap) -> CleanApertureInfo {
 }
 
 fn track_color_info(value: &Colr) -> ColorInfo {
+    // QuickTime nclc has three big-endian color codes and no range flag.
+    // Keep the original opaque bytes in the low-level box model.
+    if value.colour_type.as_bytes() == b"nclc"
+        && let [a, b, c, d, e, f] = value.unknown.as_slice()
+    {
+        return ColorInfo {
+            colour_type: value.colour_type,
+            colour_primaries: Some(u16::from_be_bytes([*a, *b])),
+            transfer_characteristics: Some(u16::from_be_bytes([*c, *d])),
+            matrix_coefficients: Some(u16::from_be_bytes([*e, *f])),
+            ..Default::default()
+        };
+    }
     let is_nclx = value.colour_type == COLR_NCLX;
     let stores_profile = matches!(value.colour_type, COLR_RICC | COLR_PROF);
     ColorInfo {

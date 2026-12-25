@@ -1,8 +1,9 @@
 //! Top-level `sidx` helpers for fragmented MP4 files.
 //!
-//! These helpers keep `mp4forge`'s existing box extraction and rewrite surfaces unchanged while
-//! exposing the file-level defaults needed to analyze fragmented files, build typed update plans,
-//! and apply those plans without disturbing unrelated bytes.
+//! Use [`analyze_top_level_sidx_update`] to inspect timing before refreshing the index.
+//! A unit-rate media edit counts the visible portion of each sample, including reordered
+//! video frames. A leading empty edit shifts the earliest presentation and access times
+//! without increasing segment duration or changing decode timestamps.
 
 pub(crate) mod relocation;
 
@@ -14,7 +15,7 @@ use crate::FourCc;
 #[cfg(feature = "async")]
 use crate::async_io::{AsyncReadSeek, AsyncWriteSeek};
 use crate::boxes::iso14496_12::{
-    Elst, Mdhd, Sidx, SidxReference, Styp, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
+    Elst, Mdhd, Mvhd, Sidx, SidxReference, Styp, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
     TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT, TRUN_FIRST_SAMPLE_FLAGS_PRESENT,
     TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT, TRUN_SAMPLE_DURATION_PRESENT,
     TRUN_SAMPLE_FLAGS_PRESENT, Tfdt, Tfhd, Tkhd, Trex, Trun,
@@ -25,6 +26,7 @@ use crate::codec::{CodecBox, CodecError, ImmutableBox, MutableBox, marshal, unma
 use crate::extract::{ExtractError, extract_box_as, extract_boxes};
 #[cfg(feature = "async")]
 use crate::extract::{extract_box_as_async, extract_boxes_async};
+use crate::fragment_time::PresentationEdit;
 use crate::header::{BoxInfo, HeaderError, box_header_size_for_payload};
 use crate::walk::BoxPath;
 #[cfg(feature = "async")]
@@ -59,7 +61,7 @@ struct InitTrackInfo {
 }
 
 struct InitAnalysis {
-    trim: u64,
+    edit: PresentationEdit,
     timing_track: SidxTimingTrackInfo,
     trex: Trex,
 }
@@ -111,7 +113,7 @@ pub struct SidxMediaSegment {
     pub moof_count: usize,
     /// Number of covered fragments that contributed timing from the selected track.
     pub timing_fragment_count: usize,
-    /// Earliest presentation time after composition offsets and a single leading media trim.
+    /// Earliest presentation time after composition offsets, media trimming and a leading empty edit.
     pub presentation_time: i128,
     /// Whether the first selected-track sample is a sync sample.
     pub starts_with_sap: bool,
@@ -1267,7 +1269,18 @@ where
         Some(&trak),
         BoxPath::from([FourCc::from_bytes(*b"edts"), FourCc::from_bytes(*b"elst")]),
     )?;
-    let trim = presentation_trim(&edits).unwrap_or_default();
+    let movie_scale = if edits.iter().any(PresentationEdit::has_delay) {
+        extract_box_as::<_, Mvhd>(
+            reader,
+            Some(moov),
+            BoxPath::from([FourCc::from_bytes(*b"mvhd")]),
+        )?
+        .first()
+        .map_or(0, |h| h.timescale)
+    } else {
+        0
+    };
+    let edit = PresentationEdit::from_lists(&edits, movie_scale, timing_track.timescale)?;
     let trex = extract_box_as::<_, Trex>(reader, Some(&mvex), BoxPath::from([TREX]))?
         .into_iter()
         .find(|entry| entry.track_id == timing_track.track_id)
@@ -1278,7 +1291,7 @@ where
     Ok(InitAnalysis {
         timing_track,
         trex,
-        trim,
+        edit,
     })
 }
 
@@ -1317,7 +1330,19 @@ where
         BoxPath::from([FourCc::from_bytes(*b"edts"), FourCc::from_bytes(*b"elst")]),
     )
     .await?;
-    let trim = presentation_trim(&edits).unwrap_or_default();
+    let movie_scale = if edits.iter().any(PresentationEdit::has_delay) {
+        extract_box_as_async::<_, Mvhd>(
+            reader,
+            Some(moov),
+            BoxPath::from([FourCc::from_bytes(*b"mvhd")]),
+        )
+        .await?
+        .first()
+        .map_or(0, |h| h.timescale)
+    } else {
+        0
+    };
+    let edit = PresentationEdit::from_lists(&edits, movie_scale, timing_track.timescale)?;
     let trex = extract_box_as_async::<_, Trex>(reader, Some(&mvex), BoxPath::from([TREX]))
         .await?
         .into_iter()
@@ -1329,17 +1354,8 @@ where
     Ok(InitAnalysis {
         timing_track,
         trex,
-        trim,
+        edit,
     })
-}
-
-// An empty edit or a multi-edit timeline is not a simple leading media trim.
-pub(crate) fn presentation_trim(lists: &[Elst]) -> Option<u64> {
-    let [list] = lists else { return None };
-    let [edit] = list.entries.as_slice() else {
-        return None;
-    };
-    (edit.media_rate_integer == 1 && list.media_time(0) > 0).then(|| list.media_time(0) as u64)
 }
 
 fn select_timing_track(
@@ -1864,7 +1880,8 @@ where
     let timing_track_id = init.timing_track.track_id;
     let trex = &init.trex;
     let mut timing = SegmentTiming {
-        trim: init.trim,
+        trim: init.edit.trim,
+        delay: init.edit.delay,
         ..Default::default()
     };
     let mut timing_fragment_count = 0;
@@ -1899,7 +1916,7 @@ where
                 timing_fragment_count += 1;
                 matched_timing_fragment = true;
             }
-            timing.trim = checked_add(init.trim, time.preroll, "fragment preroll")?;
+            timing.trim = checked_add(init.edit.trim, time.preroll, "fragment preroll")?;
             let mut dts = timing.begin_traf(time.start);
             for trun in &truns {
                 validate_trun_sample_count(trun, moof, timing_track_id)?;
@@ -1941,7 +1958,8 @@ where
     let timing_track_id = init.timing_track.track_id;
     let trex = &init.trex;
     let mut timing = SegmentTiming {
-        trim: init.trim,
+        trim: init.edit.trim,
+        delay: init.edit.delay,
         ..Default::default()
     };
     let mut timing_fragment_count = 0;
@@ -1977,7 +1995,7 @@ where
                 timing_fragment_count += 1;
                 matched_timing_fragment = true;
             }
-            timing.trim = checked_add(init.trim, time.preroll, "fragment preroll")?;
+            timing.trim = checked_add(init.edit.trim, time.preroll, "fragment preroll")?;
             let mut dts = timing.begin_traf(time.start);
             for trun in &truns {
                 validate_trun_sample_count(trun, moof, timing_track_id)?;
@@ -2031,6 +2049,7 @@ fn validate_trun_sample_count(
 
 #[derive(Default)]
 struct SegmentTiming {
+    delay: u64,
     trim: u64,
     first_tfdt: Option<u64>,
     first_dts: Option<u64>,
@@ -2065,9 +2084,9 @@ impl SegmentTiming {
             first_moof_offset: first_moof.offset(),
             moof_count: segment.moofs.len(),
             timing_fragment_count,
-            presentation_time: earliest,
+            presentation_time: earliest + i128::from(self.delay),
             starts_with_sap: self.starts_with_sap,
-            first_sap_time: self.first_sap,
+            first_sap_time: self.first_sap.map(|time| time + i128::from(self.delay)),
             sap_type: u32::from(self.first_sap.is_some()),
             base_decode_time,
             duration: self.duration,

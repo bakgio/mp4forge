@@ -1120,7 +1120,9 @@ fn build_fragmented_trak_bytes(
     let tkhd = build_fragmented_tkhd(track, fragmented_creation_time)?;
     let mdia = build_fragmented_mdia_bytes(track, fragmented_creation_time)?;
     let mut children = vec![encode_typed_box(&tkhd, &[])?, mdia];
-    if let Some(edts) = build_edts_bytes(track, 0)? {
+    if let Some(edit) = &track.config.fragmented_edit {
+        children.push(edit.edts.clone());
+    } else if let Some(edts) = build_edts_bytes(track, 0)? {
         children.push(edts);
     }
     encode_typed_box(&Trak, &children.concat())
@@ -1137,7 +1139,9 @@ fn build_fragmented_tkhd(
         MuxTrackKind::Audio => 0x0100,
         MuxTrackKind::Video | MuxTrackKind::Text | MuxTrackKind::Subtitle => 0,
     };
-    tkhd.matrix = IDENTITY_MATRIX;
+    if !track.config.kind().is_video() || tkhd.matrix == [0; 9] {
+        tkhd.matrix = IDENTITY_MATRIX;
+    }
     tkhd.set_version(0);
     tkhd.creation_time_v0 = fragmented_creation_time;
     tkhd.modification_time_v0 = fragmented_creation_time;
@@ -1191,12 +1195,12 @@ fn build_fragmented_mdia_bytes(
     let mdhd = build_fragmented_mdhd(track, fragmented_creation_time)?;
     let hdlr = build_hdlr(track);
     let minf = build_fragmented_minf_bytes(track)?;
-    let children = [
-        encode_typed_box(&mdhd, &[])?,
-        encode_typed_box(&hdlr, &[])?,
-        minf,
-    ]
-    .concat();
+    let mut children = encode_typed_box(&mdhd, &[])?;
+    children.extend(encode_typed_box(&hdlr, &[])?);
+    if let Some(elng) = &track.config.extended_language_box {
+        children.extend_from_slice(elng);
+    }
+    children.extend(minf);
     encode_typed_box(&Mdia, &children)
 }
 
@@ -1576,7 +1580,15 @@ fn build_sidx_bytes(
     let earliest_presentation_time = built_references
         .first()
         .map(|reference| reference.earliest_presentation_time)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .checked_add(
+            track
+                .config
+                .fragmented_edit
+                .as_ref()
+                .map_or(0, |edit| edit.delay_media),
+        )
+        .ok_or(MuxError::LayoutOverflow("sidx presentation delay"))?;
     if earliest_presentation_time > u64::from(u32::MAX) {
         sidx.set_version(1);
         sidx.earliest_presentation_time_v1 = earliest_presentation_time;
@@ -1609,14 +1621,23 @@ fn build_fragment_segment_index_bytes(
             let mut sidx = Sidx::default();
             sidx.reference_id = track.config.track_id();
             sidx.timescale = track.config.timescale();
-            if built_reference.earliest_presentation_time > u64::from(u32::MAX) {
+            let earliest = built_reference
+                .earliest_presentation_time
+                .checked_add(
+                    track
+                        .config
+                        .fragmented_edit
+                        .as_ref()
+                        .map_or(0, |edit| edit.delay_media),
+                )
+                .ok_or(MuxError::LayoutOverflow("sidx presentation delay"))?;
+            if earliest > u64::from(u32::MAX) {
                 sidx.set_version(1);
-                sidx.earliest_presentation_time_v1 = built_reference.earliest_presentation_time;
+                sidx.earliest_presentation_time_v1 = earliest;
                 sidx.first_offset_v1 = 0;
             } else {
-                sidx.earliest_presentation_time_v0 =
-                    u32::try_from(built_reference.earliest_presentation_time)
-                        .map_err(|_| MuxError::LayoutOverflow("sidx earliest presentation time"))?;
+                sidx.earliest_presentation_time_v0 = u32::try_from(earliest)
+                    .map_err(|_| MuxError::LayoutOverflow("sidx earliest presentation time"))?;
                 sidx.first_offset_v0 = 0;
             }
             sidx.references = vec![built_reference.reference];

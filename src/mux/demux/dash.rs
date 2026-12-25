@@ -43,7 +43,83 @@ struct DashRepresentationPlan {
     media_plan: DashMediaPlan,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SegmentBase {
+    initialization: Option<(u64, u64)>,
+    index: Option<(u64, u64)>,
+}
+
+impl SegmentBase {
+    fn range(
+        path: &Path,
+        attrs: &BTreeMap<String, String>,
+        name: &str,
+    ) -> Result<Option<(u64, u64)>, MuxError> {
+        let Some(value) = attrs_optional_string(path, attrs, name)? else {
+            return Ok(None);
+        };
+        let parsed = value.split_once('-').and_then(|(a, b)| {
+            let start = a.parse::<u64>().ok()?;
+            let end = b.parse::<u64>().ok()?;
+            (start <= end).then_some((start, end))
+        });
+        parsed
+            .map(Some)
+            .ok_or_else(|| invalid_dash_manifest(path, "invalid SegmentBase byte range"))
+    }
+
+    fn paths() -> [crate::walk::BoxPath; 2] {
+        [*b"moov", *b"sidx"]
+            .map(|kind| crate::walk::BoxPath::from([crate::FourCc::from_bytes(kind)]))
+    }
+
+    fn resolve(
+        self,
+        manifest: &Path,
+        path: &Path,
+        size: u64,
+        boxes: &[crate::BoxInfo],
+    ) -> Result<ResolvedDashSegmentPath, MuxError> {
+        if let (Some((a, b)), Some((c, d))) = (self.initialization, self.index)
+            && a <= d
+            && c <= b
+        {
+            return Err(invalid_dash_manifest(
+                manifest,
+                "overlapping SegmentBase byte ranges",
+            ));
+        }
+        for (range, kind) in [(self.initialization, b"moov"), (self.index, b"sidx")] {
+            if let Some((start, end)) = range
+                && (end >= size
+                    || !boxes.iter().any(|info| {
+                        info.box_type().as_bytes() == kind
+                            && info.offset() >= start
+                            && info
+                                .offset()
+                                .checked_add(info.size())
+                                .is_some_and(|limit| limit <= end + 1)
+                    }))
+            {
+                return Err(invalid_dash_manifest(
+                    manifest,
+                    "SegmentBase range must contain the declared box within the local file",
+                ));
+            }
+        }
+        // Keep file-relative offsets valid by staging the complete file once.
+        Ok(ResolvedDashSegmentPath {
+            path: path.to_owned(),
+            size,
+        })
+    }
+}
+
 enum DashMediaPlan {
+    SingleFile {
+        path: PathBuf,
+        ranges: SegmentBase,
+    },
     Explicit(Vec<DashTemplateExpansion>),
     NumberTemplate {
         media_template: String,
@@ -59,7 +135,7 @@ struct DashTemplateExpansion {
 
 struct ResolvedDashSegmentPath {
     path: PathBuf,
-    size: u32,
+    size: u64,
 }
 
 #[derive(Clone, Default)]
@@ -71,6 +147,7 @@ struct PendingRepresentationDefaults {
     template_next_time: Option<u64>,
     list_initialization: Option<String>,
     list_media: Vec<String>,
+    segment_base: Option<SegmentBase>,
 }
 
 #[derive(Default)]
@@ -85,6 +162,7 @@ struct PendingRepresentation {
     template_next_time: Option<u64>,
     list_initialization: Option<String>,
     list_media: Vec<String>,
+    segment_base: Option<SegmentBase>,
 }
 
 impl PendingRepresentation {
@@ -98,6 +176,7 @@ impl PendingRepresentation {
             pending.template_next_time = defaults.template_next_time;
             pending.list_initialization = defaults.list_initialization.clone();
             pending.list_media = defaults.list_media.clone();
+            pending.segment_base = defaults.segment_base;
         }
         pending
     }
@@ -468,6 +547,13 @@ impl DashManifestBuilder {
         else {
             return Ok(());
         };
+        if name.eq_ignore_ascii_case("SegmentBase") {
+            let base = pending.segment_base().get_or_insert_default();
+            if let Some(index) = SegmentBase::range(path, &tag.attrs, "indexRange")? {
+                base.index = Some(index);
+            }
+            return Ok(());
+        }
         if name.eq_ignore_ascii_case("SegmentTemplate") {
             pending.set_template_initialization(attrs_optional_string(
                 path,
@@ -512,7 +598,18 @@ impl DashManifestBuilder {
             return Ok(());
         }
         if name.eq_ignore_ascii_case("Initialization") {
-            pending.set_list_initialization(attrs_optional_string(path, &tag.attrs, "sourceURL")?);
+            let url = attrs_optional_string(path, &tag.attrs, "sourceURL")?;
+            if let Some(base) = pending.segment_base() {
+                if url.is_some() {
+                    return Err(invalid_dash_manifest(
+                        path,
+                        "SegmentBase requires a self-contained local MP4",
+                    ));
+                }
+                base.initialization = SegmentBase::range(path, &tag.attrs, "range")?;
+            } else {
+                pending.set_list_initialization(url);
+            }
             return Ok(());
         }
         if name.eq_ignore_ascii_case("SegmentURL") {
@@ -638,6 +735,13 @@ enum PendingDashTarget<'a> {
 }
 
 impl PendingDashTarget<'_> {
+    fn segment_base(&mut self) -> &mut Option<SegmentBase> {
+        match self {
+            Self::Representation(pending) => &mut pending.segment_base,
+            Self::AdaptationDefaults(pending) => &mut pending.segment_base,
+        }
+    }
+
     fn set_template_initialization(&mut self, value: Option<String>) {
         match self {
             Self::Representation(pending) => pending.template_initialization = value,
@@ -730,7 +834,22 @@ fn build_representation_plan(
             number: None,
             time: None,
         });
-    let media_plan = if !representation.list_media.is_empty() {
+    let media_plan = if let Some(ranges) = representation.segment_base {
+        if initialization.is_some()
+            || !representation.list_media.is_empty()
+            || representation.template_media.is_some()
+        {
+            return Err(invalid_dash_manifest(
+                manifest_path,
+                "SegmentBase cannot be mixed with other segment addressing",
+            ));
+        }
+        let file = base_url_parts.pop().ok_or_else(|| {
+            invalid_dash_manifest(manifest_path, "SegmentBase requires a local BaseURL")
+        })?;
+        let path = resolve_dash_path(manifest_path, &base_url_parts, &file)?;
+        DashMediaPlan::SingleFile { path, ranges }
+    } else if !representation.list_media.is_empty() {
         DashMediaPlan::Explicit(
             representation
                 .list_media
@@ -816,6 +935,12 @@ fn resolve_representation_paths_sync(
         source_paths.push(resolve_dash_segment_path_sync(plan, initialization)?);
     }
     match &plan.media_plan {
+        DashMediaPlan::SingleFile { path, ranges } => {
+            let mut reader = fs::File::open(path)?;
+            let size = reader.metadata()?.len();
+            let boxes = crate::extract::extract_boxes(&mut reader, None, &SegmentBase::paths())?;
+            source_paths.push(ranges.resolve(&plan.manifest_path, path, size, &boxes)?);
+        }
         DashMediaPlan::Explicit(media_entries) => {
             for media in media_entries {
                 source_paths.push(resolve_dash_segment_path_sync(plan, media)?);
@@ -850,6 +975,14 @@ async fn resolve_representation_paths_async(
         source_paths.push(resolve_dash_segment_path_async(plan, initialization).await?);
     }
     match &plan.media_plan {
+        DashMediaPlan::SingleFile { path, ranges } => {
+            let mut reader = tokio_fs::File::open(path).await?;
+            let size = reader.metadata().await?.len();
+            let boxes =
+                crate::extract::extract_boxes_async(&mut reader, None, &SegmentBase::paths())
+                    .await?;
+            source_paths.push(ranges.resolve(&plan.manifest_path, path, size, &boxes)?);
+        }
         DashMediaPlan::Explicit(media_entries) => {
             for media in media_entries {
                 source_paths.push(resolve_dash_segment_path_async(plan, media).await?);
@@ -895,8 +1028,6 @@ fn resolve_dash_segment_path_sync(
             ))
         })?
         .len();
-    let size = u32::try_from(size)
-        .map_err(|_| invalid_dash_manifest(&plan.manifest_path, "segment size exceeds u32"))?;
     Ok(ResolvedDashSegmentPath { path, size })
 }
 
@@ -923,8 +1054,6 @@ async fn resolve_dash_segment_path_async(
             ))
         })?
         .len();
-    let size = u32::try_from(size)
-        .map_err(|_| invalid_dash_manifest(&plan.manifest_path, "segment size exceeds u32"))?;
     Ok(ResolvedDashSegmentPath { path, size })
 }
 
@@ -1006,17 +1135,22 @@ fn build_segmented_source_spec(
     let mut logical_offset = 0_u64;
     let mut segments = Vec::with_capacity(source_paths.len());
     for resolved in source_paths {
-        segments.push(SegmentedMuxSourceSegment {
-            logical_offset,
-            data: SegmentedMuxSourceSegmentData::ExternalFileRange {
-                path: resolved.path,
-                source_offset: 0,
-                size: resolved.size,
-            },
-        });
-        logical_offset = logical_offset
-            .checked_add(u64::from(resolved.size))
-            .ok_or(MuxError::LayoutOverflow("MPD segmented source size"))?;
+        let mut source_offset = 0;
+        while source_offset < resolved.size {
+            let size = (resolved.size - source_offset).min(u64::from(u32::MAX)) as u32;
+            segments.push(SegmentedMuxSourceSegment {
+                logical_offset,
+                data: SegmentedMuxSourceSegmentData::ExternalFileRange {
+                    path: resolved.path.clone(),
+                    source_offset,
+                    size,
+                },
+            });
+            source_offset += u64::from(size);
+            logical_offset = logical_offset
+                .checked_add(u64::from(size))
+                .ok_or(MuxError::LayoutOverflow("MPD segmented source size"))?;
+        }
     }
     Ok(SegmentedMuxSourceSpec {
         path: manifest_path.to_path_buf(),
