@@ -547,7 +547,7 @@ pub(in crate::mux) struct SegmentedMuxSourceSegment {
 #[derive(Clone)]
 pub(in crate::mux) enum SegmentedMuxSourceSegmentData {
     Prefix([u8; 4]),
-    Bytes(Vec<u8>),
+    Bytes(std::sync::Arc<[u8]>),
     Companded {
         source_offset: u64,
         size: u32,
@@ -6516,6 +6516,83 @@ where
     .await
 }
 
+struct FlatTables {
+    stts: Stts,
+    ctts: Option<Ctts>,
+    stsc: Stsc,
+    sample_sizes: Vec<u32>,
+    stco: Option<Stco>,
+    co64: Option<Co64>,
+    stss: Option<Stss>,
+}
+
+struct ExpandedTables {
+    sample_sizes: Vec<u32>,
+    sample_durations: Vec<u32>,
+    composition_offsets: Vec<i32>,
+    flat_chunk_sample_counts: Vec<u32>,
+    sample_offsets: Vec<u64>,
+    sample_description_indices: Vec<u32>,
+    sync_samples: Vec<bool>,
+    source_sync_samples: Option<Vec<bool>>,
+    stsc: Stsc,
+    stss: Option<Stss>,
+}
+
+impl FlatTables {
+    fn expand(
+        self,
+        path: &Path,
+        track_id: u32,
+        sample_entry_type: FourCc,
+    ) -> Result<ExpandedTables, MuxError> {
+        let Self {
+            stts,
+            ctts,
+            stsc,
+            sample_sizes,
+            stco,
+            co64,
+            stss,
+        } = self;
+        let sample_durations = expand_sample_durations(&stts, sample_sizes.len(), path, track_id)?;
+        let composition_offsets =
+            expand_composition_offsets(ctts.as_ref(), sample_sizes.len(), path, track_id)?;
+        let chunk_offsets = select_chunk_offsets(stco.as_ref(), co64.as_ref(), path, track_id)?;
+        let flat_chunk_sample_counts =
+            expand_chunk_sample_counts(&stsc, chunk_offsets.len(), path, track_id)?;
+        let (sample_offsets, sample_description_indices) =
+            expand_sample_offsets_and_description_indices(
+                &stsc,
+                &sample_sizes,
+                &chunk_offsets,
+                path,
+                track_id,
+            )?;
+        let sync_samples = expand_sync_samples(
+            stss.as_ref(),
+            sample_entry_type,
+            sample_sizes.len(),
+            path,
+            track_id,
+        )?;
+        let source_sync_samples = stss.as_ref().map(|_| sync_samples.clone());
+
+        Ok(ExpandedTables {
+            sample_sizes,
+            sample_durations,
+            composition_offsets,
+            flat_chunk_sample_counts,
+            sample_offsets,
+            sample_description_indices,
+            sync_samples,
+            source_sync_samples,
+            stsc,
+            stss,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_track_candidate_from_components<R>(
     path: &Path,
@@ -6537,7 +6614,7 @@ fn parse_track_candidate_from_components<R>(
     sample_roll_distance: Option<i16>,
     emit_roll_sbgp: bool,
     stsc: Stsc,
-    mut sample_sizes: Vec<u32>,
+    sample_sizes: Vec<u32>,
     stco: Option<Stco>,
     co64: Option<Co64>,
     stss: Option<Stss>,
@@ -6549,29 +6626,28 @@ where
     R: Read + Seek,
 {
     let sample_entry_type = sample_entry.info.box_type();
-    let mut sample_durations =
-        expand_sample_durations(&stts, sample_sizes.len(), path, tkhd.track_id)?;
-    let mut composition_offsets =
-        expand_composition_offsets(ctts.as_ref(), sample_sizes.len(), path, tkhd.track_id)?;
-    let chunk_offsets = select_chunk_offsets(stco.as_ref(), co64.as_ref(), path, tkhd.track_id)?;
-    let mut flat_chunk_sample_counts =
-        expand_chunk_sample_counts(&stsc, chunk_offsets.len(), path, tkhd.track_id)?;
-    let (mut sample_offsets, mut sample_description_indices) =
-        expand_sample_offsets_and_description_indices(
-            &stsc,
-            &sample_sizes,
-            &chunk_offsets,
-            path,
-            tkhd.track_id,
-        )?;
-    let mut sync_samples = expand_sync_samples(
-        stss.as_ref(),
-        sample_entry_type,
-        sample_sizes.len(),
-        path,
-        tkhd.track_id,
-    )?;
-    let mut source_sync_samples = stss.as_ref().map(|_| sync_samples.clone());
+    let empty_timing = stts.entry_count == 0;
+    let tables = FlatTables {
+        stts,
+        ctts,
+        stsc,
+        sample_sizes,
+        stco,
+        co64,
+        stss,
+    };
+    let ExpandedTables {
+        mut sample_sizes,
+        mut sample_durations,
+        mut composition_offsets,
+        mut flat_chunk_sample_counts,
+        mut sample_offsets,
+        mut sample_description_indices,
+        mut sync_samples,
+        mut source_sync_samples,
+        stsc,
+        stss,
+    } = tables.expand(path, tkhd.track_id, sample_entry_type)?;
     let sample_data_references = sample_data_references_for_description_indices(
         path,
         tkhd.track_id,
@@ -6692,18 +6768,22 @@ where
         &sample_data_references,
     )?;
 
-    let mut samples = Vec::with_capacity(sample_sizes.len());
-    for index in 0..sample_sizes.len() {
-        samples.push(CandidateSample {
-            source_index,
-            data_offset: resolved_sample_offsets[index],
-            data_size: sample_sizes[index],
-            duration: sample_durations[index],
-            composition_time_offset: composition_offsets[index],
-            is_sync_sample: sync_samples[index],
-        });
-    }
+    let assemble = move || {
+        let mut samples = Vec::with_capacity(sample_sizes.len());
+        for index in 0..sample_sizes.len() {
+            samples.push(CandidateSample {
+                source_index,
+                data_offset: resolved_sample_offsets[index],
+                data_size: sample_sizes[index],
+                duration: sample_durations[index],
+                composition_time_offset: composition_offsets[index],
+                is_sync_sample: sync_samples[index],
+            });
+        }
 
+        samples
+    };
+    let samples = assemble();
     let mut parsed = build_track_candidate_from_components(
         path,
         tkhd,
@@ -6719,7 +6799,7 @@ where
         emit_roll_sbgp,
         stss.as_ref()
             .is_some_and(|stss| stss.entry_count == 1 && stss.sample_number.as_slice() == [1]),
-        stts.entry_count == 0,
+        empty_timing,
         Some(flat_chunk_sample_counts),
         Some(stsc),
         Some(sample_description_indices),
@@ -6759,7 +6839,7 @@ async fn parse_track_candidate_from_components_async<R>(
     sample_roll_distance: Option<i16>,
     emit_roll_sbgp: bool,
     stsc: Stsc,
-    mut sample_sizes: Vec<u32>,
+    sample_sizes: Vec<u32>,
     stco: Option<Stco>,
     co64: Option<Co64>,
     stss: Option<Stss>,
@@ -6771,29 +6851,35 @@ where
     R: AsyncReadSeek,
 {
     let sample_entry_type = sample_entry.info.box_type();
-    let mut sample_durations =
-        expand_sample_durations(&stts, sample_sizes.len(), path, tkhd.track_id)?;
-    let mut composition_offsets =
-        expand_composition_offsets(ctts.as_ref(), sample_sizes.len(), path, tkhd.track_id)?;
-    let chunk_offsets = select_chunk_offsets(stco.as_ref(), co64.as_ref(), path, tkhd.track_id)?;
-    let mut flat_chunk_sample_counts =
-        expand_chunk_sample_counts(&stsc, chunk_offsets.len(), path, tkhd.track_id)?;
-    let (mut sample_offsets, mut sample_description_indices) =
-        expand_sample_offsets_and_description_indices(
-            &stsc,
-            &sample_sizes,
-            &chunk_offsets,
-            path,
-            tkhd.track_id,
-        )?;
-    let mut sync_samples = expand_sync_samples(
-        stss.as_ref(),
-        sample_entry_type,
-        sample_sizes.len(),
-        path,
-        tkhd.track_id,
-    )?;
-    let mut source_sync_samples = stss.as_ref().map(|_| sync_samples.clone());
+    let empty_timing = stts.entry_count == 0;
+    let tables = FlatTables {
+        stts,
+        ctts,
+        stsc,
+        sample_sizes,
+        stco,
+        co64,
+        stss,
+    };
+    let ExpandedTables {
+        mut sample_sizes,
+        mut sample_durations,
+        mut composition_offsets,
+        mut flat_chunk_sample_counts,
+        mut sample_offsets,
+        mut sample_description_indices,
+        mut sync_samples,
+        mut source_sync_samples,
+        stsc,
+        stss,
+    } = if tables.sample_sizes.len() >= super::OFFLOAD_SAMPLES {
+        let path = path.to_owned();
+        let track_id = tkhd.track_id;
+        crate::async_io::run_cpu_job(move || tables.expand(&path, track_id, sample_entry_type))
+            .await??
+    } else {
+        tables.expand(path, tkhd.track_id, sample_entry_type)?
+    };
     let sample_data_references = sample_data_references_for_description_indices(
         path,
         tkhd.track_id,
@@ -6918,18 +7004,26 @@ where
         &sample_data_references,
     )?;
 
-    let mut samples = Vec::with_capacity(sample_sizes.len());
-    for index in 0..sample_sizes.len() {
-        samples.push(CandidateSample {
-            source_index,
-            data_offset: resolved_sample_offsets[index],
-            data_size: sample_sizes[index],
-            duration: sample_durations[index],
-            composition_time_offset: composition_offsets[index],
-            is_sync_sample: sync_samples[index],
-        });
-    }
+    let assemble = move || {
+        let mut samples = Vec::with_capacity(sample_sizes.len());
+        for index in 0..sample_sizes.len() {
+            samples.push(CandidateSample {
+                source_index,
+                data_offset: resolved_sample_offsets[index],
+                data_size: sample_sizes[index],
+                duration: sample_durations[index],
+                composition_time_offset: composition_offsets[index],
+                is_sync_sample: sync_samples[index],
+            });
+        }
 
+        samples
+    };
+    let samples = if declared_count >= super::OFFLOAD_SAMPLES {
+        crate::async_io::run_cpu_job(assemble).await?
+    } else {
+        assemble()
+    };
     let mut parsed = build_track_candidate_from_components(
         path,
         tkhd,
@@ -6945,7 +7039,7 @@ where
         emit_roll_sbgp,
         stss.as_ref()
             .is_some_and(|stss| stss.entry_count == 1 && stss.sample_number.as_slice() == [1]),
-        stts.entry_count == 0,
+        empty_timing,
         Some(flat_chunk_sample_counts),
         Some(stsc),
         Some(sample_description_indices),
@@ -13564,12 +13658,53 @@ fn format_mp4_selector(selector: MuxMp4TrackSelector) -> String {
     }
 }
 
+// Only inspect plausible leading padding. Payload bytes are skipped, even when
+// the padding is larger than the normal codec detection buffer.
+fn leading_padding(prefix: &[u8]) -> bool {
+    matches!(
+        prefix.get(4..8),
+        Some(b"free" | b"skip" | b"wide" | b"uuid")
+    )
+}
+
+fn movie_marker(info: &HeaderInfo) -> bool {
+    matches!(
+        info.box_type().as_bytes(),
+        b"ftyp" | b"styp" | b"moov" | b"moof" | b"mdat"
+    )
+}
+
 fn detect_path_track_kind_sync(path: &Path) -> Result<DetectedPathTrackKind, MuxError> {
     let mut file =
         File::open(path).map_err(|error| mux_io_at_path("open mux input", path, error))?;
     let mut prefix = [0_u8; PATH_KIND_PREFIX_BYTES];
-    let read = file.read(&mut prefix)?;
+    let mut read = 0;
+    while read < prefix.len() {
+        let n = file.read(&mut prefix[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
     let prefix = &prefix[..read];
+    if leading_padding(prefix) {
+        let end = file.metadata()?.len();
+        let mut offset = 0;
+        while end - offset >= 8 {
+            file.seek(SeekFrom::Start(offset))?;
+            let info = HeaderInfo::read(&mut file)?;
+            if movie_marker(&info) {
+                return Ok(DetectedPathTrackKind::Mp4);
+            }
+            if info.size() > end - offset {
+                return Err(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated movie prefix").into(),
+                );
+            }
+            offset += info.size();
+        }
+        file.seek(SeekFrom::Start(read as u64))?;
+    }
     if prefix.starts_with(b"OggS") {
         file.seek(SeekFrom::Start(0))?;
         return detect_ogg_track_kind_sync(&mut file);
@@ -13613,8 +13748,33 @@ async fn detect_path_track_kind_async(path: &Path) -> Result<DetectedPathTrackKi
         .await
         .map_err(|error| mux_io_at_path("open mux input", path, error))?;
     let mut prefix = [0_u8; PATH_KIND_PREFIX_BYTES];
-    let read = file.read(&mut prefix).await?;
+    let mut read = 0;
+    while read < prefix.len() {
+        let n = file.read(&mut prefix[read..]).await?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
     let prefix = &prefix[..read];
+    if leading_padding(prefix) {
+        let end = file.metadata().await?.len();
+        let mut offset = 0;
+        while end - offset >= 8 {
+            file.seek(SeekFrom::Start(offset)).await?;
+            let info = HeaderInfo::read_async(&mut file).await?;
+            if movie_marker(&info) {
+                return Ok(DetectedPathTrackKind::Mp4);
+            }
+            if info.size() > end - offset {
+                return Err(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated movie prefix").into(),
+                );
+            }
+            offset += info.size();
+        }
+        file.seek(SeekFrom::Start(read as u64)).await?;
+    }
     if prefix.starts_with(b"OggS") {
         file.seek(SeekFrom::Start(0)).await?;
         return detect_ogg_track_kind_async(&mut file).await;
@@ -14638,35 +14798,37 @@ fn imported_track_to_direct_ingest_report(track: &ImportedTrack) -> DirectIngest
 
 fn source_catalog_to_direct_ingest_reports(
     sources: &SourceCatalog,
-) -> Vec<DirectIngestStagedSourceReport> {
+) -> Result<Vec<DirectIngestStagedSourceReport>, MuxError> {
     sources
         .specs
         .iter()
         .enumerate()
-        .map(|(source_index, spec)| match spec {
-            SourceSpec::File(path) => DirectIngestStagedSourceReport {
-                source_index,
-                path: path.clone(),
-                segmented: false,
-                total_size: std::fs::metadata(path)
-                    .map(|metadata| metadata.len())
-                    .unwrap_or(0),
-                segment_count: None,
-                segments: None,
-            },
-            SourceSpec::Segmented(spec) => DirectIngestStagedSourceReport {
-                source_index,
-                path: spec.path.clone(),
-                segmented: true,
-                total_size: spec.total_size,
-                segment_count: Some(spec.segments.len()),
-                segments: Some(
-                    spec.segments
-                        .iter()
-                        .map(source_segment_to_direct_ingest_report)
-                        .collect(),
-                ),
-            },
+        .map(|(source_index, spec)| {
+            Ok(match spec {
+                SourceSpec::File(path) => DirectIngestStagedSourceReport {
+                    source_index,
+                    path: path.clone(),
+                    segmented: false,
+                    total_size: std::fs::metadata(path)
+                        .map(|metadata| metadata.len())
+                        .map_err(|error| mux_io_at_path("inspect mux source", path, error))?,
+                    segment_count: None,
+                    segments: None,
+                },
+                SourceSpec::Segmented(spec) => DirectIngestStagedSourceReport {
+                    source_index,
+                    path: spec.path.clone(),
+                    segmented: true,
+                    total_size: spec.total_size,
+                    segment_count: Some(spec.segments.len()),
+                    segments: Some(
+                        spec.segments
+                            .iter()
+                            .map(source_segment_to_direct_ingest_report)
+                            .collect(),
+                    ),
+                },
+            })
         })
         .collect()
 }
@@ -14674,7 +14836,7 @@ fn source_catalog_to_direct_ingest_reports(
 #[cfg(feature = "async")]
 async fn source_catalog_to_direct_ingest_reports_async(
     sources: &SourceCatalog,
-) -> Vec<DirectIngestStagedSourceReport> {
+) -> Result<Vec<DirectIngestStagedSourceReport>, MuxError> {
     let mut reports = Vec::with_capacity(sources.specs.len());
     for (source_index, spec) in sources.specs.iter().enumerate() {
         reports.push(match spec {
@@ -14685,7 +14847,7 @@ async fn source_catalog_to_direct_ingest_reports_async(
                 total_size: tokio::fs::metadata(path)
                     .await
                     .map(|metadata| metadata.len())
-                    .unwrap_or(0),
+                    .map_err(|error| mux_io_at_path("inspect mux source", path, error))?,
                 segment_count: None,
                 segments: None,
             },
@@ -14704,7 +14866,7 @@ async fn source_catalog_to_direct_ingest_reports_async(
             },
         });
     }
-    reports
+    Ok(reports)
 }
 
 struct DirectIngestInspectionState {
@@ -14893,7 +15055,7 @@ fn inspect_direct_ingest_state_sync(path: &Path) -> Result<DirectIngestInspectio
         .iter()
         .map(|track| track.total_payload_size)
         .sum();
-    report.staged_sources = source_catalog_to_direct_ingest_reports(&sources);
+    report.staged_sources = source_catalog_to_direct_ingest_reports(&sources)?;
     Ok(DirectIngestInspectionState { report, sources })
 }
 
@@ -14909,6 +15071,23 @@ pub(in crate::mux) async fn inspect_direct_ingest_packets_async(
     path: &Path,
 ) -> Result<DirectIngestPacketReport, MuxError> {
     direct_ingest_packet_report_async(inspect_direct_ingest_state_async(path).await?).await
+}
+
+#[cfg(feature = "async")]
+async fn inspect_candidates(
+    tracks: Vec<TrackCandidate>,
+) -> Result<Vec<DirectIngestTrackReport>, MuxError> {
+    let count = tracks.iter().map(|t| t.samples.len()).sum::<usize>();
+    let build = move || {
+        tracks
+            .iter()
+            .map(track_candidate_to_direct_ingest_report)
+            .collect()
+    };
+    if count >= super::OFFLOAD_SAMPLES {
+        return Ok(crate::async_io::run_cpu_job(build).await?);
+    }
+    Ok(build())
 }
 
 #[cfg(feature = "async")]
@@ -14933,103 +15112,92 @@ async fn inspect_direct_ingest_state_async(
     match detected_kind {
         DetectedPathTrackKind::Mp4 => {
             let mut cache = BTreeMap::new();
-            let source = load_mp4_source_async(&absolute, &mut cache, &mut sources).await?;
+            load_mp4_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
             report.note = inspect_import_notes(&source.tracks);
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Avi) => {
             let mut cache = BTreeMap::new();
-            let source = load_avi_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_avi_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Dash) => {
             let mut cache = BTreeMap::new();
-            let source = load_dash_source_async(&absolute, &mut cache, &mut sources).await?;
+            load_dash_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
             report.note = inspect_import_notes(&source.tracks);
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Ghi)
         | DetectedPathTrackKind::Container(DetectedContainerPathKind::Gsf) => {}
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Nhml) => {
             let mut cache = BTreeMap::new();
-            let source = load_nhml_source_async(
+            load_nhml_source_async(
                 &absolute,
                 DetectedNhmlSidecarKind::Nhml,
                 &mut cache,
                 &mut sources,
             )
             .await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Nhnt) => {
             let mut cache = BTreeMap::new();
-            let source = load_nhml_source_async(
+            load_nhml_source_async(
                 &absolute,
                 DetectedNhmlSidecarKind::Nhnt,
                 &mut cache,
                 &mut sources,
             )
             .await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::ProgramStream) => {
             let mut cache = BTreeMap::new();
-            let source =
-                load_program_stream_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_program_stream_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Saf) => {
             let mut cache = BTreeMap::new();
-            let source = load_saf_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_saf_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::TransportStream) => {
             let mut cache = BTreeMap::new();
-            let source =
-                load_transport_stream_source_async(&absolute, &mut cache, &mut sources).await?;
+            load_transport_stream_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
             report.note = inspect_import_notes(&source.tracks);
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::VobSub) => {
             let mut cache = BTreeMap::new();
-            let source = load_vobsub_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_vobsub_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Raw(codec) => {
             let imported = import_detected_raw_codec_async(
@@ -15039,9 +15207,13 @@ async fn inspect_direct_ingest_state_async(
                 &mut sources,
             )
             .await?;
-            report
-                .tracks
-                .push(imported_track_to_direct_ingest_report(&imported));
+            let large = imported.samples.len() >= super::OFFLOAD_SAMPLES;
+            let build = move || imported_track_to_direct_ingest_report(&imported);
+            report.tracks.push(if large {
+                crate::async_io::run_cpu_job(build).await?
+            } else {
+                build()
+            });
         }
         DetectedPathTrackKind::Mp4ImportOnly(_) | DetectedPathTrackKind::Unknown => {}
     }
@@ -15061,7 +15233,7 @@ async fn inspect_direct_ingest_state_async(
         .iter()
         .map(|track| track.total_payload_size)
         .sum();
-    report.staged_sources = source_catalog_to_direct_ingest_reports_async(&sources).await;
+    report.staged_sources = source_catalog_to_direct_ingest_reports_async(&sources).await?;
     Ok(DirectIngestInspectionState { report, sources })
 }
 
@@ -15074,7 +15246,9 @@ fn direct_ingest_packet_report_sync(
         .iter()
         .map(SyncMuxSource::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut packets = Vec::new();
+    let mut packets = Vec::with_capacity(report.total_sample_count);
+    let mut positions = vec![None; source_readers.len()];
+    let mut buffer = vec![0; 64 * 1024];
     let mut minimum_sync_packet_distance = None::<u32>;
     let mut maximum_sync_packet_distance = None::<u32>;
     for track in &report.tracks {
@@ -15098,6 +15272,8 @@ fn direct_ingest_packet_report_sync(
         for (packet_index, sample) in track.samples.iter().enumerate() {
             let payload_crc32 = crc32_from_sync_source(
                 &mut source_readers[sample.source_index],
+                &mut positions[sample.source_index],
+                &mut buffer,
                 sample.data_offset,
                 sample.data_size,
             )?;
@@ -15127,194 +15303,12 @@ fn direct_ingest_packet_report_sync(
             previous_presentation_time = Some(sample.presentation_time);
         }
     }
-    let sync_packet_count = packets
-        .iter()
-        .filter(|packet| packet.is_sync_sample)
-        .count();
-    let starts_with_sync_packet = packets
-        .first()
-        .map(|packet| packet.is_sync_sample)
-        .unwrap_or(false);
-    let total_payload_size = packets
-        .iter()
-        .map(|packet| u64::from(packet.data_size))
-        .sum::<u64>();
-    let (minimum_packet_size, maximum_packet_size) =
-        u32_bounds(packets.iter().map(|packet| packet.data_size));
-    let average_non_sync_packet_size = {
-        let mut total = 0_u64;
-        let mut count = 0_u64;
-        for packet in &packets {
-            if packet.is_sync_sample {
-                continue;
-            }
-            total = total.saturating_add(u64::from(packet.data_size));
-            count = count.saturating_add(1);
-        }
-        total.checked_div(count)
-    };
-    let (minimum_sync_packet_size, maximum_sync_packet_size, average_sync_packet_size) = {
-        let sync_sizes = packets
-            .iter()
-            .filter(|packet| packet.is_sync_sample)
-            .map(|packet| packet.data_size);
-        let (minimum, maximum) = u32_bounds(sync_sizes.clone());
-        let mut total = 0_u64;
-        let mut count = 0_u64;
-        for size in sync_sizes {
-            total = total.saturating_add(u64::from(size));
-            count = count.saturating_add(1);
-        }
-        let average = total.checked_div(count);
-        (minimum, maximum, average)
-    };
-    let (minimum_packet_duration, maximum_packet_duration) =
-        u32_bounds(packets.iter().map(|packet| packet.duration));
-    let (minimum_previous_decode_delta, maximum_previous_decode_delta) = u64_bounds(
-        packets
-            .iter()
-            .filter_map(|packet| packet.previous_decode_delta),
-    );
-    let (minimum_composition_time_offset, maximum_composition_time_offset) =
-        i32_bounds(packets.iter().map(|packet| packet.composition_time_offset));
-    let (minimum_presentation_time, maximum_presentation_end_time) = i64_bounds(
-        packets
-            .iter()
-            .flat_map(|packet| [packet.presentation_time, packet.presentation_end_time]),
-    );
-    let (minimum_previous_presentation_delta, maximum_previous_presentation_delta) = i64_bounds(
-        packets
-            .iter()
-            .filter_map(|packet| packet.previous_presentation_delta),
-    );
-    let presentation_gap_count = report
-        .tracks
-        .iter()
-        .map(|track| track.presentation_gap_count)
-        .sum();
-    let presentation_overlap_count = report
-        .tracks
-        .iter()
-        .map(|track| track.presentation_overlap_count)
-        .sum();
-    let presentation_regression_count = report
-        .tracks
-        .iter()
-        .map(|track| track.presentation_regression_count)
-        .sum();
-    let duration_change_count = report
-        .tracks
-        .iter()
-        .map(|track| track.duration_change_count)
-        .sum();
-    let composition_time_offset_change_count = report
-        .tracks
-        .iter()
-        .map(|track| track.composition_time_offset_change_count)
-        .sum();
-    let (
-        minimum_sync_packet_decode_delta,
-        maximum_sync_packet_decode_delta,
-        average_sync_packet_decode_delta,
-    ) = {
-        let mut previous_sync_decode_time = None::<u64>;
-        let mut minimum = None::<u64>;
-        let mut maximum = None::<u64>;
-        let mut total = 0_u64;
-        let mut count = 0_u64;
-        for packet in &packets {
-            if !packet.is_sync_sample {
-                continue;
-            }
-            if let Some(previous_decode_time) = previous_sync_decode_time {
-                let delta = packet.decode_time.saturating_sub(previous_decode_time);
-                minimum = Some(minimum.map_or(delta, |current| current.min(delta)));
-                maximum = Some(maximum.map_or(delta, |current| current.max(delta)));
-                total = total.saturating_add(delta);
-                count = count.saturating_add(1);
-            }
-            previous_sync_decode_time = Some(packet.decode_time);
-        }
-        let average = total.checked_div(count);
-        (minimum, maximum, average)
-    };
-    let average_sync_packet_distance = {
-        let mut previous_sync_index = None::<usize>;
-        let mut total = 0_u64;
-        let mut count = 0_u64;
-        for (index, packet) in packets.iter().enumerate() {
-            if !packet.is_sync_sample {
-                continue;
-            }
-            if let Some(previous_index) = previous_sync_index {
-                let distance =
-                    u64::try_from(index.saturating_sub(previous_index)).unwrap_or(u64::MAX);
-                total = total.saturating_add(distance);
-                count = count.saturating_add(1);
-            }
-            previous_sync_index = Some(index);
-        }
-        total.checked_div(count)
-    };
-    let (
-        first_sync_packet_track_id,
-        first_sync_packet_index,
-        last_sync_packet_track_id,
-        last_sync_packet_index,
-        first_sync_decode_time,
-        last_sync_decode_time,
-        first_sync_presentation_time,
-        last_sync_presentation_time,
-    ) = sync_packet_anchor_summary(&packets);
-    Ok(DirectIngestPacketReport {
-        input_path: report.input_path,
-        detected_kind: report.detected_kind,
-        supports_flat_mux: report.supports_flat_mux,
-        note: report.note,
-        track_count: report.track_count,
-        packet_count: packets.len(),
-        sync_packet_count,
-        starts_with_sync_packet,
-        total_payload_size,
-        minimum_packet_size,
-        maximum_packet_size,
-        minimum_sync_packet_size,
-        maximum_sync_packet_size,
-        average_sync_packet_size,
-        average_non_sync_packet_size,
-        minimum_packet_duration,
-        maximum_packet_duration,
-        minimum_previous_decode_delta,
-        maximum_previous_decode_delta,
-        minimum_composition_time_offset,
-        maximum_composition_time_offset,
-        minimum_presentation_time,
-        maximum_presentation_end_time,
-        minimum_previous_presentation_delta,
-        maximum_previous_presentation_delta,
-        presentation_gap_count,
-        presentation_overlap_count,
-        presentation_regression_count,
-        duration_change_count,
-        composition_time_offset_change_count,
+    finish_packet_report(
+        report,
+        packets,
         minimum_sync_packet_distance,
         maximum_sync_packet_distance,
-        average_sync_packet_distance,
-        minimum_sync_packet_decode_delta,
-        maximum_sync_packet_decode_delta,
-        average_sync_packet_decode_delta,
-        first_sync_packet_track_id,
-        first_sync_packet_index,
-        last_sync_packet_track_id,
-        last_sync_packet_index,
-        first_sync_decode_time,
-        last_sync_decode_time,
-        first_sync_presentation_time,
-        last_sync_presentation_time,
-        tracks: report.tracks,
-        staged_sources: report.staged_sources,
-        packets,
-    })
+    )
 }
 
 #[cfg(feature = "async")]
@@ -15326,7 +15320,9 @@ async fn direct_ingest_packet_report_async(
     for spec in &sources.specs {
         source_readers.push(AsyncMuxSource::open(spec).await?);
     }
-    let mut packets = Vec::new();
+    let mut packets = Vec::with_capacity(report.total_sample_count);
+    let mut positions = vec![None; source_readers.len()];
+    let mut buffer = vec![0; 64 * 1024];
     let mut minimum_sync_packet_distance = None::<u32>;
     let mut maximum_sync_packet_distance = None::<u32>;
     for track in &report.tracks {
@@ -15350,6 +15346,8 @@ async fn direct_ingest_packet_report_async(
         for (packet_index, sample) in track.samples.iter().enumerate() {
             let payload_crc32 = crc32_from_async_source(
                 &mut source_readers[sample.source_index],
+                &mut positions[sample.source_index],
+                &mut buffer,
                 sample.data_offset,
                 sample.data_size,
             )
@@ -15380,6 +15378,31 @@ async fn direct_ingest_packet_report_async(
             previous_presentation_time = Some(sample.presentation_time);
         }
     }
+    if packets.len() >= super::OFFLOAD_SAMPLES {
+        return crate::async_io::run_cpu_job(move || {
+            finish_packet_report(
+                report,
+                packets,
+                minimum_sync_packet_distance,
+                maximum_sync_packet_distance,
+            )
+        })
+        .await?;
+    }
+    finish_packet_report(
+        report,
+        packets,
+        minimum_sync_packet_distance,
+        maximum_sync_packet_distance,
+    )
+}
+
+fn finish_packet_report(
+    report: DirectIngestReport,
+    packets: Vec<DirectIngestPacketEntry>,
+    minimum_sync_packet_distance: Option<u32>,
+    maximum_sync_packet_distance: Option<u32>,
+) -> Result<DirectIngestPacketReport, MuxError> {
     let sync_packet_count = packets
         .iter()
         .filter(|packet| packet.is_sync_sample)
@@ -15572,13 +15595,16 @@ async fn direct_ingest_packet_report_async(
 
 fn crc32_from_sync_source(
     source: &mut SyncMuxSource,
+    position: &mut Option<u64>,
+    buffer: &mut [u8],
     offset: u64,
     size: u32,
 ) -> Result<u32, MuxError> {
-    source.seek(SeekFrom::Start(offset))?;
-    let mut remaining =
-        usize::try_from(size).map_err(|_| MuxError::LayoutOverflow("packet size"))?;
-    let mut buffer = [0_u8; 8192];
+    if *position != Some(offset) {
+        source.seek(SeekFrom::Start(offset))?;
+    }
+    *position = offset.checked_add(u64::from(size));
+    let mut remaining = size as usize;
     let mut crc = 0xFFFF_FFFF_u32;
     while remaining != 0 {
         let to_read = remaining.min(buffer.len());
@@ -15592,16 +15618,20 @@ fn crc32_from_sync_source(
 #[cfg(feature = "async")]
 async fn crc32_from_async_source(
     source: &mut AsyncMuxSource,
+    position: &mut Option<u64>,
+    buffer: &mut [u8],
     offset: u64,
     size: u32,
 ) -> Result<u32, MuxError> {
-    source.seek(SeekFrom::Start(offset)).await?;
-    let mut remaining =
-        usize::try_from(size).map_err(|_| MuxError::LayoutOverflow("packet size"))?;
-    let mut buffer = [0_u8; 8192];
+    if *position != Some(offset) {
+        source.seek(SeekFrom::Start(offset)).await?;
+    }
+    *position = offset.checked_add(u64::from(size));
+    let mut remaining = size as usize;
     let mut crc = 0xFFFF_FFFF_u32;
     while remaining != 0 {
         let to_read = remaining.min(buffer.len());
+        tokio::task::consume_budget().await;
         source.read_exact(&mut buffer[..to_read]).await?;
         crc = update_crc32(crc, &buffer[..to_read]);
         remaining -= to_read;
@@ -15610,15 +15640,23 @@ async fn crc32_from_async_source(
 }
 
 fn update_crc32(mut crc: u32, bytes: &[u8]) -> u32 {
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut value = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                value = (value >> 1) ^ if value & 1 == 0 { 0 } else { 0xEDB8_8320 };
+                bit += 1;
+            }
+            table[i] = value;
+            i += 1;
         }
+        table
+    };
+    for &byte in bytes {
+        crc = (crc >> 8) ^ TABLE[usize::from(crc as u8 ^ byte)];
     }
     crc
 }

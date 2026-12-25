@@ -1,5 +1,6 @@
 //! Probe command support and stable report rendering.
 
+use crate::report_text::{json_string, yaml_token as yaml_string};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -1037,7 +1038,16 @@ where
 {
     match find_idr_frames(reader, track) {
         Ok(indices) => Ok(some_if_nonzero(indices.len())),
-        Err(ProbeError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        // The metadata can be intact even when the last sample is incomplete
+        // or a NAL length crosses its sample boundary. Omit the optional count.
+        Err(ProbeError::Io(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -1986,7 +1996,15 @@ where
 {
     writeln!(writer, "major_brand: {}", yaml_string(&report.major_brand))?;
     writeln!(writer, "minor_version: {}", report.minor_version)?;
-    writeln!(writer, "compatible_brands:")?;
+    writeln!(
+        writer,
+        "compatible_brands:{}",
+        if report.compatible_brands.is_empty() {
+            " []"
+        } else {
+            ""
+        }
+    )?;
     for brand in &report.compatible_brands {
         writeln!(writer, "- {}", yaml_string(brand))?;
     }
@@ -1998,7 +2016,11 @@ where
         "duration_seconds: {}",
         format_seconds(report.duration_seconds)
     )?;
-    writeln!(writer, "tracks:")?;
+    writeln!(
+        writer,
+        "tracks:{}",
+        if report.tracks.is_empty() { " []" } else { "" }
+    )?;
     for track in &report.tracks {
         write_yaml_track(writer, track)?;
     }
@@ -2049,7 +2071,15 @@ where
 {
     writeln!(writer, "major_brand: {}", yaml_string(&report.major_brand))?;
     writeln!(writer, "minor_version: {}", report.minor_version)?;
-    writeln!(writer, "compatible_brands:")?;
+    writeln!(
+        writer,
+        "compatible_brands:{}",
+        if report.compatible_brands.is_empty() {
+            " []"
+        } else {
+            ""
+        }
+    )?;
     for brand in &report.compatible_brands {
         writeln!(writer, "- {}", yaml_string(brand))?;
     }
@@ -2061,7 +2091,11 @@ where
         "duration_seconds: {}",
         format_seconds(report.duration_seconds)
     )?;
-    writeln!(writer, "tracks:")?;
+    writeln!(
+        writer,
+        "tracks:{}",
+        if report.tracks.is_empty() { " []" } else { "" }
+    )?;
     for track in &report.tracks {
         write_yaml_detailed_track(writer, track)?;
     }
@@ -2159,7 +2193,15 @@ where
 {
     writeln!(writer, "major_brand: {}", yaml_string(&report.major_brand))?;
     writeln!(writer, "minor_version: {}", report.minor_version)?;
-    writeln!(writer, "compatible_brands:")?;
+    writeln!(
+        writer,
+        "compatible_brands:{}",
+        if report.compatible_brands.is_empty() {
+            " []"
+        } else {
+            ""
+        }
+    )?;
     for brand in &report.compatible_brands {
         writeln!(writer, "- {}", yaml_string(brand))?;
     }
@@ -2171,7 +2213,11 @@ where
         "duration_seconds: {}",
         format_seconds(report.duration_seconds)
     )?;
-    writeln!(writer, "tracks:")?;
+    writeln!(
+        writer,
+        "tracks:{}",
+        if report.tracks.is_empty() { " []" } else { "" }
+    )?;
     for track in &report.tracks {
         write_yaml_codec_detailed_track(writer, track)?;
     }
@@ -2277,7 +2323,15 @@ where
 {
     writeln!(writer, "major_brand: {}", yaml_string(&report.major_brand))?;
     writeln!(writer, "minor_version: {}", report.minor_version)?;
-    writeln!(writer, "compatible_brands:")?;
+    writeln!(
+        writer,
+        "compatible_brands:{}",
+        if report.compatible_brands.is_empty() {
+            " []"
+        } else {
+            ""
+        }
+    )?;
     for brand in &report.compatible_brands {
         writeln!(writer, "- {}", yaml_string(brand))?;
     }
@@ -2289,7 +2343,11 @@ where
         "duration_seconds: {}",
         format_seconds(report.duration_seconds)
     )?;
-    writeln!(writer, "tracks:")?;
+    writeln!(
+        writer,
+        "tracks:{}",
+        if report.tracks.is_empty() { " []" } else { "" }
+    )?;
     for track in &report.tracks {
         write_yaml_media_characteristics_track(writer, track, measurements.get(&track.track_id))?;
     }
@@ -2648,34 +2706,6 @@ fn json_u8_array(values: &[u8]) -> String {
 
 fn yaml_u8_array(values: &[u8]) -> String {
     json_u8_array(values)
-}
-
-fn json_string(value: &str) -> String {
-    let mut escaped = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => escaped.push(ch),
-        }
-    }
-    escaped.push('"');
-    escaped
-}
-
-fn yaml_string(value: &str) -> String {
-    if value
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "''"))
-    }
 }
 
 fn format_seconds(value: f32) -> String {

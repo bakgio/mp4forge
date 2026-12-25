@@ -137,7 +137,7 @@ where
     #[cfg(feature = "mux")]
     writeln!(
         writer,
-        "  mux          merge one video track plus audio tracks into one MP4"
+        "  mux          combine video, audio and subtitle tracks into MP4"
     )?;
     writeln!(writer, "  psshdump     summarize pssh boxes")?;
     writeln!(writer, "  probe        summarize an MP4 file")?;

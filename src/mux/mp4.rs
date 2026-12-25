@@ -262,11 +262,13 @@ where
     if flush_each_fragment {
         writer.flush()?;
     }
+    let mut copy = FragmentCopy::new(sources.len());
     for (fragment_index, fragment) in layout.fragments.iter().enumerate() {
         write_fragmented_media_fragment(
             sources,
             writer,
             fragment,
+            &mut copy,
             layout
                 .segment_index_bytes
                 .get(fragment_index)
@@ -283,6 +285,7 @@ fn write_fragmented_media_fragment<R, W>(
     sources: &mut [R],
     writer: &mut W,
     fragment: &FragmentLayout,
+    copy: &mut FragmentCopy,
     segment_index_bytes: Option<&[u8]>,
 ) -> Result<(), MuxError>
 where
@@ -298,7 +301,7 @@ where
     }
     writer.write_all(&fragment.moof_bytes)?;
     writer.write_all(&fragment.mdat_header)?;
-    copy_fragment_payloads(sources, writer, fragment)?;
+    copy_fragment_payloads(sources, writer, fragment, copy)?;
     Ok(())
 }
 
@@ -444,11 +447,13 @@ where
     if flush_each_fragment {
         writer.flush().await?;
     }
+    let mut copy = FragmentCopy::new(sources.len());
     for (fragment_index, fragment) in layout.fragments.iter().enumerate() {
         write_fragmented_media_fragment_async(
             sources,
             writer,
             fragment,
+            &mut copy,
             layout
                 .segment_index_bytes
                 .get(fragment_index)
@@ -467,6 +472,7 @@ async fn write_fragmented_media_fragment_async<R, W>(
     sources: &mut [R],
     writer: &mut W,
     fragment: &FragmentLayout,
+    copy: &mut FragmentCopy,
     segment_index_bytes: Option<&[u8]>,
 ) -> Result<(), MuxError>
 where
@@ -482,7 +488,7 @@ where
     }
     writer.write_all(&fragment.moof_bytes).await?;
     writer.write_all(&fragment.mdat_header).await?;
-    copy_fragment_payloads_async(sources, writer, fragment).await?;
+    copy_fragment_payloads_async(sources, writer, fragment, copy).await?;
     Ok(())
 }
 
@@ -508,12 +514,12 @@ struct FragmentLayout {
     moof_bytes: Vec<u8>,
     mdat_header: Vec<u8>,
     samples: Vec<PreparedSample>,
-    sidx_samples: Vec<PreparedSample>,
+    sidx_samples: std::ops::Range<usize>,
 }
 
 struct FragmentTrackRun<'a> {
     track: &'a PreparedTrack<'a>,
-    samples: Vec<PreparedSample>,
+    samples: &'a [PreparedSample],
     payload_offset: u64,
 }
 
@@ -842,7 +848,7 @@ fn build_fragment_layouts(
     for fragment_index in 0..fragment_count {
         let mut runs = Vec::new();
         let mut all_samples = Vec::new();
-        let mut sidx_samples = Vec::new();
+        let mut sidx_samples = 0..0;
         let mut payload_size = 0_u64;
         for (track_index, track) in tracks.iter().enumerate() {
             let Some(&samples_per_chunk) = track.chunk_sample_counts.get(fragment_index) else {
@@ -854,25 +860,23 @@ fn build_fragment_layouts(
             let end_index = sample_index
                 .checked_add(sample_count)
                 .ok_or(MuxError::LayoutOverflow("fragment sample indexing"))?;
-            let fragment_samples = track
-                .samples
-                .get(sample_index..end_index)
-                .ok_or_else(|| MuxError::InvalidChunkPlan {
+            let fragment_samples = track.samples.get(sample_index..end_index).ok_or_else(|| {
+                MuxError::InvalidChunkPlan {
                     track_id: track.config.track_id(),
                     message: "fragment boundaries ran past the staged sample count".to_string(),
-                })?
-                .to_vec();
+                }
+            })?;
             let track_payload_size = fragment_samples.iter().try_fold(0_u64, |total, sample| {
                 total
                     .checked_add(sample.sample_size)
                     .ok_or(MuxError::LayoutOverflow("fragment payload size"))
             })?;
             if track.config.track_id() == sidx_track.config.track_id() {
-                sidx_samples = fragment_samples.clone();
+                sidx_samples = all_samples.len()..all_samples.len() + fragment_samples.len();
             }
             all_samples.extend(fragment_samples.iter().copied());
             let mut payload_offset = payload_size;
-            for fragment_run_samples in split_sample_description_runs(&fragment_samples) {
+            for fragment_run_samples in split_sample_description_runs(fragment_samples) {
                 let run_payload_size =
                     fragment_run_samples
                         .iter()
@@ -883,7 +887,7 @@ fn build_fragment_layouts(
                         })?;
                 runs.push(FragmentTrackRun {
                     track,
-                    samples: fragment_run_samples.to_vec(),
+                    samples: fragment_run_samples,
                     payload_offset,
                 });
                 payload_offset = payload_offset
@@ -1391,7 +1395,7 @@ fn build_fragment_moof_bytes(
     mfhd.sequence_number = sequence_number;
     let provisional_trafs = runs
         .iter()
-        .map(|run| build_traf_bytes(run.track, &run.samples, 0))
+        .map(|run| build_traf_bytes(run.track, run.samples, 0))
         .collect::<Result<Vec<_>, _>>()?;
     let provisional_moof = encode_typed_box(
         &Moof,
@@ -1410,7 +1414,7 @@ fn build_fragment_moof_bytes(
                 .ok_or(MuxError::LayoutOverflow("fragment data offset"))?;
             build_traf_bytes(
                 run.track,
-                &run.samples,
+                run.samples,
                 i32::try_from(data_offset)
                     .map_err(|_| MuxError::LayoutOverflow("fragment data offset"))?,
             )
@@ -1775,9 +1779,9 @@ where
     let presentation_trim_i128 = i128::from(presentation_trim);
 
     for fragment in fragments {
-        if !saw_any_sample && !fragment.sidx_samples.is_empty() {
-            starts_with_sap = fragment
-                .sidx_samples
+        let sidx_samples = &fragment.samples[fragment.sidx_samples.clone()];
+        if !saw_any_sample && !sidx_samples.is_empty() {
+            starts_with_sap = sidx_samples
                 .first()
                 .map(|sample| sample.is_sync_sample)
                 .unwrap_or(false);
@@ -1808,7 +1812,7 @@ where
         referenced_size = referenced_size
             .checked_add(payload_size)
             .ok_or(MuxError::LayoutOverflow("sidx referenced size"))?;
-        for sample in &fragment.sidx_samples {
+        for sample in sidx_samples {
             let presentation_start = i128::from(sample.decode_time_media)
                 .saturating_add(i128::from(sample.composition_offset_media))
                 .saturating_sub(presentation_trim_i128);
@@ -4794,21 +4798,45 @@ fn find_opaque_text_sample_entry_inline_child_start(payload: &[u8]) -> Option<us
     None
 }
 
+struct FragmentCopy {
+    positions: Vec<Option<u64>>,
+    buffer: Vec<u8>,
+}
+
+impl FragmentCopy {
+    fn new(count: usize) -> Self {
+        Self {
+            positions: vec![None; count],
+            buffer: vec![0; 64 * 1024],
+        }
+    }
+
+    fn needs_seek(&mut self, sample: &PreparedSample) -> bool {
+        let next = &mut self.positions[sample.source_index];
+        let seek = *next != Some(sample.source_data_offset);
+        *next = sample.source_data_offset.checked_add(sample.sample_size);
+        seek
+    }
+}
+
 fn copy_fragment_payloads<R, W>(
     sources: &mut [R],
     writer: &mut W,
     fragment: &FragmentLayout,
+    copy: &mut FragmentCopy,
 ) -> Result<(), MuxError>
 where
     R: Read + Seek,
     W: Write,
 {
-    let mut buffer = [0_u8; 16 * 1024];
     for sample in &fragment.samples {
         let source = sources
             .get_mut(sample.source_index)
             .ok_or(MuxError::LayoutOverflow("fragment source index"))?;
-        source.seek(std::io::SeekFrom::Start(sample.source_data_offset))?;
+        if copy.needs_seek(sample) {
+            source.seek(std::io::SeekFrom::Start(sample.source_data_offset))?;
+        }
+        let buffer = &mut copy.buffer;
         let mut remaining = sample.sample_size;
         while remaining > 0 {
             let chunk_len = usize::try_from(remaining.min(buffer.len() as u64))
@@ -4827,20 +4855,23 @@ async fn copy_fragment_payloads_async<R, W>(
     sources: &mut [R],
     writer: &mut W,
     fragment: &FragmentLayout,
+    copy: &mut FragmentCopy,
 ) -> Result<(), MuxError>
 where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0_u8; 16 * 1024];
     for sample in &fragment.samples {
         tokio::task::consume_budget().await;
         let source = sources
             .get_mut(sample.source_index)
             .ok_or(MuxError::LayoutOverflow("fragment source index"))?;
-        source
-            .seek(std::io::SeekFrom::Start(sample.source_data_offset))
-            .await?;
+        if copy.needs_seek(sample) {
+            source
+                .seek(std::io::SeekFrom::Start(sample.source_data_offset))
+                .await?;
+        }
+        let buffer = &mut copy.buffer;
         let mut remaining = sample.sample_size;
         while remaining > 0 {
             let chunk_len = usize::try_from(remaining.min(buffer.len() as u64))

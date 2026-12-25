@@ -20139,3 +20139,84 @@ async fn failed_async_copy_removes_staging_file_before_returning() {
     assert_eq!(fs::read(&output).unwrap(), b"original");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn split_paths_match_and_reject_duplicate_destinations() {
+    use mp4forge::mux::{
+        write_fragmented_mp4_mux_split_to_paths, write_fragmented_mp4_mux_split_to_paths_async,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("input");
+    tokio::fs::write(&input, b"a1a2a3").await.unwrap();
+    let sources = [input];
+    let init = temp.path().join("init.mp4");
+    let media = temp.path().join("media.m4s");
+    let file_config = MuxFileConfig::new(1_000).with_major_brand(fourcc("isom"));
+    let track_configs = vec![MuxTrackConfig::new_audio(
+        1,
+        1_000,
+        audio_sample_entry_box(),
+    )];
+    let plan = plan_staged_media_items_with_chunk_sample_counts(
+        vec![
+            MuxStagedMediaItem::new(0, 1, 0, 10, 0, 2).with_sync_sample(true),
+            MuxStagedMediaItem::new(0, 1, 10, 10, 2, 2).with_sync_sample(true),
+            MuxStagedMediaItem::new(0, 1, 20, 10, 4, 2).with_sync_sample(true),
+        ],
+        MuxInterleavePolicy::DecodeTime,
+        [(1, vec![1, 1, 1])],
+    )
+    .unwrap();
+
+    let alias = temp.path().join(".").join("init.mp4");
+    assert!(
+        write_fragmented_mp4_mux_split_to_paths_async(
+            &sources,
+            &init,
+            &alias,
+            &file_config,
+            &track_configs,
+            false,
+            &plan
+        )
+        .await
+        .is_err()
+    );
+    assert!(!init.exists());
+    write_fragmented_mp4_mux_split_to_paths(
+        &sources,
+        &init,
+        &media,
+        &file_config,
+        &track_configs,
+        false,
+        &plan,
+    )
+    .unwrap();
+    let mut expected = [
+        std::fs::read(&init).unwrap(),
+        std::fs::read(&media).unwrap(),
+    ]
+    .concat();
+    tokio::fs::write(&media, b"old data").await.unwrap();
+    write_fragmented_mp4_mux_split_to_paths_async(
+        &sources,
+        &init,
+        &media,
+        &file_config,
+        &track_configs,
+        false,
+        &plan,
+    )
+    .await
+    .unwrap();
+    let mut actual = [
+        tokio::fs::read(&init).await.unwrap(),
+        tokio::fs::read(&media).await.unwrap(),
+    ]
+    .concat();
+    normalize_mp4_time_fields(&mut expected);
+    normalize_mp4_time_fields(&mut actual);
+    assert_eq!(expected, actual);
+}

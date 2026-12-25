@@ -3010,6 +3010,22 @@ where
     )
 }
 
+fn split_paths(init_path: &Path, media_path: &Path) -> Result<(PathBuf, PathBuf), MuxError> {
+    let init = std::path::absolute(init_path)?;
+    let media = std::path::absolute(media_path)?;
+    let mut names = crate::pending_output::OutputNames::default();
+    names.insert(&init)?;
+    if !names.insert(&media)?
+        || (init.try_exists()? && media.try_exists()? && same_file::is_same_file(&init, &media)?)
+    {
+        return Err(MuxError::OutputPathConflict {
+            output: media,
+            input: init,
+        });
+    }
+    Ok((init, media))
+}
+
 /// Opens staged source files and writes fragmented init/media outputs to separate paths.
 pub fn write_fragmented_mp4_mux_split_to_paths<P, I, M>(
     source_paths: &[P],
@@ -3029,16 +3045,7 @@ where
         .iter()
         .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let init = std::path::absolute(init_path)?;
-    let media = std::path::absolute(media_path)?;
-    if init == media
-        || (init.try_exists()? && media.try_exists()? && same_file::is_same_file(&init, &media)?)
-    {
-        return Err(MuxError::OutputPathConflict {
-            output: media,
-            input: init,
-        });
-    }
+    let (init, media) = split_paths(init_path.as_ref(), media_path.as_ref())?;
     let (init_pending, init_file) = output::stage(&init, source_paths)?;
     let (media_pending, media_file) = output::stage(&media, source_paths)?;
     let mut init_writer = BufWriter::new(init_file);
@@ -3181,6 +3188,72 @@ where
     output::complete(pending, result).await
 }
 
+/// Async counterpart of [`write_fragmented_mp4_mux_split_to_paths`].
+///
+/// Stages both outputs before publishing either. The final renames are independent,
+/// so a failure in the second rename can leave the new init file in place.
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "mux", feature = "async"))))]
+pub async fn write_fragmented_mp4_mux_split_to_paths_async<P, I, M>(
+    source_paths: &[P],
+    init_path: I,
+    media_path: M,
+    file_config: &MuxFileConfig,
+    track_configs: &[MuxTrackConfig],
+    single_sidx_reference: bool,
+    plan: &MuxPlan,
+) -> Result<(), MuxError>
+where
+    P: AsRef<Path>,
+    I: AsRef<Path>,
+    M: AsRef<Path>,
+{
+    let init = init_path.as_ref().to_owned();
+    let media = media_path.as_ref().to_owned();
+    let (init, media) = tokio::task::spawn_blocking(move || split_paths(&init, &media))
+        .await
+        .map_err(std::io::Error::other)??;
+    let paths = output::paths(source_paths);
+    let mut sources = Vec::with_capacity(paths.len());
+    for path in &paths {
+        sources.push(TokioFile::open(path).await?);
+    }
+    let (init_pending, init_file) = output::stage_async(&init, paths.clone()).await?;
+    let (media_pending, media_file) = match output::stage_async(&media, paths).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            drop(init_file);
+            init_pending.discard_async().await;
+            return Err(error);
+        }
+    };
+    let mut init_writer = tokio::io::BufWriter::new(init_file);
+    let mut media_writer = tokio::io::BufWriter::new(media_file);
+    let result = write_fragmented_mp4_mux_split_async(
+        &mut sources,
+        &mut init_writer,
+        &mut media_writer,
+        file_config,
+        track_configs,
+        single_sidx_reference,
+        plan,
+    )
+    .await;
+    drop((init_writer, media_writer));
+    if let Err(error) = result {
+        init_pending.discard_async().await;
+        media_pending.discard_async().await;
+        return Err(error);
+    }
+    tokio::task::spawn_blocking(move || {
+        init_pending.on_blocking_thread().finish()?;
+        media_pending.on_blocking_thread().finish()
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    Ok(())
+}
+
 /// Writes fragmented initialization bytes and media-fragment bytes to separate async writers.
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "mux", feature = "async"))))]
@@ -3276,6 +3349,7 @@ where
     R: Read + Seek,
     W: Write,
 {
+    let mut positions = vec![None; sources.len()];
     let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
         let staged = sample.planned_item().staged();
@@ -3286,7 +3360,13 @@ where
             });
         };
 
-        source.seek(SeekFrom::Start(staged.data_offset()))?;
+        let next = &mut positions[staged.source_index()];
+        if *next != Some(staged.data_offset()) {
+            source.seek(SeekFrom::Start(staged.data_offset()))?;
+        }
+        *next = staged
+            .data_offset()
+            .checked_add(u64::from(staged.data_size()));
         let mut limited = source.take(u64::from(staged.data_size()));
         let copied = io::copy(&mut limited, writer)?;
         if copied != u64::from(staged.data_size()) {
@@ -3391,6 +3471,7 @@ where
 {
     const MAX_COPY_CHUNK: u32 = 256 * 1024;
     let mut buffer = Vec::new();
+    let mut positions = vec![None; sources.len()];
     let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
         tokio::task::consume_budget().await;
@@ -3402,7 +3483,13 @@ where
             });
         };
 
-        source.seek(SeekFrom::Start(staged.data_offset())).await?;
+        let next = &mut positions[staged.source_index()];
+        if *next != Some(staged.data_offset()) {
+            source.seek(SeekFrom::Start(staged.data_offset())).await?;
+        }
+        *next = staged
+            .data_offset()
+            .checked_add(u64::from(staged.data_size()));
         let chunk_size = staged.data_size().min(MAX_COPY_CHUNK) as usize;
         if chunk_size > buffer.len() {
             buffer.resize(chunk_size.next_power_of_two(), 0);
@@ -3432,6 +3519,9 @@ where
     writer.flush().await?;
     Ok(())
 }
+
+#[cfg(feature = "async")]
+pub use copy_planned_payloads_async_progressive as copy_planned_payloads_progressive_async;
 
 /// Copies the payload bytes described by `plan` from staged non-seekable async `sources` into
 /// `writer`.
@@ -3503,9 +3593,8 @@ where
     for path in source_paths {
         sources.push(TokioFile::open(path).await?);
     }
-    let (pending, output) =
+    let (pending, mut writer) =
         output::stage_async(output_path.as_ref(), output::paths(source_paths)).await?;
-    let mut writer = output;
     let result = copy_planned_payloads_async(&mut sources, &mut writer, plan).await;
     drop(writer);
     output::complete(pending, result).await

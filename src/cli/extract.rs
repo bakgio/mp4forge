@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek, Write};
 
 use crate::FourCc;
 use crate::codec::CodecError;
-use crate::extract::{ExtractError, extract_boxes_bytes};
+use crate::extract::{ExtractError, copy_boxes_bytes_to};
 use crate::header::HeaderError;
 use crate::walk::{BoxPath, WalkControl, WalkError, walk_structure};
 
@@ -100,9 +100,7 @@ where
     R: Read + Seek,
     W: Write,
 {
-    for bytes in extract_boxes_bytes(reader, None, paths).map_err(map_extract_error)? {
-        writer.write_all(&bytes)?;
-    }
+    copy_boxes_bytes_to(reader, None, paths, writer).map_err(map_extract_error)?;
     Ok(())
 }
 

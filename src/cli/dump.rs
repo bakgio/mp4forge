@@ -1,5 +1,6 @@
 //! Tree-dump command support.
 
+use crate::report_text::{json_string, yaml_string};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
@@ -1307,6 +1308,9 @@ fn write_yaml_structured_report<W>(writer: &mut W, report: &StructuredDumpReport
 where
     W: Write,
 {
+    if report.boxes.is_empty() {
+        return writeln!(writer, "boxes: []");
+    }
     writeln!(writer, "boxes:")?;
     for entry in &report.boxes {
         write_yaml_structured_box(writer, entry, 0)?;
@@ -1600,6 +1604,9 @@ fn write_yaml_field_structured_report<W>(
 where
     W: Write,
 {
+    if report.boxes.is_empty() {
+        return writeln!(writer, "boxes: []");
+    }
     writeln!(writer, "boxes:")?;
     for entry in &report.boxes {
         write_yaml_field_structured_box(writer, entry, 0)?;
@@ -1774,36 +1781,6 @@ fn structured_field_value_kind_name(value: &FieldValue) -> &'static str {
         FieldValue::UnsignedArray(_) => "unsigned_array",
         FieldValue::SignedArray(_) => "signed_array",
         FieldValue::BooleanArray(_) => "boolean_array",
-    }
-}
-
-fn json_string(value: &str) -> String {
-    let mut escaped = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => escaped.push(ch),
-        }
-    }
-    escaped.push('"');
-    escaped
-}
-
-fn yaml_string(value: &str) -> String {
-    if !value.is_empty()
-        && value.trim() == value
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '/' | ' '))
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "''"))
     }
 }
 

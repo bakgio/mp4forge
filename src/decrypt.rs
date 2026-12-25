@@ -3540,6 +3540,7 @@ where
             |sample_bytes| Ok(sample_bytes.to_vec()),
         )
         .await?;
+        tokio::task::consume_budget().await;
         write_processed_movie_sample_async(output, &sample_edit.process, &encrypted).await?;
     }
     output.flush().await?;
@@ -5822,6 +5823,7 @@ where
                     }
                     .into());
                 }
+                tokio::task::consume_budget().await;
                 let encrypted = read_range_from_progressive_queue_async(
                     input,
                     &mut raw_queue,

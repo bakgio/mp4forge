@@ -55,6 +55,7 @@ use crate::boxes::iso14496_12::{Tfhd, Tkhd};
 use crate::extract::{ExtractError, extract_boxes_with_payload};
 use crate::fragment_time::PresentationEdit;
 use crate::header::{BoxInfo, HeaderError};
+use crate::pending_output::PendingOutput;
 use crate::probe::{
     AudioSignaling, DetailedProbeInfo, DetailedTrackInfo, FragmentedTrackWarningDiagnostics,
     MediaCharacteristicsProbeInfo, MediaCharacteristicsTrackInfo, ProbeError, TrackCodecDetails,
@@ -407,11 +408,16 @@ where
         return Ok(());
     }
 
-    input.seek(SeekFrom::Start(0))?;
-    divide_reader_with_options(
+    let plans = match warning_plans {
+        Some(plans) => plans,
+        None => validate_divide_track_plans(&mut input)?,
+    };
+    divide_resolved(
         &mut input,
         parsed.output_dir.ok_or(DivideError::UsageRequested)?,
-        output_options.clone(),
+        output_options,
+        &plans,
+        Some(parsed.input_path),
     )?;
 
     if let Some(warnings) = warning_lines.as_ref() {
@@ -1272,13 +1278,17 @@ fn parse_dash_session_profile(
     }
 }
 
-fn save_dash_session_state(path: &Path, state: &DashSessionState) -> Result<(), DivideError> {
+fn save_dash_session_state(
+    outputs: &mut DivideOutputs,
+    path: &Path,
+    state: &DashSessionState,
+) -> Result<(), DivideError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let mut file = File::create(path)?;
+    let mut file = outputs.create(path)?;
     if let Some(next_period_id) = state.next_period_id.as_deref() {
         writeln!(file, "next_period_id={next_period_id}")?;
     }
@@ -1424,7 +1434,10 @@ where
 }
 
 /// Splits a fragmented MP4 reader into per-track outputs under `output_dir` with additive
-/// manifest controls.
+/// manifest controls. Session settings are resolved before writing. Outputs are
+/// staged and published by individual renames, with the session state published last.
+/// A generic reader has no file identity. Callers must keep its source separate from
+/// the destination paths.
 pub fn divide_reader_with_options<R>(
     reader: &mut R,
     output_dir: &Path,
@@ -1433,15 +1446,83 @@ pub fn divide_reader_with_options<R>(
 where
     R: Read + Seek,
 {
+    let options = resolve_divide_output_options(output_options, false)?;
     let plans = validate_divide_track_plans(reader)?;
-    let mut tracks = build_track_outputs(&plans, output_dir, &output_options)?;
+    divide_resolved(reader, output_dir, options, &plans, None)
+}
 
+fn divide_resolved<R: Read + Seek>(
+    reader: &mut R,
+    output_dir: &Path,
+    options: DivideOutputOptions,
+    plans: &[ValidatedTrackPlan],
+    input: Option<&Path>,
+) -> Result<(), DivideError> {
+    let mut outputs = DivideOutputs::default();
+    outputs.inputs.extend(input.map(Path::to_owned));
+    outputs
+        .inputs
+        .extend(options.dash_session_load_path.iter().cloned());
+    let mut tracks = build_track_outputs(&mut outputs, plans, output_dir, &options)?;
     reader.seek(SeekFrom::Start(0))?;
     write_init_segments(reader, &mut tracks)?;
+    for track in tracks.values_mut() {
+        track.init_writer.flush()?;
+    }
     reader.seek(SeekFrom::Start(0))?;
-    segments::write(reader, &mut tracks)?;
-    write_output_manifests(output_dir, &tracks, output_options)?;
+    segments::write(reader, &mut tracks, &mut outputs)?;
+    write_output_manifests(&mut outputs, output_dir, &tracks, options)?;
+    drop(tracks);
+    for pending in outputs.pending {
+        pending.finish()?;
+    }
     Ok(())
+}
+
+#[derive(Default)]
+struct DivideOutputs {
+    inputs: Vec<PathBuf>,
+    destinations: crate::pending_output::OutputNames,
+    pending: Vec<PendingOutput>,
+}
+
+impl DivideOutputs {
+    fn create(&mut self, path: impl AsRef<Path>) -> Result<File, DivideError> {
+        let path = std::path::absolute(path)?;
+        if !self.destinations.insert(&path)? {
+            return Err(invalid_input(format!(
+                "duplicate divide output: {}",
+                path.display()
+            )));
+        }
+        let permissions = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.is_file() || meta.permissions().readonly() {
+                    return Err(invalid_input(format!(
+                        "expected writable file: {}",
+                        path.display()
+                    )));
+                }
+                for input in &self.inputs {
+                    if same_file::is_same_file(&path, input)? {
+                        return Err(invalid_input(format!(
+                            "divide output conflicts with input: {}",
+                            input.display()
+                        )));
+                    }
+                }
+                Some(meta.permissions())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let (pending, file) = PendingOutput::reserve(path)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        self.pending.push(pending);
+        Ok(file)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1861,6 +1942,7 @@ where
 }
 
 fn build_track_outputs(
+    outputs: &mut DivideOutputs,
     plans: &[ValidatedTrackPlan],
     output_dir: &Path,
     output_options: &DivideOutputOptions,
@@ -1880,7 +1962,7 @@ fn build_track_outputs(
         );
         let track_dir = output_dir.join(&relative_dir);
         fs::create_dir_all(&track_dir)?;
-        let init_writer = Writer::new(File::create(track_dir.join(INIT_FILE_NAME))?);
+        let init_writer = Writer::new(outputs.create(track_dir.join(INIT_FILE_NAME))?);
         let first_segment_index = output_options
             .dash_session_next_segment_indices
             .get(&plan.validation.track_id)
@@ -2323,21 +2405,30 @@ where
 }
 
 fn write_output_manifests(
+    outputs: &mut DivideOutputs,
     output_dir: &Path,
     tracks: &BTreeMap<u32, TrackOutput>,
     output_options: DivideOutputOptions,
 ) -> Result<(), DivideError> {
     let dash_outcome = match output_options.manifest_selection {
         DivideManifestSelection::Hls => {
-            write_hls_playlists(output_dir, tracks, &output_options)?;
+            write_hls_playlists(outputs, output_dir, tracks, &output_options)?;
             None
         }
-        DivideManifestSelection::Dash => {
-            Some(write_dash_manifest(output_dir, tracks, &output_options)?)
-        }
+        DivideManifestSelection::Dash => Some(write_dash_manifest(
+            outputs,
+            output_dir,
+            tracks,
+            &output_options,
+        )?),
         DivideManifestSelection::Both => {
-            write_hls_playlists(output_dir, tracks, &output_options)?;
-            Some(write_dash_manifest(output_dir, tracks, &output_options)?)
+            write_hls_playlists(outputs, output_dir, tracks, &output_options)?;
+            Some(write_dash_manifest(
+                outputs,
+                output_dir,
+                tracks,
+                &output_options,
+            )?)
         }
     };
     if let (Some(path), Some(outcome)) = (
@@ -2345,7 +2436,7 @@ fn write_output_manifests(
         dash_outcome.as_ref(),
     ) {
         let state = build_dash_session_state(&output_options, outcome, tracks);
-        save_dash_session_state(path, &state)?;
+        save_dash_session_state(outputs, path, &state)?;
     }
     Ok(())
 }
@@ -2399,6 +2490,7 @@ fn next_dash_period_id(current: Option<&str>) -> Option<String> {
 }
 
 fn write_hls_playlists(
+    outputs: &mut DivideOutputs,
     output_dir: &Path,
     tracks: &BTreeMap<u32, TrackOutput>,
     output_options: &DivideOutputOptions,
@@ -2417,7 +2509,7 @@ fn write_hls_playlists(
     let hls_program_date_time_base = output_options.hls_program_date_time.then(SystemTime::now);
 
     if video.is_some() || (output_options.hls_audio_only_master && !audio_tracks.is_empty()) {
-        let mut master = File::create(output_dir.join(hls_master_playlist_name))?;
+        let mut master = outputs.create(output_dir.join(hls_master_playlist_name))?;
         writeln!(master, "#EXTM3U")?;
         let multiple_audio_tracks = audio_tracks.len() > 1;
         let mut selected_languages = BTreeSet::new();
@@ -2546,7 +2638,7 @@ fn write_hls_playlists(
         .hls_playlist_type
         .unwrap_or(HlsPlaylistType::Vod);
     for track in tracks.values() {
-        let mut media = File::create(track.output_dir.join(hls_media_playlist_name))?;
+        let mut media = outputs.create(track.output_dir.join(hls_media_playlist_name))?;
         writeln!(media, "#EXTM3U")?;
         writeln!(media, "#EXT-X-VERSION:7")?;
         writeln!(media, "#EXT-X-TARGETDURATION:{}", track.target_duration())?;
@@ -2608,6 +2700,7 @@ fn write_hls_playlists(
 }
 
 fn write_dash_manifest(
+    outputs: &mut DivideOutputs,
     output_dir: &Path,
     tracks: &BTreeMap<u32, TrackOutput>,
     output_options: &DivideOutputOptions,
@@ -2651,7 +2744,7 @@ fn write_dash_manifest(
         .as_deref()
         .unwrap_or(auto_publish_time.as_str());
 
-    let mut manifest = File::create(output_dir.join(dash_manifest_name))?;
+    let mut manifest = outputs.create(output_dir.join(dash_manifest_name))?;
     writeln!(manifest, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
     let extensions = if tracks
         .values()

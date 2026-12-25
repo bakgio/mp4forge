@@ -240,11 +240,12 @@ struct Segment {
 impl Segment {
     fn emit<R: Read + Seek>(
         &self,
+        outputs: &mut DivideOutputs,
         reader: &mut R,
         track: &mut TrackOutput,
     ) -> Result<(), DivideError> {
         let index = track.next_segment_index;
-        let mut file = File::create(track.output_dir.join(segment_file_name(index)))?;
+        let mut file = outputs.create(track.output_dir.join(segment_file_name(index)))?;
         file.write_all(&self.metadata)?;
         for &(start, size) in &self.ranges {
             reader.seek(SeekFrom::Start(start))?;
@@ -550,12 +551,13 @@ pub(super) fn validate<R: Read + Seek>(
 pub(super) fn write<R: Read + Seek>(
     reader: &mut R,
     tracks: &mut BTreeMap<u32, TrackOutput>,
+    outputs: &mut DivideOutputs,
 ) -> Result<(), DivideError> {
     visit(reader, |reader, segment| {
         let track = tracks
             .get_mut(&segment.track)
             .ok_or(DivideError::UnknownTrack(segment.track))?;
-        segment.emit(reader, track)
+        segment.emit(outputs, reader, track)
     })?;
     for track in tracks.values_mut() {
         track.bandwidth = track.peak_bandwidth();

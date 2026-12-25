@@ -20,11 +20,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = []
 async = ["dep:tokio"]
 decrypt = ["dep:aes"]
-mux = ["dep:same-file"]
+mux = []
 serde = ["dep:serde"]
 
 [dependencies]
-same-file = { version = "1.0", optional = true }
+same-file = "1.0"
 aes = { version = "0.8", optional = true }
 miniz_oxide = "0.8"
 serde = { version = "1", features = ["derive"], optional = true }

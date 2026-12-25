@@ -373,7 +373,7 @@ fn parse_segment_tag(
                     "inline segment `logicalSize` does not match the decoded `dataHex` length",
                 ));
             }
-            SegmentedMuxSourceSegmentData::Bytes(bytes)
+            SegmentedMuxSourceSegmentData::Bytes(bytes.into())
         }
         "file_range" => {
             let source_offset = required_attr_u64(path, attrs, "sourceOffset")?;

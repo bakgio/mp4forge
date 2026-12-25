@@ -3,6 +3,33 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Resolve directory aliases even for outputs that do not exist yet.
+#[derive(Default)]
+pub(crate) struct OutputNames {
+    parents: std::collections::BTreeMap<PathBuf, PathBuf>,
+    keys: std::collections::BTreeSet<PathBuf>,
+}
+
+impl OutputNames {
+    pub(crate) fn insert(&mut self, absolute: &Path) -> io::Result<bool> {
+        let name = absolute
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing output name"))?;
+        let parent = absolute.parent().expect("file name has parent");
+        let dir = match self.parents.get(parent) {
+            Some(dir) => dir,
+            None => self
+                .parents
+                .entry(parent.to_owned())
+                .or_insert(fs::canonicalize(parent)?),
+        };
+        let key = dir.join(name);
+        #[cfg(windows)]
+        let key = PathBuf::from(key.to_string_lossy().to_lowercase());
+        Ok(self.keys.insert(key))
+    }
+}
+
 /// Stage in the destination directory so finalization is a single rename.
 pub(crate) struct PendingOutput {
     temp: PathBuf,
@@ -22,9 +49,8 @@ impl PendingOutput {
                 ));
             }
             Ok(_) => {
-                let resolved = fs::canonicalize(&destination)?;
                 for input in inputs {
-                    if fs::canonicalize(input)? == resolved {
+                    if same_file::is_same_file(input, &destination)? {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             "output conflicts with input",
@@ -38,7 +64,6 @@ impl PendingOutput {
         Self::reserve_with_mode(destination, true)
     }
 
-    #[cfg(feature = "mux")]
     pub(crate) fn reserve(destination: PathBuf) -> io::Result<(Self, File)> {
         Self::reserve_with_mode(destination, false)
     }

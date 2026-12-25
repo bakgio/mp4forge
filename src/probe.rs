@@ -2847,6 +2847,32 @@ fn read_bits_from_slice(data: &[u8], bit_offset: usize, width: usize) -> Option<
     Some(value)
 }
 
+fn invalid_nal() -> ProbeError {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid AVC NAL length or sample boundary",
+    )
+    .into()
+}
+
+fn avc_prefix_size(avc: &AvcDecoderConfigInfo) -> Result<u32, ProbeError> {
+    match avc.length_size {
+        1..=4 => Ok(u32::from(avc.length_size)),
+        _ => Err(invalid_nal()),
+    }
+}
+
+fn next_nal(header: &[u8], offset: u32, size: u32) -> Result<(u32, bool), ProbeError> {
+    let (&kind, prefix) = header.split_last().ok_or_else(invalid_nal)?;
+    let len = prefix.iter().fold(0u32, |n, &b| (n << 8) | u32::from(b));
+    let end = offset
+        .checked_add(prefix.len() as u32)
+        .and_then(|n| n.checked_add(len))
+        .filter(|&n| len != 0 && n <= size)
+        .ok_or_else(invalid_nal)?;
+    Ok((end, kind & 0x1f == 5))
+}
+
 /// Finds sample indices whose AVC payload contains an IDR NAL unit.
 pub fn find_idr_frames<R>(reader: &mut R, track: &TrackInfo) -> Result<Vec<usize>, ProbeError>
 where
@@ -2855,7 +2881,9 @@ where
     let Some(avc) = track.avc.as_ref() else {
         return Ok(Vec::new());
     };
-    let length_size = u32::from(avc.length_size);
+    let length_size = avc_prefix_size(avc)?;
+    let mut buffer = [0; 5];
+    let data = &mut buffer[..length_size as usize + 1];
 
     let mut sample_index = 0usize;
     let mut indices = Vec::new();
@@ -2866,27 +2894,27 @@ where
             let sample = &track.samples[sample_index];
             if sample.size != 0 {
                 let mut nal_offset = 0_u32;
-                while nal_offset.saturating_add(length_size).saturating_add(1) <= sample.size {
-                    reader.seek(SeekFrom::Start(data_offset + u64::from(nal_offset)))?;
-                    let mut data = vec![0_u8; length_size as usize + 1];
-                    reader.read_exact(&mut data)?;
-
-                    let mut nal_length = 0_u32;
-                    for byte in &data[..length_size as usize] {
-                        nal_length = (nal_length << 8) | u32::from(*byte);
+                while nal_offset < sample.size {
+                    if sample.size - nal_offset <= length_size {
+                        return Err(invalid_nal());
                     }
-                    if data[length_size as usize] & 0x1f == 5 {
+                    let position = data_offset
+                        .checked_add(u64::from(nal_offset))
+                        .ok_or_else(invalid_nal)?;
+                    reader.seek(SeekFrom::Start(position))?;
+                    reader.read_exact(data)?;
+                    let (end, idr) = next_nal(data, nal_offset, sample.size)?;
+                    if idr {
                         indices.push(sample_index);
                         break;
                     }
-
-                    nal_offset = nal_offset
-                        .saturating_add(length_size)
-                        .saturating_add(nal_length);
+                    nal_offset = end;
                 }
             }
 
-            data_offset = data_offset.saturating_add(u64::from(sample.size));
+            data_offset = data_offset
+                .checked_add(u64::from(sample.size))
+                .ok_or_else(invalid_nal)?;
             sample_index += 1;
         }
     }
@@ -2908,7 +2936,9 @@ where
     let Some(avc) = track.avc.as_ref() else {
         return Ok(Vec::new());
     };
-    let length_size = u32::from(avc.length_size);
+    let length_size = avc_prefix_size(avc)?;
+    let mut buffer = [0; 5];
+    let data = &mut buffer[..length_size as usize + 1];
 
     let mut sample_index = 0usize;
     let mut indices = Vec::new();
@@ -2919,29 +2949,27 @@ where
             let sample = &track.samples[sample_index];
             if sample.size != 0 {
                 let mut nal_offset = 0_u32;
-                while nal_offset.saturating_add(length_size).saturating_add(1) <= sample.size {
-                    reader
-                        .seek(SeekFrom::Start(data_offset + u64::from(nal_offset)))
-                        .await?;
-                    let mut data = vec![0_u8; length_size as usize + 1];
-                    reader.read_exact(&mut data).await?;
-
-                    let mut nal_length = 0_u32;
-                    for byte in &data[..length_size as usize] {
-                        nal_length = (nal_length << 8) | u32::from(*byte);
+                while nal_offset < sample.size {
+                    if sample.size - nal_offset <= length_size {
+                        return Err(invalid_nal());
                     }
-                    if data[length_size as usize] & 0x1f == 5 {
+                    let position = data_offset
+                        .checked_add(u64::from(nal_offset))
+                        .ok_or_else(invalid_nal)?;
+                    reader.seek(SeekFrom::Start(position)).await?;
+                    reader.read_exact(data).await?;
+                    let (end, idr) = next_nal(data, nal_offset, sample.size)?;
+                    if idr {
                         indices.push(sample_index);
                         break;
                     }
-
-                    nal_offset = nal_offset
-                        .saturating_add(length_size)
-                        .saturating_add(nal_length);
+                    nal_offset = end;
                 }
             }
 
-            data_offset = data_offset.saturating_add(u64::from(sample.size));
+            data_offset = data_offset
+                .checked_add(u64::from(sample.size))
+                .ok_or_else(invalid_nal)?;
             sample_index += 1;
         }
     }
@@ -3609,7 +3637,26 @@ where
     } else {
         Vec::new()
     };
-    let mut track = parse_trak_rich_details(boxes, options, &compact)?;
+    let large = options.expand_samples
+        && boxes.iter().any(|b| {
+            b.payload
+                .as_any()
+                .downcast_ref::<Stts>()
+                .is_some_and(|table| {
+                    table
+                        .entries
+                        .iter()
+                        .map(|entry| u64::from(entry.sample_count))
+                        .sum::<u64>()
+                        >= 4096
+                })
+        });
+    let mut track = if large {
+        crate::async_io::run_cpu_job(move || parse_trak_rich_details(boxes, options, &compact))
+            .await??
+    } else {
+        parse_trak_rich_details(boxes, options, &compact)?
+    };
     track.summary.summary.encrypted |= encrypted;
     if track.summary.sample_entry_type.is_none() {
         track.summary.sample_entry_type = if let Some(kind) = selected {
@@ -4264,6 +4311,23 @@ fn parse_trak_rich_details(
 
     if options.expand_samples {
         let stts = stts.ok_or(ProbeError::MissingRequiredBox("stts"))?;
+        let count = stts.entries.iter().try_fold(0usize, |n, entry| {
+            n.checked_add(entry.sample_count as usize)
+                .ok_or(ProbeError::NumericOverflow {
+                    field_name: "sample count",
+                })
+        })?;
+        if stsz.as_ref().is_some_and(|sizes| {
+            sizes.sample_count as usize != count
+                || (sizes.sample_size == 0 && sizes.entry_size.len() != count)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stsz and stts sample counts differ",
+            )
+            .into());
+        }
+        track.summary.samples.reserve(count.min(65_536));
         for entry in &stts.entries {
             for _ in 0..entry.sample_count {
                 track.summary.samples.push(SampleInfo {

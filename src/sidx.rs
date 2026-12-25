@@ -1128,6 +1128,7 @@ where
         bytes: rewritten.bytes,
     });
     relocation::apply(reader, &mut writer, edits, input_end)?;
+    writer.flush()?;
     Ok(rewritten.applied)
 }
 

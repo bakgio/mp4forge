@@ -188,7 +188,7 @@ fn parse_bmp_file_sync(
             path: path.to_path_buf(),
             segments: vec![SegmentedMuxSourceSegment {
                 logical_offset: 0,
-                data: SegmentedMuxSourceSegmentData::Bytes(transformed),
+                data: SegmentedMuxSourceSegmentData::Bytes(transformed.into()),
             }],
             total_size,
         },
@@ -345,7 +345,7 @@ async fn parse_bmp_file_async(
             path: path.to_path_buf(),
             segments: vec![SegmentedMuxSourceSegment {
                 logical_offset: 0,
-                data: SegmentedMuxSourceSegmentData::Bytes(transformed),
+                data: SegmentedMuxSourceSegmentData::Bytes(transformed.into()),
             }],
             total_size,
         },

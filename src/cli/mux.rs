@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -453,17 +453,6 @@ fn validate_mux_cli_request_shape(
         _ => {}
     }
 
-    if matches!(target, MuxCliTarget::Destination(_))
-        && matches!(request.output_layout(), MuxOutputLayout::Fragmented)
-        && is_existing_mp4_destination(output_path)
-    {
-        return Err(MuxError::InvalidDestinationMode {
-            mode: request.destination_mode().label(),
-            message: "the current destination-path mux mode only supports flat output; use `--out PATH` for create-new fragmented output".to_string(),
-        }
-        .into());
-    }
-
     let video_count = request
         .tracks()
         .iter()
@@ -514,17 +503,6 @@ fn absolute_cli_path(path: &Path) -> Result<PathBuf, MuxCliError> {
         .map_err(MuxError::from)
         .map_err(MuxCliError::from)?
         .join(path))
-}
-
-fn is_existing_mp4_destination(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut prefix = [0_u8; 16];
-    let Ok(read) = file.read(&mut prefix) else {
-        return false;
-    };
-    read >= 8 && &prefix[4..8] == b"ftyp"
 }
 
 impl MuxCliTarget {

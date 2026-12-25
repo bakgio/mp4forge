@@ -272,7 +272,7 @@ impl H265StageState {
             ))?;
         self.segments.push(SegmentedMuxSourceSegment {
             logical_offset: self.logical_size,
-            data: SegmentedMuxSourceSegmentData::Bytes(bytes),
+            data: SegmentedMuxSourceSegmentData::Bytes(bytes.into()),
         });
         self.current_sample_size = self
             .current_sample_size

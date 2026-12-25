@@ -179,7 +179,7 @@ fn parse_latm_stream_sync(
             .map_err(|_| MuxError::LayoutOverflow("LATM payload size"))?;
         transformed_segments.push(SegmentedMuxSourceSegment {
             logical_offset,
-            data: SegmentedMuxSourceSegmentData::Bytes(parsed.payload),
+            data: SegmentedMuxSourceSegmentData::Bytes(parsed.payload.into()),
         });
         samples.push(StagedSample {
             data_offset: logical_offset,
@@ -237,7 +237,7 @@ fn parse_latm_segmented_stream_sync(
             .map_err(|_| MuxError::LayoutOverflow("LATM payload size"))?;
         transformed_segments.push(SegmentedMuxSourceSegment {
             logical_offset,
-            data: SegmentedMuxSourceSegmentData::Bytes(parsed.payload),
+            data: SegmentedMuxSourceSegmentData::Bytes(parsed.payload.into()),
         });
         samples.push(StagedSample {
             data_offset: logical_offset,
@@ -295,7 +295,7 @@ async fn parse_latm_stream_async(
             .map_err(|_| MuxError::LayoutOverflow("LATM payload size"))?;
         transformed_segments.push(SegmentedMuxSourceSegment {
             logical_offset,
-            data: SegmentedMuxSourceSegmentData::Bytes(parsed.payload),
+            data: SegmentedMuxSourceSegmentData::Bytes(parsed.payload.into()),
         });
         samples.push(StagedSample {
             data_offset: logical_offset,
@@ -355,7 +355,7 @@ async fn parse_latm_segmented_stream_async(
             .map_err(|_| MuxError::LayoutOverflow("LATM payload size"))?;
         transformed_segments.push(SegmentedMuxSourceSegment {
             logical_offset,
-            data: SegmentedMuxSourceSegmentData::Bytes(parsed.payload),
+            data: SegmentedMuxSourceSegmentData::Bytes(parsed.payload.into()),
         });
         samples.push(StagedSample {
             data_offset: logical_offset,

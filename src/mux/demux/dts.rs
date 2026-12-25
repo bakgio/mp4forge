@@ -517,7 +517,7 @@ fn parse_transformed_dts_stream_sync(
             path: path.to_path_buf(),
             segments: vec![SegmentedMuxSourceSegment {
                 logical_offset: 0,
-                data: SegmentedMuxSourceSegmentData::Bytes(wrapped_input),
+                data: SegmentedMuxSourceSegmentData::Bytes(wrapped_input.into()),
             }],
             total_size,
         };
@@ -539,7 +539,7 @@ fn parse_transformed_dts_stream_sync(
         path: path.to_path_buf(),
         segments: vec![SegmentedMuxSourceSegment {
             logical_offset: 0,
-            data: SegmentedMuxSourceSegmentData::Bytes(staged_bytes),
+            data: SegmentedMuxSourceSegmentData::Bytes(staged_bytes.into()),
         }],
         total_size,
     };
@@ -588,7 +588,7 @@ async fn parse_transformed_dts_stream_async(
             path: path.to_path_buf(),
             segments: vec![SegmentedMuxSourceSegment {
                 logical_offset: 0,
-                data: SegmentedMuxSourceSegmentData::Bytes(wrapped_input),
+                data: SegmentedMuxSourceSegmentData::Bytes(wrapped_input.into()),
             }],
             total_size,
         };
@@ -610,7 +610,7 @@ async fn parse_transformed_dts_stream_async(
         path: path.to_path_buf(),
         segments: vec![SegmentedMuxSourceSegment {
             logical_offset: 0,
-            data: SegmentedMuxSourceSegmentData::Bytes(staged_bytes),
+            data: SegmentedMuxSourceSegmentData::Bytes(staged_bytes.into()),
         }],
         total_size,
     };

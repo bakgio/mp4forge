@@ -59,6 +59,7 @@ mod pending_output;
 pub mod probe;
 #[cfg(any(feature = "decrypt", feature = "mux"))]
 pub(crate) mod queue;
+mod report_text;
 /// Path-based typed payload rewrite helpers built on the writer layer.
 pub mod rewrite;
 mod sample_size;

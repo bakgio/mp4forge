@@ -172,7 +172,7 @@ pub(in crate::mux) async fn scan_transport_av1_segmented_async(
             .map_err(|_| MuxError::LayoutOverflow("transport-stream AV1 normalized sample"))?;
         transformed_segments.push(SegmentedMuxSourceSegment {
             logical_offset: logical_size,
-            data: SegmentedMuxSourceSegmentData::Bytes(normalized),
+            data: SegmentedMuxSourceSegmentData::Bytes(normalized.into()),
         });
         samples.push(StagedSample {
             data_offset: logical_size,
@@ -937,7 +937,7 @@ where
             .map_err(|_| MuxError::LayoutOverflow("transport-stream AV1 normalized sample"))?;
         transformed_segments.push(SegmentedMuxSourceSegment {
             logical_offset: logical_size,
-            data: SegmentedMuxSourceSegmentData::Bytes(normalized),
+            data: SegmentedMuxSourceSegmentData::Bytes(normalized.into()),
         });
         samples.push(StagedSample {
             data_offset: logical_size,
@@ -1490,7 +1490,7 @@ fn append_segmented_av1_bytes(
             .ok_or(MuxError::LayoutOverflow("AV1 segmented sample size"))?;
         segments.push(SegmentedMuxSourceSegment {
             logical_offset: *logical_size,
-            data: SegmentedMuxSourceSegmentData::Bytes(prefix),
+            data: SegmentedMuxSourceSegmentData::Bytes(prefix.into()),
         });
         *logical_size = logical_size
             .checked_add(prefix_len)

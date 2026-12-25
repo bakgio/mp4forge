@@ -256,6 +256,25 @@ pub(crate) struct PathMatch {
     pub(crate) exact_match: bool,
 }
 
+// A walk uses the initial file length for both root clamping and payload
+// validation. Checking every box must not require a round trip to EOF.
+#[derive(Clone, Copy)]
+struct WalkBounds {
+    stream_len: u64,
+    is_root: bool,
+}
+
+impl WalkBounds {
+    fn end(self, info: &BoxInfo) -> Result<u64, WalkError> {
+        let end = checked_box_end(info)?;
+        Ok(if self.is_root {
+            end.min(self.stream_len)
+        } else {
+            end
+        })
+    }
+}
+
 /// Visitor view of one box during a depth-first structure walk.
 pub struct WalkHandle<'a, R> {
     reader: &'a mut R,
@@ -264,6 +283,7 @@ pub struct WalkHandle<'a, R> {
     path: BoxPath,
     descendant_lookup_context: BoxLookupContext,
     children_layout: Option<ChildrenLayout>,
+    stream_len: u64,
 }
 
 /// Boxed future type used by closure-based async walk visitors.
@@ -282,6 +302,7 @@ pub struct AsyncWalkHandle<'a, R> {
     path: BoxPath,
     descendant_lookup_context: BoxLookupContext,
     children_layout: Option<ChildrenLayout>,
+    stream_len: u64,
 }
 
 /// Async visitor interface for the Tokio-based structure walker.
@@ -367,7 +388,7 @@ where
         &mut self,
         iv_size: Option<u8>,
     ) -> Result<(Box<dyn DynCodecBox>, u64), WalkError> {
-        validate_box_fits_stream(self.reader, &self.info)?;
+        validate_box_end_within_stream(&self.info, self.stream_len)?;
         self.info.seek_to_payload(self.reader)?;
         let payload_size = self.info.payload_size()?;
         let (boxed, read): (Box<dyn DynCodecBox>, u64) =
@@ -403,7 +424,7 @@ where
     where
         W: Write,
     {
-        validate_box_fits_stream(self.reader, &self.info)?;
+        validate_box_end_within_stream(&self.info, self.stream_len)?;
         self.info.seek_to_payload(self.reader)?;
         let payload_size = self.info.payload_size()?;
         let mut limited = (&mut *self.reader).take(payload_size);
@@ -452,7 +473,7 @@ where
 
     /// Decodes the current payload into a descriptor-backed runtime box value.
     pub async fn read_payload_async(&mut self) -> Result<(Box<dyn DynCodecBox>, u64), WalkError> {
-        validate_box_fits_stream_async(self.reader, &self.info).await?;
+        validate_box_end_within_stream(&self.info, self.stream_len)?;
         self.info.seek_to_payload_async(self.reader).await?;
         let payload_size = self.info.payload_size()?;
         let (boxed, read) = unmarshal_any_with_context_async(
@@ -482,7 +503,7 @@ where
     where
         W: AsyncWrite + Unpin,
     {
-        validate_box_fits_stream_async(self.reader, &self.info).await?;
+        validate_box_end_within_stream(&self.info, self.stream_len)?;
         self.info.seek_to_payload_async(self.reader).await?;
         let payload_size = self.info.payload_size()?;
         let mut limited = (&mut *self.reader).take(payload_size);
@@ -525,13 +546,17 @@ where
     R: Read + Seek,
     F: for<'a> FnMut(&mut WalkHandle<'a, R>) -> Result<WalkControl, WalkError>,
 {
+    let stream_len = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
     walk_sequence(
         reader,
         registry,
         &mut visitor,
-        0,
-        true,
+        stream_len,
+        WalkBounds {
+            stream_len,
+            is_root: true,
+        },
         &BoxPath::default(),
         BoxLookupContext::new(),
     )
@@ -562,6 +587,7 @@ where
     R: Read + Seek,
     F: for<'a> FnMut(&mut WalkHandle<'a, R>) -> Result<WalkControl, WalkError>,
 {
+    let stream_len = reader.seek(SeekFrom::End(0))?;
     let mut parent = *parent;
     walk_box(
         reader,
@@ -569,7 +595,10 @@ where
         &mut visitor,
         &mut parent,
         &BoxPath::default(),
-        false,
+        WalkBounds {
+            stream_len,
+            is_root: false,
+        },
     )
 }
 
@@ -599,13 +628,17 @@ where
     R: AsyncReadSeek,
     V: AsyncWalkVisitor<R> + Send,
 {
+    let stream_len = reader.seek(SeekFrom::End(0)).await?;
     reader.seek(SeekFrom::Start(0)).await?;
     walk_sequence_async(
         reader,
         registry,
         &mut visitor,
-        0,
-        true,
+        stream_len,
+        WalkBounds {
+            stream_len,
+            is_root: true,
+        },
         &BoxPath::default(),
         BoxLookupContext::new(),
     )
@@ -643,6 +676,7 @@ where
     R: AsyncReadSeek,
     V: AsyncWalkVisitor<R> + Send,
 {
+    let stream_len = reader.seek(SeekFrom::End(0)).await?;
     let mut parent = *parent;
     walk_box_async(
         reader,
@@ -650,7 +684,10 @@ where
         &mut visitor,
         &mut parent,
         &BoxPath::default(),
-        false,
+        WalkBounds {
+            stream_len,
+            is_root: false,
+        },
     )
     .await
 }
@@ -660,7 +697,7 @@ fn walk_sequence<R, F>(
     registry: &BoxRegistry,
     visitor: &mut F,
     mut remaining_size: u64,
-    is_root: bool,
+    bounds: WalkBounds,
     path: &BoxPath,
     mut sibling_lookup_context: BoxLookupContext,
 ) -> Result<(), WalkError>
@@ -668,19 +705,16 @@ where
     R: Read + Seek,
     F: for<'a> FnMut(&mut WalkHandle<'a, R>) -> Result<WalkControl, WalkError>,
 {
+    let is_root = bounds.is_root;
     loop {
         if !is_root && remaining_size < SMALL_HEADER_SIZE {
             break;
         }
 
-        let start = reader.stream_position()?;
-        let mut info = match BoxInfo::read(reader) {
-            Ok(info) => info,
-            Err(HeaderError::Io(error)) if is_root && clean_root_eof(reader, start, &error)? => {
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
-        };
+        if is_root && remaining_size == 0 {
+            break;
+        }
+        let mut info = BoxInfo::read(reader)?;
 
         if !is_root && info.size() > remaining_size {
             return Err(WalkError::TooLargeBoxSize {
@@ -689,12 +723,10 @@ where
                 available_size: remaining_size,
             });
         }
-        if !is_root {
-            remaining_size -= info.size();
-        }
+        remaining_size = remaining_size.saturating_sub(info.size());
 
         info.set_lookup_context(sibling_lookup_context);
-        walk_box(reader, registry, visitor, &mut info, path, is_root)?;
+        walk_box(reader, registry, visitor, &mut info, path, bounds)?;
 
         if info.lookup_context().is_quicktime_compatible() {
             sibling_lookup_context = sibling_lookup_context.with_quicktime_compatible(true);
@@ -718,7 +750,7 @@ fn walk_box<R, F>(
     visitor: &mut F,
     info: &mut BoxInfo,
     path: &BoxPath,
-    is_root: bool,
+    bounds: WalkBounds,
 ) -> Result<(), WalkError>
 where
     R: Read + Seek,
@@ -735,6 +767,7 @@ where
         path,
         descendant_lookup_context,
         children_layout: None,
+        stream_len: bounds.stream_len,
     };
 
     let control = visitor(&mut handle)?;
@@ -748,13 +781,18 @@ where
             handle.registry,
             visitor,
             children_layout.size,
-            false,
+            WalkBounds {
+                is_root: false,
+                ..bounds
+            },
             &handle.path,
             handle.descendant_lookup_context,
         )?;
     }
 
-    seek_to_box_end(handle.reader, &handle.info, is_root)?;
+    handle
+        .reader
+        .seek(SeekFrom::Start(bounds.end(&handle.info)?))?;
     Ok(())
 }
 
@@ -764,7 +802,7 @@ async fn walk_sequence_async<R, V>(
     registry: &BoxRegistry,
     visitor: &mut V,
     mut remaining_size: u64,
-    is_root: bool,
+    bounds: WalkBounds,
     path: &BoxPath,
     mut sibling_lookup_context: BoxLookupContext,
 ) -> Result<(), WalkError>
@@ -772,21 +810,16 @@ where
     R: AsyncReadSeek,
     V: AsyncWalkVisitor<R> + Send,
 {
+    let is_root = bounds.is_root;
     loop {
         if !is_root && remaining_size < SMALL_HEADER_SIZE {
             break;
         }
 
-        let start = reader.stream_position().await?;
-        let mut info = match BoxInfo::read_async(reader).await {
-            Ok(info) => info,
-            Err(HeaderError::Io(error))
-                if is_root && clean_root_eof_async(reader, start, &error).await? =>
-            {
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
-        };
+        if is_root && remaining_size == 0 {
+            break;
+        }
+        let mut info = BoxInfo::read_async(reader).await?;
 
         if !is_root && info.size() > remaining_size {
             return Err(WalkError::TooLargeBoxSize {
@@ -795,12 +828,10 @@ where
                 available_size: remaining_size,
             });
         }
-        if !is_root {
-            remaining_size -= info.size();
-        }
+        remaining_size = remaining_size.saturating_sub(info.size());
 
         info.set_lookup_context(sibling_lookup_context);
-        walk_box_async(reader, registry, visitor, &mut info, path, is_root).await?;
+        walk_box_async(reader, registry, visitor, &mut info, path, bounds).await?;
 
         if info.lookup_context().is_quicktime_compatible() {
             sibling_lookup_context = sibling_lookup_context.with_quicktime_compatible(true);
@@ -825,7 +856,7 @@ async fn walk_box_async<R, V>(
     visitor: &mut V,
     info: &mut BoxInfo,
     path: &BoxPath,
-    is_root: bool,
+    bounds: WalkBounds,
 ) -> Result<(), WalkError>
 where
     R: AsyncReadSeek,
@@ -842,6 +873,7 @@ where
         path,
         descendant_lookup_context,
         children_layout: None,
+        stream_len: bounds.stream_len,
     };
 
     let control = {
@@ -861,7 +893,10 @@ where
             handle.registry,
             visitor,
             children_layout.size,
-            false,
+            WalkBounds {
+                is_root: false,
+                ..bounds
+            },
             &path,
             descendant_lookup_context,
         ))
@@ -869,7 +904,10 @@ where
     }
 
     let info = handle.info;
-    seek_to_box_end_async(handle.reader, &info, is_root).await?;
+    handle
+        .reader
+        .seek(SeekFrom::Start(bounds.end(&info)?))
+        .await?;
     Ok(())
 }
 
@@ -1064,28 +1102,6 @@ where
     Ok(decoded)
 }
 
-fn clean_root_eof<R>(reader: &mut R, start: u64, error: &io::Error) -> Result<bool, io::Error>
-where
-    R: Seek,
-{
-    if error.kind() != io::ErrorKind::UnexpectedEof {
-        return Ok(false);
-    }
-
-    let end = reader.seek(SeekFrom::End(0))?;
-    Ok(start >= end)
-}
-
-fn validate_box_fits_stream<R>(reader: &mut R, info: &BoxInfo) -> Result<(), WalkError>
-where
-    R: Seek,
-{
-    let position = reader.stream_position()?;
-    let stream_len = reader.seek(SeekFrom::End(0))?;
-    reader.seek(SeekFrom::Start(position))?;
-    validate_box_end_within_stream(info, stream_len)
-}
-
 fn validate_box_end_within_stream(info: &BoxInfo, stream_len: u64) -> Result<(), WalkError> {
     let end = checked_box_end(info)?;
     if end > stream_len {
@@ -1098,78 +1114,6 @@ fn checked_box_end(info: &BoxInfo) -> Result<u64, WalkError> {
     info.offset()
         .checked_add(info.size())
         .ok_or(WalkError::UnexpectedEof)
-}
-
-fn seek_to_box_end<R>(
-    reader: &mut R,
-    info: &BoxInfo,
-    clamp_to_stream_end: bool,
-) -> Result<u64, WalkError>
-where
-    R: Seek,
-{
-    let end = checked_box_end(info)?;
-    let target = if clamp_to_stream_end {
-        let position = reader.stream_position()?;
-        let stream_len = reader.seek(SeekFrom::End(0))?;
-        reader.seek(SeekFrom::Start(position))?;
-        end.min(stream_len)
-    } else {
-        end
-    };
-    reader.seek(SeekFrom::Start(target)).map_err(WalkError::Io)
-}
-
-#[cfg(feature = "async")]
-async fn clean_root_eof_async<R>(
-    reader: &mut R,
-    start: u64,
-    error: &io::Error,
-) -> Result<bool, io::Error>
-where
-    R: AsyncReadSeek,
-{
-    if error.kind() != io::ErrorKind::UnexpectedEof {
-        return Ok(false);
-    }
-
-    let end = reader.seek(SeekFrom::End(0)).await?;
-    Ok(start >= end)
-}
-
-#[cfg(feature = "async")]
-async fn validate_box_fits_stream_async<R>(reader: &mut R, info: &BoxInfo) -> Result<(), WalkError>
-where
-    R: AsyncReadSeek,
-{
-    let position = reader.stream_position().await?;
-    let stream_len = reader.seek(SeekFrom::End(0)).await?;
-    reader.seek(SeekFrom::Start(position)).await?;
-    validate_box_end_within_stream(info, stream_len)
-}
-
-#[cfg(feature = "async")]
-async fn seek_to_box_end_async<R>(
-    reader: &mut R,
-    info: &BoxInfo,
-    clamp_to_stream_end: bool,
-) -> Result<u64, WalkError>
-where
-    R: AsyncReadSeek,
-{
-    let end = checked_box_end(info)?;
-    let target = if clamp_to_stream_end {
-        let position = reader.stream_position().await?;
-        let stream_len = reader.seek(SeekFrom::End(0)).await?;
-        reader.seek(SeekFrom::Start(position)).await?;
-        end.min(stream_len)
-    } else {
-        end
-    };
-    reader
-        .seek(SeekFrom::Start(target))
-        .await
-        .map_err(WalkError::Io)
 }
 
 /// Errors raised while walking a box tree.

@@ -115,8 +115,8 @@ fn build_sidx_reference_tracks_delayed_first_sap_after_trim() {
         metadata_bytes: Vec::new(),
         moof_bytes: Vec::new(),
         mdat_header: Vec::new(),
-        samples: samples.clone(),
-        sidx_samples: samples,
+        sidx_samples: 0..samples.len(),
+        samples,
     };
 
     let built =
@@ -153,7 +153,7 @@ fn segment_indexes_use_reference_track_ticks_and_clip_every_segment() {
                 moof_bytes: Vec::new(),
                 mdat_header: Vec::new(),
                 samples: vec![sample],
-                sidx_samples: vec![sample],
+                sidx_samples: 0..1,
             }
         })
         .collect();

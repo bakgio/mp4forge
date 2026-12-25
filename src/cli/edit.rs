@@ -78,6 +78,7 @@ where
     if options.is_noop() {
         let mut writer = writer;
         io::copy(reader, &mut writer)?;
+        writer.flush()?;
         return Ok(());
     }
 
@@ -448,8 +449,9 @@ fn edit_selected<R: Read + Seek, W: Write>(
             }
         }
     }
-    relocation::apply(reader, &mut writer, edits, end)
-        .map_err(|error| io::Error::other(error).into())
+    relocation::apply(reader, &mut writer, edits, end).map_err(io::Error::other)?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// Errors raised while parsing edit arguments or rewriting files.

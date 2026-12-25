@@ -44,6 +44,11 @@ impl<R: Read> BitReader<R> {
         let bit_offset = (byte_len * 8) - width;
         let mut data = vec![0_u8; byte_len];
 
+        if self.is_aligned() && width.is_multiple_of(8) {
+            self.inner.read_exact(&mut data)?;
+            return Ok(data);
+        }
+
         for index in 0..width {
             if self.read_bit()? {
                 let bit_index = bit_offset + index;
@@ -56,17 +61,26 @@ impl<R: Read> BitReader<R> {
         Ok(data)
     }
 
+    pub(crate) fn read_unsigned(&mut self, width: u32) -> io::Result<u64> {
+        debug_assert!(width <= 64);
+        if self.is_aligned() && width.is_multiple_of(8) {
+            let mut bytes = [0; 8];
+            self.inner
+                .read_exact(&mut bytes[8 - width as usize / 8..])?;
+            return Ok(u64::from_be_bytes(bytes));
+        }
+        let mut value = 0;
+        for _ in 0..width {
+            value = (value << 1) | u64::from(self.read_bit()?);
+        }
+        Ok(value)
+    }
+
     /// Reads a single bit from the stream.
     pub fn read_bit(&mut self) -> io::Result<bool> {
         if self.remaining_bits == 0 {
             let mut buf = [0_u8; 1];
-            let read = self.inner.read(&mut buf)?;
-            if read == 0 {
-                return Err(io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "failed to fill whole buffer",
-                ));
-            }
+            self.inner.read_exact(&mut buf)?;
             self.octet = buf[0];
             self.remaining_bits = 8;
         }
@@ -132,6 +146,11 @@ impl<R: AsyncRead + Unpin> AsyncBitReader<R> {
         let bit_offset = (byte_len * 8) - width;
         let mut data = vec![0_u8; byte_len];
 
+        if self.is_aligned() && width.is_multiple_of(8) {
+            self.inner.read_exact(&mut data).await?;
+            return Ok(data);
+        }
+
         for index in 0..width {
             if self.read_bit().await? {
                 let bit_index = bit_offset + index;
@@ -142,6 +161,22 @@ impl<R: AsyncRead + Unpin> AsyncBitReader<R> {
         }
 
         Ok(data)
+    }
+
+    pub(crate) async fn read_unsigned(&mut self, width: u32) -> io::Result<u64> {
+        debug_assert!(width <= 64);
+        if self.is_aligned() && width.is_multiple_of(8) {
+            let mut bytes = [0; 8];
+            self.inner
+                .read_exact(&mut bytes[8 - width as usize / 8..])
+                .await?;
+            return Ok(u64::from_be_bytes(bytes));
+        }
+        let mut value = 0;
+        for _ in 0..width {
+            value = (value << 1) | u64::from(self.read_bit().await?);
+        }
+        Ok(value)
     }
 
     /// Reads a single bit from the stream.
@@ -232,6 +267,10 @@ impl<W: Write> BitWriter<W> {
             ));
         }
 
+        if self.is_aligned() && width.is_multiple_of(8) {
+            return self.inner.write_all(&data[data.len() - width / 8..]);
+        }
+
         for index in (total_bits - width)..total_bits {
             let byte_index = index / 8;
             let within_byte = 7 - (index % 8);
@@ -243,17 +282,16 @@ impl<W: Write> BitWriter<W> {
 
     /// Writes a single bit to the stream.
     pub fn write_bit(&mut self, bit: bool) -> io::Result<()> {
-        if bit {
-            self.octet |= 1 << (7 - self.written_bits);
-        }
-        self.written_bits += 1;
-
-        if self.written_bits == 8 {
-            self.inner.write_all(&[self.octet])?;
+        // A failed or cancelled write leaves the previous seven bits retryable.
+        let octet = self.octet | (u8::from(bit) << (7 - self.written_bits));
+        if self.written_bits == 7 {
+            self.inner.write_all(&[octet])?;
             self.octet = 0;
             self.written_bits = 0;
+        } else {
+            self.octet = octet;
+            self.written_bits += 1;
         }
-
         Ok(())
     }
 }
@@ -310,6 +348,10 @@ impl<W: AsyncWrite + Unpin> AsyncBitWriter<W> {
             ));
         }
 
+        if self.is_aligned() && width.is_multiple_of(8) {
+            return self.inner.write_all(&data[data.len() - width / 8..]).await;
+        }
+
         for index in (total_bits - width)..total_bits {
             let byte_index = index / 8;
             let within_byte = 7 - (index % 8);
@@ -322,17 +364,16 @@ impl<W: AsyncWrite + Unpin> AsyncBitWriter<W> {
 
     /// Writes a single bit to the stream.
     pub async fn write_bit(&mut self, bit: bool) -> io::Result<()> {
-        if bit {
-            self.octet |= 1 << (7 - self.written_bits);
-        }
-        self.written_bits += 1;
-
-        if self.written_bits == 8 {
-            self.inner.write_all(&[self.octet]).await?;
+        // A failed or cancelled write leaves the previous seven bits retryable.
+        let octet = self.octet | (u8::from(bit) << (7 - self.written_bits));
+        if self.written_bits == 7 {
+            self.inner.write_all(&[octet]).await?;
             self.octet = 0;
             self.written_bits = 0;
+        } else {
+            self.octet = octet;
+            self.written_bits += 1;
         }
-
         Ok(())
     }
 

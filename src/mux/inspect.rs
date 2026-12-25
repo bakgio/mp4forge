@@ -5,6 +5,7 @@
 //! real mux task uses, so successful reports describe the same staged sources, track metadata, and
 //! sample timing that the retained flat mux surface would consume.
 
+use crate::report_text::json_string;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -3144,29 +3145,8 @@ where
     writeln!(writer, "</nhnt>")
 }
 
-fn json_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => {
-                use std::fmt::Write as _;
-                let _ = write!(escaped, "\\u{:04X}", ch as u32);
-            }
-            ch => escaped.push(ch),
-        }
-    }
-    escaped.push('"');
-    escaped
-}
-
 fn yaml_string(value: &str) -> String {
-    if value.is_empty()
+    if crate::report_text::reserved_yaml_string(value)
         || value.starts_with(|ch: char| {
             ch.is_whitespace() || matches!(ch, '-' | '?' | ':' | '[' | ']' | '{' | '}' | ',')
         })
@@ -3175,20 +3155,7 @@ fn yaml_string(value: &str) -> String {
             ch.is_control() || matches!(ch, ':' | '#' | '"' | '\'' | '\n' | '\r' | '\t')
         })
     {
-        let mut escaped = String::with_capacity(value.len() + 2);
-        escaped.push('"');
-        for ch in value.chars() {
-            match ch {
-                '"' => escaped.push_str("\\\""),
-                '\\' => escaped.push_str("\\\\"),
-                '\n' => escaped.push_str("\\n"),
-                '\r' => escaped.push_str("\\r"),
-                '\t' => escaped.push_str("\\t"),
-                ch => escaped.push(ch),
-            }
-        }
-        escaped.push('"');
-        escaped
+        json_string(value)
     } else {
         value.to_string()
     }

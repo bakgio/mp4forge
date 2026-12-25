@@ -33,17 +33,18 @@ async fn run() -> Result<(), ExampleError> {
         .into());
     }
 
-    let mut handles = Vec::new();
-    for input_path in input_paths {
-        handles.push(tokio::spawn(async move { probe_file(input_path).await }));
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut paths = input_paths.into_iter();
+    loop {
+        while tasks.len() < 8 {
+            let Some(path) = paths.next() else { break };
+            tasks.spawn(probe_file(path));
+        }
+        let Some(result) = tasks.join_next().await else {
+            break;
+        };
+        result.map_err(io::Error::other)??;
     }
-
-    for handle in handles {
-        handle
-            .await
-            .map_err(|error| io::Error::other(format!("probe task failed: {error}")))??;
-    }
-
     Ok(())
 }
 
