@@ -10,7 +10,7 @@ use crate::probe::{
     DetailedTrackInfo, ProbeError, ProbeOptions, TrackCodec, TrackCodecDetails, TrackCodecFamily,
     TrackMediaCharacteristics, bitrate_from_totals, find_idr_frames, max_sample_bitrate,
     normalized_codec_family_name, probe_codec_detailed_with_options, probe_detailed_with_options,
-    probe_media_with_audio_config,
+    probe_media_with_config,
 };
 
 /// Structured output format supported by the probe command.
@@ -696,8 +696,8 @@ fn build_media_report<R: Read + Seek>(
     options: ProbeReportOptions,
     measurements: &mut BTreeMap<u32, TrackMeasurements>,
 ) -> Result<MediaCharacteristicsProbeReport, ProbeCliError> {
-    let mut audio = BTreeMap::new();
-    let summary = probe_media_with_audio_config(reader, options.probe, &mut audio)?;
+    let mut configs = BTreeMap::new();
+    let summary = probe_media_with_config(reader, options.probe, &mut configs)?;
 
     let mut report = MediaCharacteristicsProbeReport {
         major_brand: summary.major_brand.to_string(),
@@ -723,7 +723,7 @@ fn build_media_report<R: Read + Seek>(
         } else {
             None
         };
-        let rate = audio.get(&basic.track_id).and_then(|cfg| cfg.sample_rate);
+        let rate = configs.get(&basic.track_id).and_then(|cfg| cfg.sample_rate);
         if duration.is_some() || rate.is_some() {
             measurements.insert(basic.track_id, TrackMeasurements { duration, rate });
         }

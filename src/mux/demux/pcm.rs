@@ -62,7 +62,7 @@ pub(in crate::mux) enum PcmContainerKind {
 }
 
 #[derive(Clone, Copy)]
-enum CompandedPcmKind {
+pub(in crate::mux) enum CompandedPcmKind {
     Alaw,
     Ulaw,
 }
@@ -126,9 +126,8 @@ fn parse_pcm_stream_sync(
     if &header[..4] == RIFF && &header[8..12] == WAVE {
         validate_riff_wave_header(&header, file_size, spec)?;
         let (format, data_offset, data_size) = parse_wave_chunks_sync(file, file_size, spec)?;
-        return finalize_pcm_track_sync(
+        return finalize_pcm_track(
             path,
-            file,
             PcmContainerKind::Wave,
             format,
             data_offset,
@@ -142,9 +141,8 @@ fn parse_pcm_stream_sync(
         let is_aifc = &header[8..12] == AIFC;
         let (common, data_offset, data_size) =
             parse_aiff_chunks_sync(file, file_size, is_aifc, spec)?;
-        return finalize_pcm_track_sync(
+        return finalize_pcm_track(
             path,
-            file,
             if is_aifc {
                 PcmContainerKind::Aifc
             } else {
@@ -189,26 +187,23 @@ async fn parse_pcm_stream_async(
         validate_riff_wave_header(&header, file_size, spec)?;
         let (format, data_offset, data_size) =
             parse_wave_chunks_async(file, file_size, spec).await?;
-        return finalize_pcm_track_async(
+        return finalize_pcm_track(
             path,
-            file,
             PcmContainerKind::Wave,
             format,
             data_offset,
             data_size,
             None,
             spec,
-        )
-        .await;
+        );
     }
     if &header[..4] == FORM && (&header[8..12] == AIFF || &header[8..12] == AIFC) {
         validate_aiff_form_header(&header, file_size, spec)?;
         let is_aifc = &header[8..12] == AIFC;
         let (common, data_offset, data_size) =
             parse_aiff_chunks_async(file, file_size, is_aifc, spec).await?;
-        return finalize_pcm_track_async(
+        return finalize_pcm_track(
             path,
-            file,
             if is_aifc {
                 PcmContainerKind::Aifc
             } else {
@@ -219,8 +214,7 @@ async fn parse_pcm_stream_async(
             data_size,
             Some(common.declared_sample_frames),
             spec,
-        )
-        .await;
+        );
     }
     Err(MuxError::UnsupportedTrackImport {
         spec: spec.to_string(),
@@ -1190,13 +1184,9 @@ fn parse_companded_aifc_format(
             ),
         });
     }
-    let block_align = match bits_per_sample {
-        8 => channel_count,
-        16 => channel_count
-            .checked_mul(2)
-            .ok_or(MuxError::LayoutOverflow("AIFC companded block alignment"))?,
-        _ => unreachable!(),
-    };
+    // A-law and mu-law store one byte per channel even when COMM
+    // describes the 16-bit samples produced by the decoder.
+    let block_align = channel_count;
     Ok(ParsedPcmFormat {
         sample_entry_type: SAMPLE_ENTRY_IPCM,
         sample_rate,
@@ -1208,10 +1198,8 @@ fn parse_companded_aifc_format(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_pcm_track_sync(
+fn finalize_pcm_track(
     path: &Path,
-    file: &mut File,
     container_kind: PcmContainerKind,
     format: ParsedPcmFormat,
     data_offset: u64,
@@ -1241,7 +1229,7 @@ fn finalize_pcm_track_sync(
         });
     }
     if let Some(declared_sample_frames) = declared_sample_frames
-        && !declared_pcm_sample_frames_match(&format, declared_sample_frames, frame_count)
+        && declared_sample_frames != frame_count
     {
         return Err(MuxError::UnsupportedTrackImport {
             spec: spec.to_string(),
@@ -1250,231 +1238,59 @@ fn finalize_pcm_track_sync(
             ),
         });
     }
-    let transformed_source = build_companded_aifc_transformed_source_sync(
-        file,
-        path,
-        data_offset,
-        data_size,
-        format,
-        spec,
-    )?;
-    let (data_offset, frame_size) = if transformed_source.is_some() {
-        let frame_size = u32::from(format.channel_count)
-            .checked_mul(2)
-            .ok_or(MuxError::LayoutOverflow("PCM output frame size"))?;
-        (0, frame_size)
-    } else {
-        (data_offset, frame_size)
-    };
-    let sample_entry_box = build_pcm_container_sample_entry_box(container_kind, &format)?;
-    Ok(ParsedPcmTrack {
-        container_kind,
-        sample_rate: format.sample_rate,
-        sample_entry_box,
-        data_offset,
-        frame_size,
-        frame_count,
-        transformed_source,
-    })
-}
-
-#[cfg(feature = "async")]
-#[allow(clippy::too_many_arguments)]
-async fn finalize_pcm_track_async(
-    path: &Path,
-    file: &mut TokioFile,
-    container_kind: PcmContainerKind,
-    format: ParsedPcmFormat,
-    data_offset: u64,
-    data_size: u32,
-    declared_sample_frames: Option<u32>,
-    spec: &str,
-) -> Result<ParsedPcmTrack, MuxError> {
-    if data_size == 0 {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: spec.to_string(),
-            message: "PCM input did not contain any audio payload in its media-data chunk"
-                .to_string(),
-        });
-    }
-    if !data_size.is_multiple_of(u32::from(format.block_align)) {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: spec.to_string(),
-            message: "PCM media-data chunk size is not a whole number of PCM frames".to_string(),
-        });
-    }
-    let frame_size = u32::from(format.block_align);
-    let frame_count = data_size / frame_size;
-    if frame_count == 0 {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: spec.to_string(),
-            message: "PCM input did not contain a complete PCM frame".to_string(),
-        });
-    }
-    if let Some(declared_sample_frames) = declared_sample_frames
-        && !declared_pcm_sample_frames_match(&format, declared_sample_frames, frame_count)
-    {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: spec.to_string(),
-            message: format!(
-                "PCM container declared {declared_sample_frames} sample frames but the media-data chunk encoded {frame_count}"
-            ),
-        });
-    }
-    let transformed_source = build_companded_aifc_transformed_source_async(
-        file,
-        path,
-        data_offset,
-        data_size,
-        format,
-        spec,
-    )
-    .await?;
-    let (data_offset, frame_size) = if transformed_source.is_some() {
-        let frame_size = u32::from(format.channel_count)
-            .checked_mul(2)
-            .ok_or(MuxError::LayoutOverflow("PCM output frame size"))?;
-        (0, frame_size)
-    } else {
-        (data_offset, frame_size)
-    };
-    let sample_entry_box = build_pcm_container_sample_entry_box(container_kind, &format)?;
-    Ok(ParsedPcmTrack {
-        container_kind,
-        sample_rate: format.sample_rate,
-        sample_entry_box,
-        data_offset,
-        frame_size,
-        frame_count,
-        transformed_source,
-    })
-}
-
-fn declared_pcm_sample_frames_match(
-    format: &ParsedPcmFormat,
-    declared_sample_frames: u32,
-    frame_count: u32,
-) -> bool {
-    if declared_sample_frames == frame_count {
-        return true;
-    }
-    let Some(_) = format.companded_kind else {
-        return false;
-    };
-    if format.channel_count == 0 {
-        return false;
-    }
-    let bytes_per_channel = u32::from(format.block_align) / u32::from(format.channel_count);
-    bytes_per_channel > 1
-        && frame_count
-            .checked_mul(bytes_per_channel)
-            .is_some_and(|packed_frame_count| packed_frame_count == declared_sample_frames)
-}
-
-fn build_companded_aifc_transformed_source_sync(
-    file: &mut File,
-    path: &Path,
-    data_offset: u64,
-    data_size: u32,
-    format: ParsedPcmFormat,
-    spec: &str,
-) -> Result<Option<SegmentedMuxSourceSpec>, MuxError> {
-    let Some(companded_kind) = format.companded_kind else {
-        return Ok(None);
-    };
-    if format.block_align != format.channel_count {
-        return Ok(None);
-    }
-    let mut encoded = vec![
-        0_u8;
-        usize::try_from(data_size)
-            .map_err(|_| MuxError::LayoutOverflow("companded PCM input size"))?
-    ];
-    read_exact_at_sync(
-        file,
-        data_offset,
-        &mut encoded,
-        spec,
-        "PCM input is truncated while reading companded AIFC payload",
-    )?;
-    Ok(Some(build_inline_companded_pcm_source(
-        path,
-        &encoded,
-        companded_kind,
-    )?))
-}
-
-#[cfg(feature = "async")]
-async fn build_companded_aifc_transformed_source_async(
-    file: &mut TokioFile,
-    path: &Path,
-    data_offset: u64,
-    data_size: u32,
-    format: ParsedPcmFormat,
-    spec: &str,
-) -> Result<Option<SegmentedMuxSourceSpec>, MuxError> {
-    let Some(companded_kind) = format.companded_kind else {
-        return Ok(None);
-    };
-    if format.block_align != format.channel_count {
-        return Ok(None);
-    }
-    let mut encoded = vec![
-        0_u8;
-        usize::try_from(data_size)
-            .map_err(|_| MuxError::LayoutOverflow("companded PCM input size"))?
-    ];
-    read_exact_at_async(
-        file,
-        data_offset,
-        &mut encoded,
-        spec,
-        "PCM input is truncated while reading companded AIFC payload",
-    )
-    .await?;
-    Ok(Some(build_inline_companded_pcm_source(
-        path,
-        &encoded,
-        companded_kind,
-    )?))
-}
-
-fn build_inline_companded_pcm_source(
-    path: &Path,
-    encoded: &[u8],
-    companded_kind: CompandedPcmKind,
-) -> Result<SegmentedMuxSourceSpec, MuxError> {
-    let decoded = decode_companded_pcm_payload(encoded, companded_kind);
-    build_inline_pcm_source(path, decoded, "companded PCM output size")
-}
-
-fn build_inline_pcm_source(
-    path: &Path,
-    payload: Vec<u8>,
-    overflow_context: &'static str,
-) -> Result<SegmentedMuxSourceSpec, MuxError> {
-    let total_size =
-        u64::try_from(payload.len()).map_err(|_| MuxError::LayoutOverflow(overflow_context))?;
-    Ok(SegmentedMuxSourceSpec {
+    let transformed_source = format.companded_kind.map(|kind| SegmentedMuxSourceSpec {
         path: path.to_path_buf(),
         segments: vec![SegmentedMuxSourceSegment {
             logical_offset: 0,
-            data: SegmentedMuxSourceSegmentData::Bytes(payload),
+            data: SegmentedMuxSourceSegmentData::Companded {
+                source_offset: data_offset,
+                size: data_size,
+                kind,
+            },
         }],
-        total_size,
+        total_size: u64::from(data_size) * 2,
+    });
+    let (data_offset, frame_size) = if transformed_source.is_some() {
+        let frame_size = u32::from(format.channel_count)
+            .checked_mul(2)
+            .ok_or(MuxError::LayoutOverflow("PCM output frame size"))?;
+        (0, frame_size)
+    } else {
+        (data_offset, frame_size)
+    };
+    let sample_entry_box = build_pcm_container_sample_entry_box(container_kind, &format)?;
+    Ok(ParsedPcmTrack {
+        container_kind,
+        sample_rate: format.sample_rate,
+        sample_entry_box,
+        data_offset,
+        frame_size,
+        frame_count,
+        transformed_source,
     })
 }
 
-fn decode_companded_pcm_payload(encoded: &[u8], companded_kind: CompandedPcmKind) -> Vec<u8> {
-    let mut decoded = Vec::with_capacity(encoded.len().saturating_mul(2));
-    for &value in encoded {
-        let sample = match companded_kind {
-            CompandedPcmKind::Alaw => decode_alaw_pcm_sample(value),
-            CompandedPcmKind::Ulaw => decode_ulaw_pcm_sample(value),
-        };
-        decoded.extend_from_slice(&sample.to_le_bytes());
+impl CompandedPcmKind {
+    // A random read may begin or end in the middle of a decoded sample.
+    pub(in crate::mux) fn decode(self, encoded: &[u8], offset: usize, dst: &mut [u8]) -> usize {
+        let skip = offset % 2;
+        let count = dst.len().min(encoded.len() * 2 - skip);
+        for (byte, out) in encoded
+            .iter()
+            .flat_map(|&value| {
+                match self {
+                    Self::Alaw => decode_alaw_pcm_sample(value),
+                    Self::Ulaw => decode_ulaw_pcm_sample(value),
+                }
+                .to_le_bytes()
+            })
+            .skip(skip)
+            .zip(dst)
+        {
+            *out = byte;
+        }
+        count
     }
-    decoded
 }
 
 fn decode_alaw_pcm_sample(value: u8) -> i16 {

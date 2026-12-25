@@ -832,6 +832,89 @@ fn fragment_with_runs(tfhd: Tfhd, decode_time: u64, runs: &[Trun]) -> Vec<u8> {
     encode_supported_box(&Moof, &encode_supported_box(&Traf, &children))
 }
 
+fn edited_fragments(trim: i32) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{Elst, ElstEntry};
+    let mut list = Elst::default();
+    list.entry_count = 1;
+    list.entries.push(ElstEntry {
+        media_time_v0: trim,
+        media_rate_integer: 1,
+        ..Default::default()
+    });
+    let edits = encode_raw_box(fourcc("edts"), &encode_supported_box(&list, &[]));
+    let trak = build_fragmented_trak_with_edits(
+        &TrackSpec {
+            track_id: 1,
+            handler_type: "vide",
+            timescale: 1000,
+        },
+        &edits,
+    );
+    let mut trex = Trex::default();
+    trex.track_id = 1;
+    trex.default_sample_duration = 10;
+    let mvex = encode_supported_box(&Mvex, &encode_supported_box(&trex, &[]));
+    let mut tfhd = Tfhd::default();
+    tfhd.track_id = 1;
+    let mut run = Trun::default();
+    run.sample_count = 3;
+    let first = fragment_with_runs(tfhd.clone(), 0, &[run.clone()]);
+    run.set_version(1);
+    run.set_flags(TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT);
+    run.entries = [10, -10, 0]
+        .map(|offset| TrunEntry {
+            sample_composition_time_offset_v1: offset,
+            ..Default::default()
+        })
+        .to_vec();
+    [
+        fragmented_ftyp(),
+        encode_supported_box(&Moov, &[trak, mvex].concat()),
+        segment_styp(),
+        first,
+        encode_raw_box(fourcc("mdat"), &[1, 2]),
+        segment_styp(),
+        fragment_with_runs(tfhd, 30, &[run]),
+        encode_raw_box(fourcc("mdat"), &[3, 4]),
+    ]
+    .concat()
+}
+
+#[test]
+fn refreshed_index_clips_only_presented_ticks_and_preserves_decode_time() {
+    let input = edited_fragments(15);
+    let plan = plan_top_level_sidx_update_bytes(&input, index_options(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.sidx.earliest_presentation_time(), 0);
+    assert_eq!(plan.sidx.references[0].subsegment_duration, 15);
+    assert_eq!(plan.entries[0].segment.first_sap_time, Some(0));
+    assert_eq!(plan.sidx.references[1].subsegment_duration, 30);
+    assert_eq!(plan.entries[1].segment.base_decode_time, 30);
+    assert_eq!(plan.entries[1].segment.presentation_time, 15);
+    assert_eq!(plan.sidx.references[1].sap_delta_time, 10);
+    let later = analyze_top_level_sidx_update_bytes(&edited_fragments(36)).unwrap();
+    assert_eq!(later.segments[0].duration, 0);
+    assert_eq!(later.segments[0].first_sap_time, None);
+    assert_eq!(later.segments[1].duration, 24);
+    assert_eq!(later.segments[1].first_sap_time, Some(4));
+    let empty_edit = analyze_top_level_sidx_update_bytes(&edited_fragments(-1)).unwrap();
+    assert_eq!(empty_edit.segments[0].duration, 30);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn refreshed_index_applies_the_same_leading_edit_as_sync() {
+    let input = edited_fragments(15);
+    let plan = plan_top_level_sidx_update_async(&mut Cursor::new(&input), index_options(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        plan,
+        plan_top_level_sidx_update_bytes(&input, index_options(true)).unwrap()
+    );
+}
+
 #[test]
 fn refreshed_index_tracks_reordered_samples_and_delayed_access_across_runs() {
     use mp4forge::boxes::iso14496_12::{
@@ -1425,6 +1508,10 @@ fn build_fragmented_moov(track_specs: &[TrackSpec]) -> Vec<u8> {
 }
 
 fn build_fragmented_trak(track: &TrackSpec) -> Vec<u8> {
+    build_fragmented_trak_with_edits(track, &[])
+}
+
+fn build_fragmented_trak_with_edits(track: &TrackSpec, edits: &[u8]) -> Vec<u8> {
     let mut tkhd = Tkhd::default();
     tkhd.track_id = track.track_id;
     let tkhd = encode_supported_box(&tkhd, &[]);
@@ -1440,7 +1527,7 @@ fn build_fragmented_trak(track: &TrackSpec) -> Vec<u8> {
     let hdlr = encode_supported_box(&hdlr, &[]);
 
     let mdia = encode_supported_box(&Mdia, &[mdhd, hdlr].concat());
-    encode_supported_box(&Trak, &[tkhd, mdia].concat())
+    encode_supported_box(&Trak, &[tkhd, edits.to_vec(), mdia].concat())
 }
 
 fn build_moof(trafs: &[TrafSpec<'_>]) -> Vec<u8> {

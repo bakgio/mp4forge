@@ -1,4 +1,4 @@
-//! Dolby audio sample-entry child box definitions.
+//! Dolby sample-entry configuration.
 
 use std::io::{Cursor, Write};
 
@@ -14,6 +14,29 @@ use crate::codec::{
     FieldValueWrite, ImmutableBox, MutableBox, ReadSeek,
 };
 use crate::{FourCc, codec_field};
+
+/// Version 1.0 header shared by dvcC and dvvC. Preserve the full opaque box on rewrite.
+#[derive(Clone, Copy)]
+pub(crate) struct DolbyVisionConfig {
+    pub profile: u8,
+    pub level: u8,
+    pub compatibility: u8,
+}
+
+impl DolbyVisionConfig {
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let &[1, 0, hi, lo, compatibility, ..] = data else {
+            return None;
+        };
+        let profile = hi >> 1;
+        let level = ((hi & 1) << 5) | (lo >> 3);
+        (profile != 0 && level != 0).then_some(Self {
+            profile,
+            level,
+            compatibility: compatibility >> 4,
+        })
+    }
+}
 
 fn missing_field(field_name: &'static str) -> FieldValueError {
     FieldValueError::MissingField { field_name }

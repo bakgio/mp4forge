@@ -9773,6 +9773,8 @@ fn mux_to_path_imports_path_only_truehd_inputs() {
     assert_eq!(audio_entries.len(), 1);
     assert_eq!(audio_entries[0].sample_entry.box_type, fourcc("mlpa"));
     assert_eq!(audio_entries[0].channel_count, 2);
+    let info = mp4forge::probe::probe_detailed_bytes(&output_bytes).unwrap();
+    assert_eq!(info.tracks[0].sample_rate, Some(48_000));
     assert_eq!(audio_entries[0].sample_rate, 48_000);
     assert_eq!(dmlp_boxes.len(), 1);
     assert_eq!(dmlp_boxes[0].format_info, 0);
@@ -12608,13 +12610,13 @@ fn mux_to_path_imports_path_only_aifc_pcm_inputs() {
         ]),
     );
     assert_eq!(mdhd_boxes[0].timescale, 48_000);
-    assert_eq!(mdhd_boxes[0].duration(), 0);
+    assert_eq!(mdhd_boxes[0].duration(), 2);
     assert_eq!(pcm_configs.len(), 1);
     assert_eq!(pcm_configs[0].format_flags, 0);
     assert_eq!(pcm_configs[0].pcm_sample_size, 16);
     assert_eq!(stts_boxes[0].entries.len(), 1);
     assert_eq!(stts_boxes[0].entries[0].sample_count, 2);
-    assert_eq!(stts_boxes[0].entries[0].sample_delta, 0);
+    assert_eq!(stts_boxes[0].entries[0].sample_delta, 1);
     assert_eq!(stsz_boxes.len(), 1);
     assert_eq!(stsz_boxes[0].sample_count, 2);
     assert_eq!(stsz_boxes[0].sample_size, 4);
@@ -12782,7 +12784,7 @@ fn mux_to_path_imports_path_only_aifc_alaw_inputs() {
 }
 
 #[test]
-fn mux_to_path_imports_path_only_aifc_alaw_inputs_with_packed_16_bit_declaration() {
+fn mux_to_path_imports_path_only_aifc_alaw_inputs_with_decoded_16_bit_declaration() {
     let packets = [&[0xD5_u8, 0x55, 0x26, 0xA6][..]];
     let input = write_test_aifc_alaw_file_with_declared_bits(
         "mux-raw-aifc-alaw-16-input",
@@ -12798,7 +12800,8 @@ fn mux_to_path_imports_path_only_aifc_alaw_inputs_with_packed_16_bit_declaration
 
     let output_bytes = fs::read(&output_path).unwrap();
     let root_boxes = read_root_boxes(&output_bytes);
-    assert_eq!(mdat_payload(&output_bytes, root_boxes[2]), packets[0]);
+    let expected = decode_companded_pcm_payload(packets[0], decode_alaw_pcm_sample);
+    assert_eq!(mdat_payload(&output_bytes, root_boxes[2]), expected);
 
     let stts_boxes = extract_boxes::<Stts>(
         &output_bytes,
@@ -12823,8 +12826,9 @@ fn mux_to_path_imports_path_only_aifc_alaw_inputs_with_packed_16_bit_declaration
         ]),
     );
     assert_eq!(stts_boxes[0].entries.len(), 1);
-    assert_eq!(stts_boxes[0].entries[0].sample_count, 2);
-    assert_eq!(stsz_boxes[0].sample_count, 2);
+    assert_eq!(stts_boxes[0].entries[0].sample_count, 4);
+    assert_eq!(stts_boxes[0].entries[0].sample_delta, 1);
+    assert_eq!(stsz_boxes[0].sample_count, 4);
     assert_eq!(stsz_boxes[0].sample_size, 2);
 }
 
@@ -12890,7 +12894,7 @@ fn mux_to_path_imports_path_only_aifc_ulaw_inputs() {
 }
 
 #[test]
-fn mux_to_path_imports_path_only_aifc_ulaw_inputs_with_packed_16_bit_declaration() {
+fn mux_to_path_imports_path_only_aifc_ulaw_inputs_with_decoded_16_bit_declaration() {
     let packets = [&[0xFF_u8, 0x7F, 0xDB, 0x5B][..]];
     let input = write_test_aifc_ulaw_file_with_declared_bits(
         "mux-raw-aifc-ulaw-16-input",
@@ -12906,7 +12910,8 @@ fn mux_to_path_imports_path_only_aifc_ulaw_inputs_with_packed_16_bit_declaration
 
     let output_bytes = fs::read(&output_path).unwrap();
     let root_boxes = read_root_boxes(&output_bytes);
-    assert_eq!(mdat_payload(&output_bytes, root_boxes[2]), packets[0]);
+    let expected = decode_companded_pcm_payload(packets[0], decode_ulaw_pcm_sample);
+    assert_eq!(mdat_payload(&output_bytes, root_boxes[2]), expected);
 
     let stts_boxes = extract_boxes::<Stts>(
         &output_bytes,
@@ -12931,8 +12936,9 @@ fn mux_to_path_imports_path_only_aifc_ulaw_inputs_with_packed_16_bit_declaration
         ]),
     );
     assert_eq!(stts_boxes[0].entries.len(), 1);
-    assert_eq!(stts_boxes[0].entries[0].sample_count, 2);
-    assert_eq!(stsz_boxes[0].sample_count, 2);
+    assert_eq!(stts_boxes[0].entries[0].sample_count, 4);
+    assert_eq!(stts_boxes[0].entries[0].sample_delta, 1);
+    assert_eq!(stsz_boxes[0].sample_count, 4);
     assert_eq!(stsz_boxes[0].sample_size, 2);
 }
 

@@ -543,6 +543,11 @@ pub(in crate::mux) struct SegmentedMuxSourceSegment {
 pub(in crate::mux) enum SegmentedMuxSourceSegmentData {
     Prefix([u8; 4]),
     Bytes(Vec<u8>),
+    Companded {
+        source_offset: u64,
+        size: u32,
+        kind: super::demux::CompandedPcmKind,
+    },
     FileRange {
         source_offset: u64,
         size: u32,
@@ -557,6 +562,7 @@ pub(in crate::mux) enum SegmentedMuxSourceSegmentData {
 impl SegmentedMuxSourceSegment {
     pub(in crate::mux) fn logical_size(&self) -> u64 {
         match &self.data {
+            SegmentedMuxSourceSegmentData::Companded { size, .. } => 2 * u64::from(*size),
             SegmentedMuxSourceSegmentData::Prefix(_) => 4,
             SegmentedMuxSourceSegmentData::Bytes(bytes) => u64::try_from(bytes.len()).unwrap(),
             SegmentedMuxSourceSegmentData::FileRange { size, .. } => u64::from(*size),
@@ -730,6 +736,31 @@ impl SegmentedSyncMuxSource {
                         .copy_from_slice(&bytes[segment_offset..segment_offset + to_copy]);
                     written += to_copy;
                     self.position += u64::try_from(to_copy).unwrap();
+                }
+                SegmentedMuxSourceSegmentData::Companded {
+                    source_offset,
+                    size,
+                    kind,
+                } => {
+                    let (source_offset, size, kind) = (*source_offset, *size, *kind);
+                    let mut raw = [0; 4096];
+                    let len = raw
+                        .len()
+                        .min((buf.len() - written + segment_offset % 2).div_ceil(2));
+                    let path = self.primary_path.clone();
+                    let mut read = 0;
+                    let start = self.position;
+                    self.read_file_range_into(
+                        &path,
+                        source_offset,
+                        size,
+                        segment_offset / 2,
+                        &mut raw[..len],
+                        &mut read,
+                    )?;
+                    let produced = kind.decode(&raw[..read], segment_offset, &mut buf[written..]);
+                    written += produced;
+                    self.position = start + produced as u64;
                 }
                 SegmentedMuxSourceSegmentData::FileRange {
                     source_offset,
@@ -923,6 +954,37 @@ impl SegmentedAsyncMuxSource {
                 let to_copy = available.min(buf.remaining());
                 buf.put_slice(&bytes[segment_offset..segment_offset + to_copy]);
                 self.position += u64::try_from(to_copy).unwrap();
+                Poll::Ready(Ok(()))
+            }
+            SegmentedMuxSourceSegmentData::Companded {
+                source_offset,
+                size,
+                kind,
+            } => {
+                let (source_offset, size, kind) = (*source_offset, *size, *kind);
+                let mut raw = [0; 4096];
+                let len = raw
+                    .len()
+                    .min((buf.remaining() + segment_offset % 2).div_ceil(2));
+                let mut input = ReadBuf::new(&mut raw[..len]);
+                let path = self.primary_path.clone();
+                let start = self.position;
+                std::task::ready!(self.poll_read_file_range(
+                    cx,
+                    &mut input,
+                    &path,
+                    source_offset,
+                    size,
+                    segment_offset / 2
+                ))?;
+                let count = (input.filled().len() * 2 - segment_offset % 2).min(buf.remaining());
+                kind.decode(
+                    input.filled(),
+                    segment_offset,
+                    buf.initialize_unfilled_to(count),
+                );
+                buf.advance(count);
+                self.position = start + count as u64;
                 Poll::Ready(Ok(()))
             }
             SegmentedMuxSourceSegmentData::FileRange {
@@ -10422,8 +10484,6 @@ fn import_wave_pcm_sync(
         parsed.data_offset,
         parsed.frame_size,
         parsed.frame_count,
-        sample_entry_box_type(&parsed.sample_entry_box).unwrap_or(FourCc::from_bytes(*b"ipcm")),
-        parsed.container_kind,
     )?;
     Ok(ImportedTrack {
         kind: MuxTrackKind::Audio,
@@ -10765,8 +10825,6 @@ async fn import_wave_pcm_async(
         parsed.data_offset,
         parsed.frame_size,
         parsed.frame_count,
-        sample_entry_box_type(&parsed.sample_entry_box).unwrap_or(FourCc::from_bytes(*b"ipcm")),
-        parsed.container_kind,
     )?;
     Ok(ImportedTrack {
         kind: MuxTrackKind::Audio,
@@ -10791,8 +10849,6 @@ fn imported_pcm_samples(
     data_offset: u64,
     frame_size: u32,
     frame_count: u32,
-    sample_entry_type: FourCc,
-    container_kind: PcmContainerKind,
 ) -> Result<Vec<ImportedSample>, MuxError> {
     let mut data_offset = data_offset;
     let mut samples = Vec::with_capacity(
@@ -10803,13 +10859,7 @@ fn imported_pcm_samples(
             source_index,
             data_offset,
             data_size: frame_size,
-            duration: if container_kind == PcmContainerKind::Aifc
-                && sample_entry_type != FourCc::from_bytes(*b"fpcm")
-            {
-                0
-            } else {
-                1
-            },
+            duration: 1,
             composition_time_offset: 0,
             is_sync_sample: true,
         });
@@ -13601,6 +13651,20 @@ fn source_segment_to_direct_ingest_report(
         SegmentedMuxSourceSegmentData::Bytes(bytes) => {
             ("bytes".to_string(), None, None, Some(lowercase_hex(bytes)))
         }
+        SegmentedMuxSourceSegmentData::Companded {
+            source_offset,
+            kind,
+            ..
+        } => (
+            match kind {
+                super::demux::CompandedPcmKind::Alaw => "alaw",
+                super::demux::CompandedPcmKind::Ulaw => "ulaw",
+            }
+            .to_owned(),
+            Some(*source_offset),
+            None,
+            None,
+        ),
         SegmentedMuxSourceSegmentData::FileRange { source_offset, .. } => {
             ("file_range".to_string(), Some(*source_offset), None, None)
         }

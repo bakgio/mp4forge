@@ -115,6 +115,8 @@ const DOPS: FourCc = FourCc::from_bytes(*b"dOps");
 const AC_3: FourCc = FourCc::from_bytes(*b"ac-3");
 const EC_3: FourCc = FourCc::from_bytes(*b"ec-3");
 const SRAT: FourCc = FourCc::from_bytes(*b"srat");
+const DVCC: FourCc = FourCc::from_bytes(*b"dvcC");
+const DVVC: FourCc = FourCc::from_bytes(*b"dvvC");
 const IACB: FourCc = FourCc::from_bytes(*b"iacb");
 const DAC3: FourCc = FourCc::from_bytes(*b"dac3");
 const DEC3: FourCc = FourCc::from_bytes(*b"dec3");
@@ -932,13 +934,15 @@ struct TrackMediaCharacteristicRefs<'a> {
 }
 
 #[derive(Default)]
-pub(crate) struct AudioConfig {
+pub(crate) struct TrackConfig {
+    pub channel_layout: Option<u8>,
+    pub dolby_vision: Option<crate::boxes::dolby::DolbyVisionConfig>,
     pub sample_rate: Option<u32>,
     pub iamf: Option<crate::boxes::iamf::Iacb>,
 }
 
 struct ParsedRichTrackInfo {
-    audio: AudioConfig,
+    config: TrackConfig,
     summary: DetailedTrackInfo,
     codec_details: TrackCodecDetails,
     media_characteristics: TrackMediaCharacteristics,
@@ -1898,13 +1902,13 @@ pub fn probe_media_characteristics_with_options<R>(
 where
     R: Read + Seek,
 {
-    probe_media_with_audio_config(reader, options, &mut BTreeMap::new())
+    probe_media_with_config(reader, options, &mut BTreeMap::new())
 }
 
-pub(crate) fn probe_media_with_audio_config<R: Read + Seek>(
+pub(crate) fn probe_media_with_config<R: Read + Seek>(
     reader: &mut R,
     options: ProbeOptions,
-    audio: &mut BTreeMap<u32, AudioConfig>,
+    config: &mut BTreeMap<u32, TrackConfig>,
 ) -> Result<MediaCharacteristicsProbeInfo, ProbeError> {
     let paths = root_probe_box_paths(options);
     let infos = extract_boxes(reader, None, &paths)?;
@@ -1953,7 +1957,7 @@ pub(crate) fn probe_media_with_audio_config<R: Read + Seek>(
             &info,
             options,
             &mut descriptions,
-            audio,
+            config,
         )?);
     }
 
@@ -2520,6 +2524,17 @@ fn aac_channel_count(esds: &Esds, profile: &AacProfileInfo) -> Option<u16> {
 pub(crate) fn ac3_channel_count(acmod: u8, lfe: bool) -> Option<u16> {
     let channels = [2, 1, 2, 3, 3, 4, 4, 5].get(usize::from(acmod))?;
     Some(*channels + u16::from(lfe))
+}
+
+// Only advertise CICP positions when the coding mode identifies them.
+fn dolby_channel_layout(acmod: u8, lfe: bool) -> Option<u8> {
+    match (acmod, lfe) {
+        (1..=3, false) => Some(acmod),
+        (5, false) => Some(4),
+        (7, false) => Some(5),
+        (7, true) => Some(6),
+        _ => None,
+    }
 }
 
 fn ec3_channel_count(config: &crate::boxes::etsi_ts_102_366::Dec3) -> Option<u16> {
@@ -3119,6 +3134,11 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         ]);
     }
 
+    for entry in [DVHE, DVH1, HEV1, HVC1, AV01, ENCV] {
+        for child in [DVCC, DVVC] {
+            paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, entry, child]));
+        }
+    }
     for entry in [IAMF, ENCA] {
         paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, entry, IACB]));
     }
@@ -3289,14 +3309,18 @@ fn probe_trak_media_characteristics<R>(
     parent: &BoxInfo,
     options: ProbeOptions,
     descriptions: &mut DescriptionUsage,
-    audio: &mut BTreeMap<u32, AudioConfig>,
+    config: &mut BTreeMap<u32, TrackConfig>,
 ) -> Result<MediaCharacteristicsTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
     let track = probe_trak_rich_details(reader, parent, options, descriptions)?;
-    if track.audio.sample_rate.is_some() || track.audio.iamf.is_some() {
-        audio.insert(track.summary.summary.track_id, track.audio);
+    if track.config.sample_rate.is_some()
+        || track.config.iamf.is_some()
+        || track.config.dolby_vision.is_some()
+        || track.config.channel_layout.is_some()
+    {
+        config.insert(track.summary.summary.track_id, track.config);
     }
     Ok(MediaCharacteristicsTrackInfo {
         summary: track.summary,
@@ -3500,7 +3524,7 @@ fn parse_trak_rich_details(
     let mut esds = None;
     let mut dops = None;
     let mut ec3_channels = None;
-    let mut audio = AudioConfig::default();
+    let mut config = TrackConfig::default();
     let mut dac3 = None;
     let mut pcmc = None;
     let mut xml_subtitle_sample_entry = None;
@@ -3723,7 +3747,13 @@ fn parse_trak_rich_details(
                 audio_sample_entry = Some(downcast_clone::<AudioSampleEntry>(&extracted)?);
             }
             DEC3 => {
-                ec3_channels = ec3_channel_count(&downcast_clone(&extracted)?);
+                let dec3 = downcast_clone::<crate::boxes::etsi_ts_102_366::Dec3>(&extracted)?;
+                ec3_channels = ec3_channel_count(&dec3);
+                config.channel_layout = dec3
+                    .ec3_substreams
+                    .first()
+                    .filter(|s| s.num_dep_sub == 0)
+                    .and_then(|s| dolby_channel_layout(s.acmod, s.lfe_on != 0));
             }
             EC_3 => {
                 track.sample_entry_type = Some(EC_3);
@@ -3800,11 +3830,24 @@ fn parse_trak_rich_details(
             SRAT => {
                 let rate =
                     downcast_clone::<crate::boxes::iso14496_12::Srat>(&extracted)?.sampling_rate;
-                audio.sample_rate = (rate != 0).then_some(rate);
+                config.sample_rate = (rate != 0).then_some(rate);
             }
-            IACB => audio.iamf = Some(downcast_clone(&extracted)?),
+            DVCC | DVVC => {
+                let payload = extracted
+                    .payload
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<crate::boxes::iso14496_12::OpaqueCodecSpecificData>()
+                    .ok_or(ProbeError::UnexpectedPayloadType {
+                        box_type: extracted.info.box_type(),
+                    })?;
+                config.dolby_vision = crate::boxes::dolby::DolbyVisionConfig::parse(&payload.data);
+            }
+            IACB => config.iamf = Some(downcast_clone(&extracted)?),
             DAC3 => {
-                dac3 = Some(downcast_clone::<Dac3>(&extracted)?);
+                let parsed = downcast_clone::<Dac3>(&extracted)?;
+                config.channel_layout = dolby_channel_layout(parsed.acmod, parsed.lfe_on != 0);
+                dac3 = Some(parsed);
             }
             IPCM => {
                 track.codec_family = TrackCodecFamily::Pcm;
@@ -3946,16 +3989,27 @@ fn parse_trak_rich_details(
                 _ => None,
             }
             .or(Some(entry.channel_count));
+            // mlpa stores Hz as an integer. Retain the legacy 16.16 form
+            // when the high word is itself a supported TrueHD rate.
+            if original_format.or(track.sample_entry_type) == Some(MLPA)
+                && config.sample_rate.is_none()
+                && entry.sample_rate != 0
+            {
+                config.sample_rate = Some(match entry.sample_rate_int() {
+                    hz @ (44_100 | 48_000) if entry.sample_rate & 0xffff == 0 => u32::from(hz),
+                    _ => entry.sample_rate,
+                });
+            }
             if entry.sample_rate_int() == 0
-                && audio.sample_rate.is_none()
+                && config.sample_rate.is_none()
                 && original_format.or(track.sample_entry_type) == Some(MP4A)
             {
-                audio.sample_rate = esds
+                config.sample_rate = esds
                     .as_ref()
                     .and_then(|cfg| detect_aac_effective_sample_rate(cfg).ok().flatten())
                     .filter(|&rate| rate > u32::from(u16::MAX));
             }
-            track.sample_rate = audio
+            track.sample_rate = config
                 .sample_rate
                 .map_or(Some(entry.sample_rate_int()), |rate| {
                     u16::try_from(rate).ok()
@@ -4121,7 +4175,7 @@ fn parse_trak_rich_details(
     let visual_metadata = build_track_visual_metadata(&media_refs);
 
     Ok(ParsedRichTrackInfo {
-        audio,
+        config,
         summary: track,
         codec_details,
         media_characteristics,

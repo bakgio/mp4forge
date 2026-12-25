@@ -154,7 +154,7 @@ pub(super) use opus::scan_ogg_opus_file_async;
 pub(super) use opus::scan_ogg_opus_file_sync;
 #[cfg(feature = "async")]
 pub(super) use pcm::scan_pcm_file_async;
-pub(super) use pcm::{PcmContainerKind, scan_pcm_file_sync};
+pub(super) use pcm::{CompandedPcmKind, PcmContainerKind, scan_pcm_file_sync};
 #[cfg(feature = "async")]
 pub(super) use png::scan_png_file_async;
 pub(super) use png::scan_png_file_sync;

@@ -16,10 +16,10 @@ use crate::boxes::iso14496_12::{Tfhd, Tkhd};
 use crate::extract::{ExtractError, extract_boxes_with_payload};
 use crate::header::{BoxInfo, HeaderError};
 use crate::probe::{
-    AudioConfig, DetailedProbeInfo, DetailedTrackInfo, FragmentedTrackWarningDiagnostics,
+    DetailedProbeInfo, DetailedTrackInfo, FragmentedTrackWarningDiagnostics,
     MediaCharacteristicsProbeInfo, MediaCharacteristicsTrackInfo, ProbeError, TrackCodecDetails,
-    TrackCodecFamily, fragmented_track_warning_diagnostics, probe_detailed,
-    probe_media_with_audio_config,
+    TrackCodecFamily, TrackConfig, fragmented_track_warning_diagnostics, probe_detailed,
+    probe_media_with_config,
 };
 use crate::walk::BoxPath;
 use crate::writer::{Writer, WriterError};
@@ -125,6 +125,8 @@ pub struct DivideOutputOptions {
     pub hls_playlist_type: Option<HlsPlaylistType>,
     pub hls_start_time_offset_micros: Option<i64>,
     pub hls_program_date_time: bool,
+    /// Write a root HLS playlist even when no video track is present.
+    pub hls_audio_only_master: bool,
     pub hls_master_playlist_name: Option<String>,
     pub hls_media_playlist_name: Option<String>,
     pub dash_period_id: Option<String>,
@@ -161,6 +163,7 @@ impl Default for DivideOutputOptions {
             hls_playlist_type: None,
             hls_start_time_offset_micros: None,
             hls_program_date_time: false,
+            hls_audio_only_master: false,
             hls_master_playlist_name: None,
             hls_media_playlist_name: None,
             dash_period_id: None,
@@ -259,6 +262,10 @@ where
     writeln!(
         writer,
         "  -hls-program-date-time  Add EXT-X-PROGRAM-DATE-TIME to HLS media playlists"
+    )?;
+    writeln!(
+        writer,
+        "  -hls-audio-only-master  Write a root HLS playlist for audio-only inputs"
     )?;
     writeln!(
         writer,
@@ -462,6 +469,10 @@ fn parse_args(args: &[String]) -> Result<ParsedDivideArgs<'_>, DivideError> {
             }
             "-hls-program-date-time" | "--hls-program-date-time" => {
                 output_options.hls_program_date_time = true;
+                index += 1;
+            }
+            "-hls-audio-only-master" | "--hls-audio-only-master" => {
+                output_options.hls_audio_only_master = true;
                 index += 1;
             }
             "-hls-master-playlist-name" | "--hls-master-playlist-name" => {
@@ -843,6 +854,10 @@ fn validate_hls_manifest_selection(
         (
             output_options.hls_program_date_time,
             "-hls-program-date-time",
+        ),
+        (
+            output_options.hls_audio_only_master,
+            "-hls-audio-only-master",
         ),
         (
             output_options.hls_master_playlist_name.is_some(),
@@ -1430,15 +1445,151 @@ pub struct DivideValidationReport {
     pub tracks: Vec<DivideValidationTrack>,
 }
 
+#[derive(Clone, Default)]
+struct VideoSignaling {
+    pixel_aspect: Option<(u32, u32)>,
+    dolby_codec: Option<String>,
+    supplemental_profile: Option<&'static str>,
+}
+
+impl VideoSignaling {
+    fn new(details: &MediaCharacteristicsTrackInfo, config: Option<&TrackConfig>) -> Self {
+        let characteristics = &details.media_characteristics;
+        let pixel_aspect = characteristics
+            .pixel_aspect_ratio
+            .as_ref()
+            .map(|p| (p.h_spacing, p.v_spacing))
+            .filter(|&(h, v)| h != 0 && v != 0 && h != v);
+        let mut video = Self {
+            pixel_aspect,
+            ..Default::default()
+        };
+        if let Some(dv) = config.and_then(|c| c.dolby_vision) {
+            let (prefix, supplemental) = match authoritative_track_format(&details.summary) {
+                Some(DVH1) => ("dvh1", false),
+                Some(DVHE) => ("dvhe", false),
+                Some(HVC1) => ("dvh1", true),
+                Some(HEV1) => ("dvhe", true),
+                Some(AV01) => ("dav1", true),
+                _ => return video,
+            };
+            if supplemental {
+                video.supplemental_profile = match dv.compatibility {
+                    1 => Some("db1p"),
+                    2 => Some("db2g"),
+                    4 => match characteristics
+                        .color
+                        .as_ref()
+                        .and_then(|c| c.transfer_characteristics)
+                    {
+                        Some(14) => Some("db4g"),
+                        Some(18) => Some("db4h"),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if video.supplemental_profile.is_none() {
+                    return video;
+                }
+            }
+            video.dolby_codec = Some(format!("{prefix}.{:02}.{:02}", dv.profile, dv.level));
+        }
+        video
+    }
+
+    fn supplemental(&self) -> Option<(&str, &str)> {
+        self.dolby_codec.as_deref().zip(self.supplemental_profile)
+    }
+
+    fn display_width(&self, width: u16) -> u64 {
+        let (h, v) = self.pixel_aspect.unwrap_or((1, 1));
+        let scaled = (u64::from(width) * u64::from(h) + u64::from(v) / 2) / u64::from(v);
+        if scaled == 0 {
+            u64::from(width)
+        } else {
+            scaled
+        }
+    }
+
+    fn display_aspect(&self, width: u16, height: u16) -> Option<(u64, u64)> {
+        let (h, v) = self.pixel_aspect?;
+        let w = u64::from(width) * u64::from(h);
+        let h = u64::from(height) * u64::from(v);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let (mut a, mut b) = (w, h);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        Some((w / a, h / a))
+    }
+}
+
 struct TrackLayout {
     role: DivideTrackRole,
     kind: TrackKind,
     codecs: String,
     language: Option<String>,
+    signaling: VideoSignaling,
     audio_channels: Option<u16>,
+    channel_layout: Option<u8>,
     sample_rate: Option<u32>,
     width: Option<u16>,
     height: Option<u16>,
+}
+
+#[derive(Clone, Default)]
+struct SegmentTimeline {
+    timescale: u32,
+    ticks: Vec<u64>,
+}
+
+impl SegmentTimeline {
+    fn seconds(&self, ticks: u64) -> f64 {
+        if self.timescale == 0 {
+            0.0
+        } else {
+            ticks as f64 / f64::from(self.timescale)
+        }
+    }
+
+    fn durations(&self) -> impl Iterator<Item = f64> + '_ {
+        self.ticks.iter().map(|&ticks| self.seconds(ticks))
+    }
+
+    // Keep microsecond output unless doing so could collapse a positive duration.
+    fn dash_timescale(&self) -> u32 {
+        self.timescale.max(1_000_000)
+    }
+
+    fn boundary(&self, ticks: u128, scale: u32) -> u128 {
+        let denominator = u128::from(self.timescale);
+        if denominator == 0 {
+            return 0;
+        }
+        (ticks * u128::from(scale) + denominator / 2) / denominator
+    }
+
+    fn total_micros(&self) -> u64 {
+        let total = self.ticks.iter().copied().map(u128::from).sum();
+        u64::try_from(self.boundary(total, 1_000_000)).unwrap_or(u64::MAX)
+    }
+
+    fn write_dash<W: Write>(&self, writer: &mut W) -> Result<(), DivideError> {
+        writeln!(writer, "          <SegmentTimeline>")?;
+        // Rounding each independent duration accumulates error at e.g. 44.1 kHz.
+        let mut ticks = 0;
+        let mut previous = 0;
+        for &duration in &self.ticks {
+            ticks += u128::from(duration);
+            let end = self.boundary(ticks, self.dash_timescale());
+            writeln!(writer, "            <S d=\"{}\" />", end - previous)?;
+            previous = end;
+        }
+        writeln!(writer, "          </SegmentTimeline>")?;
+        Ok(())
+    }
 }
 
 struct TrackOutput {
@@ -1446,11 +1597,13 @@ struct TrackOutput {
     kind: TrackKind,
     codecs: String,
     language: Option<String>,
+    signaling: VideoSignaling,
     audio_channels: Option<u16>,
+    channel_layout: Option<u8>,
     sample_rate: Option<u32>,
     width: Option<u16>,
     height: Option<u16>,
-    segment_durations: Vec<f64>,
+    timeline: SegmentTimeline,
     bandwidth: u64,
     relative_dir: String,
     output_dir: PathBuf,
@@ -1462,7 +1615,7 @@ struct TrackOutput {
 struct ValidatedTrackPlan {
     validation: DivideValidationTrack,
     layout: TrackLayout,
-    segment_durations: Vec<f64>,
+    timeline: SegmentTimeline,
 }
 
 /// Validates whether `reader` matches the fragmented layout currently supported by
@@ -1490,9 +1643,9 @@ where
     R: Read + Seek,
 {
     reader.seek(SeekFrom::Start(0))?;
-    let mut audio = BTreeMap::new();
-    let summary = probe_media_with_audio_config(reader, Default::default(), &mut audio)?;
-    let plans = collect_track_plans(reader, &summary, &audio)?;
+    let mut config = BTreeMap::new();
+    let summary = probe_media_with_config(reader, Default::default(), &mut config)?;
+    let plans = collect_track_plans(reader, &summary, &config)?;
     segments::validate(reader, &plans)?;
     Ok(plans)
 }
@@ -1531,11 +1684,13 @@ fn build_track_outputs(
                 kind: plan.layout.kind,
                 codecs: plan.layout.codecs.clone(),
                 language: plan.layout.language.clone(),
+                signaling: plan.layout.signaling.clone(),
                 audio_channels: plan.layout.audio_channels,
+                channel_layout: plan.layout.channel_layout,
                 sample_rate: plan.layout.sample_rate,
                 width: plan.layout.width,
                 height: plan.layout.height,
-                segment_durations: plan.segment_durations.clone(),
+                timeline: plan.timeline.clone(),
                 bandwidth: 0,
                 relative_dir,
                 output_dir: track_dir,
@@ -1571,12 +1726,8 @@ fn presentation_trims<R: Read + Seek>(
             Some(&trak),
             BoxPath::from([FourCc::from_bytes(*b"edts"), FourCc::from_bytes(*b"elst")]),
         )?;
-        if let [list] = lists.as_slice()
-            && let [edit] = list.entries.as_slice()
-            && edit.media_rate_integer == 1
-            && list.media_time(0) > 0
-        {
-            trims.insert(trak_track_id(reader, &trak)?, list.media_time(0) as u64);
+        if let Some(trim) = crate::sidx::presentation_trim(&lists) {
+            trims.insert(trak_track_id(reader, &trak)?, trim);
         }
     }
     Ok(trims)
@@ -1585,7 +1736,7 @@ fn presentation_trims<R: Read + Seek>(
 fn collect_track_plans<R: Read + Seek>(
     reader: &mut R,
     summary: &MediaCharacteristicsProbeInfo,
-    audio: &BTreeMap<u32, AudioConfig>,
+    config: &BTreeMap<u32, TrackConfig>,
 ) -> Result<Vec<ValidatedTrackPlan>, DivideError> {
     let active_track_ids = summary
         .segments
@@ -1611,7 +1762,7 @@ fn collect_track_plans<R: Read + Seek>(
         if !active_track_ids.contains(&track.summary.track_id) {
             continue;
         }
-        let layout = track_layout(details, audio.get(&track.summary.track_id))?;
+        let layout = track_layout(details, config.get(&track.summary.track_id))?;
         match layout.role {
             DivideTrackRole::Video => {
                 if let Some(existing_track_id) =
@@ -1633,7 +1784,10 @@ fn collect_track_plans<R: Read + Seek>(
             .unwrap_or_default();
         let mut previous_moof = None;
         let mut occurrence = 0;
-        let mut segment_durations = Vec::new();
+        let mut timeline = SegmentTimeline {
+            timescale: track.summary.timescale,
+            ticks: Vec::new(),
+        };
         let mut next_decode_time = 0;
         for segment in summary
             .segments
@@ -1668,11 +1822,9 @@ fn collect_track_plans<R: Read + Seek>(
                     track.summary.track_id
                 )));
             }
-            segment_durations.push(if track.summary.timescale == 0 {
-                0.0
-            } else {
-                segment.duration.saturating_sub(clipped) as f64 / f64::from(track.summary.timescale)
-            });
+            timeline
+                .ticks
+                .push(segment.duration.saturating_sub(clipped));
         }
 
         tracks.insert(
@@ -1685,10 +1837,10 @@ fn collect_track_plans<R: Read + Seek>(
                     codec_family: track.codec_family,
                     sample_entry_type: track.sample_entry_type,
                     original_format: track.original_format,
-                    segment_count: segment_durations.len(),
+                    segment_count: timeline.ticks.len(),
                 },
                 layout,
-                segment_durations,
+                timeline,
             },
         );
     }
@@ -1723,13 +1875,14 @@ fn audio_track_kind(track: &DetailedTrackInfo) -> TrackKind {
 
 fn track_layout(
     details: &MediaCharacteristicsTrackInfo,
-    audio: Option<&AudioConfig>,
+    config: Option<&TrackConfig>,
 ) -> Result<TrackLayout, DivideError> {
     let track = &details.summary;
-    let rate = audio
+    let rate = config
         .and_then(|cfg| cfg.sample_rate)
         .or(track.sample_rate.map(u32::from))
         .filter(|&rate| rate != 0);
+    let video = VideoSignaling::new(details, config);
     match authoritative_track_format(track) {
         Some(format @ (AVC1 | AVC3)) => {
             let avc = track.summary.avc.as_ref().ok_or_else(|| {
@@ -1746,6 +1899,8 @@ fn track_layout(
                     avc.profile, avc.profile_compatibility, avc.level
                 ),
                 language: normalized_track_language(track),
+                signaling: video,
+                channel_layout: None,
                 audio_channels: None,
                 sample_rate: None,
                 width: track.display_width.or(Some(avc.width)),
@@ -1755,8 +1910,17 @@ fn track_layout(
         Some(HEV1 | HVC1 | DVHE | DVH1 | AV01 | VP08 | VP09) => Ok(TrackLayout {
             role: DivideTrackRole::Video,
             kind: video_track_kind(track),
-            codecs: manifest_codec(details, audio).unwrap_or_else(|| track_codec_label(track)),
+            codecs: if matches!(authoritative_track_format(track), Some(DVH1 | DVHE)) {
+                video
+                    .dolby_codec
+                    .clone()
+                    .unwrap_or_else(|| track_codec_label(track))
+            } else {
+                manifest_codec(details, config).unwrap_or_else(|| track_codec_label(track))
+            },
+            signaling: video,
             language: normalized_track_language(track),
+            channel_layout: None,
             audio_channels: None,
             sample_rate: None,
             width: track.display_width,
@@ -1774,6 +1938,8 @@ fn track_layout(
                 .channel_count
                 .or_else(|| track.summary.mp4a.as_ref().map(|mp4a| mp4a.channel_count))
                 .filter(|value| *value != 0),
+            signaling: VideoSignaling::default(),
+            channel_layout: config.and_then(|c| c.channel_layout),
             sample_rate: rate,
             width: None,
             height: None,
@@ -1784,9 +1950,11 @@ fn track_layout(
         ) => Ok(TrackLayout {
             role: DivideTrackRole::Audio,
             kind: audio_track_kind(track),
-            codecs: manifest_codec(details, audio).unwrap_or_else(|| track_codec_label(track)),
+            codecs: manifest_codec(details, config).unwrap_or_else(|| track_codec_label(track)),
             language: normalized_track_language(track),
             audio_channels: track.channel_count.filter(|value| *value != 0),
+            signaling: VideoSignaling::default(),
+            channel_layout: config.and_then(|c| c.channel_layout),
             sample_rate: rate,
             width: None,
             height: None,
@@ -2028,8 +2196,19 @@ fn write_hls_playlists(
             ),
             master_playlist_codecs(video, &audio_tracks)
         )?;
+        if let Some((codec, profile)) = video.signaling.supplemental() {
+            write!(master, ",SUPPLEMENTAL-CODECS=\"{codec}/{profile}\"")?;
+        }
         if let (Some(width), Some(height)) = (video.width, video.height) {
-            write!(master, ",RESOLUTION={}x{}", width, height)?;
+            write!(
+                master,
+                ",RESOLUTION={}x{}",
+                video.signaling.display_width(width),
+                height
+            )?;
+        }
+        if video.signaling.dolby_codec.is_some() {
+            write!(master, ",VIDEO-RANGE=PQ")?;
         }
         if !audio_tracks.is_empty() {
             write!(master, ",AUDIO=\"audio\"")?;
@@ -2043,6 +2222,24 @@ fn write_hls_playlists(
                 &format!("{}/{}", video.relative_dir, hls_media_playlist_name),
             )
         )?;
+    } else if output_options.hls_audio_only_master && !audio_tracks.is_empty() {
+        let mut master = File::create(output_dir.join(hls_master_playlist_name))?;
+        writeln!(master, "#EXTM3U")?;
+        for audio in audio_tracks {
+            writeln!(
+                master,
+                "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"",
+                audio.bandwidth, audio.codecs
+            )?;
+            writeln!(
+                master,
+                "{}",
+                hls_uri(
+                    output_options.hls_base_url.as_deref(),
+                    &format!("{}/{}", audio.relative_dir, hls_media_playlist_name)
+                )
+            )?;
+        }
     }
 
     let hls_playlist_type = output_options
@@ -2052,10 +2249,7 @@ fn write_hls_playlists(
         let mut media = File::create(track.output_dir.join(hls_media_playlist_name))?;
         writeln!(media, "#EXTM3U")?;
         writeln!(media, "#EXT-X-VERSION:7")?;
-        let max_duration = track
-            .segment_durations
-            .iter()
-            .fold(0.0_f64, |max, value| max.max(*value));
+        let max_duration = track.timeline.durations().fold(0.0_f64, f64::max);
         writeln!(
             media,
             "#EXT-X-TARGETDURATION:{}",
@@ -2086,7 +2280,7 @@ fn write_hls_playlists(
             )
         )?;
         let mut next_program_date_time = hls_program_date_time_base;
-        for (index, duration) in track.segment_durations.iter().enumerate() {
+        for (index, duration) in track.timeline.durations().enumerate() {
             if let Some(program_date_time) = next_program_date_time {
                 writeln!(
                     media,
@@ -2094,7 +2288,7 @@ fn write_hls_playlists(
                     format_hls_program_date_time(program_date_time)?
                 )?;
                 next_program_date_time =
-                    Some(program_date_time + Duration::from_micros(seconds_to_micros(*duration)));
+                    Some(program_date_time + Duration::from_micros(seconds_to_micros(duration)));
             }
             writeln!(media, "#EXTINF:{duration:.6},")?;
             writeln!(
@@ -2128,15 +2322,15 @@ fn write_dash_manifest(
         &audio_tracks,
         output_options.default_language.as_deref(),
     );
-    let total_duration = tracks
+    let total_duration_micros = tracks
         .values()
-        .map(|track| track.segment_durations.iter().sum::<f64>())
-        .fold(0.0_f64, f64::max);
+        .map(|track| track.timeline.total_micros())
+        .max()
+        .unwrap_or_default();
     let min_buffer_time = tracks
         .values()
-        .flat_map(|track| track.segment_durations.iter().copied())
+        .flat_map(|track| track.timeline.durations())
         .fold(0.0_f64, f64::max);
-    let total_duration_micros = seconds_to_micros(total_duration);
     let min_buffer_time_micros = output_options
         .dash_min_buffer_time_micros
         .unwrap_or_else(|| default_dash_min_buffer_time_micros(min_buffer_time));
@@ -2160,11 +2354,19 @@ fn write_dash_manifest(
 
     let mut manifest = File::create(output_dir.join(dash_manifest_name))?;
     writeln!(manifest, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
+    let extensions = if tracks
+        .values()
+        .any(|t| t.signaling.supplemental().is_some())
+    {
+        " xmlns:scte214=\"urn:scte:dash:scte214-extensions\""
+    } else {
+        ""
+    };
     match output_options.dash_manifest_mode {
         DashManifestMode::Static => {
             writeln!(
                 manifest,
-                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" profiles=\"{}\" mediaPresentationDuration=\"{}\" minBufferTime=\"{}\">",
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"{extensions} type=\"static\" profiles=\"{}\" mediaPresentationDuration=\"{}\" minBufferTime=\"{}\">",
                 profile,
                 dash_duration_attr_from_micros(total_duration_micros),
                 dash_duration_attr_from_micros(min_buffer_time_micros)
@@ -2173,7 +2375,7 @@ fn write_dash_manifest(
         DashManifestMode::Dynamic => {
             write!(
                 manifest,
-                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"dynamic\" profiles=\"{}\" minBufferTime=\"{}\" minimumUpdatePeriod=\"{}\" availabilityStartTime=\"{}\" publishTime=\"{}\"",
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"{extensions} type=\"dynamic\" profiles=\"{}\" minBufferTime=\"{}\" minimumUpdatePeriod=\"{}\" availabilityStartTime=\"{}\" publishTime=\"{}\"",
                 profile,
                 dash_duration_attr_from_micros(min_buffer_time_micros),
                 dash_duration_attr_from_micros(minimum_update_period_micros),
@@ -2313,6 +2515,11 @@ where
     {
         write!(writer, " lang=\"{}\"", dash_escape_attr(language))?;
     }
+    if let (Some(width), Some(height)) = (track.width, track.height)
+        && let Some((w, h)) = track.signaling.display_aspect(width, height)
+    {
+        write!(writer, " par=\"{w}:{h}\"")?;
+    }
     writeln!(writer, ">")?;
     if content_type == "audio" && preferred_audio_track_id == Some(track_id) {
         writeln!(
@@ -2330,36 +2537,62 @@ where
     if let (Some(width), Some(height)) = (track.width, track.height) {
         write!(writer, " width=\"{}\" height=\"{}\"", width, height)?;
     }
+    if let Some((h, v)) = track.signaling.pixel_aspect {
+        write!(writer, " sar=\"{h}:{v}\"")?;
+    }
+    if let Some((codec, profile)) = track.signaling.supplemental() {
+        write!(
+            writer,
+            " scte214:supplementalCodecs=\"{codec}\" scte214:supplementalProfiles=\"{profile}\""
+        )?;
+    }
     if let Some(sample_rate) = track.sample_rate {
         write!(writer, " audioSamplingRate=\"{}\"", sample_rate)?;
     }
     writeln!(writer, ">")?;
+    if let Some(channels) = track.audio_channels {
+        let (scheme, value) = match track.channel_layout {
+            Some(layout) => (
+                "urn:mpeg:mpegB:cicp:ChannelConfiguration",
+                u16::from(layout),
+            ),
+            None => (
+                "urn:mpeg:dash:23003:3:audio_channel_configuration:2011",
+                channels,
+            ),
+        };
+        writeln!(
+            writer,
+            "        <AudioChannelConfiguration schemeIdUri=\"{scheme}\" value=\"{value}\" />"
+        )?;
+    }
     match dash_manifest_layout {
         DashManifestLayout::Template => {
             writeln!(
                 writer,
-                "        <SegmentTemplate timescale=\"1000000\" initialization=\"{}/{}\" media=\"{}/$Number$.mp4\" startNumber=\"{}\">",
-                track.relative_dir, INIT_FILE_NAME, track.relative_dir, track.first_segment_index
+                "        <SegmentTemplate timescale=\"{}\" initialization=\"{}/{}\" media=\"{}/$Number$.mp4\" startNumber=\"{}\">",
+                track.timeline.dash_timescale(),
+                track.relative_dir,
+                INIT_FILE_NAME,
+                track.relative_dir,
+                track.first_segment_index
             )?;
-            writeln!(writer, "          <SegmentTimeline>")?;
-            for duration in &track.segment_durations {
-                writeln!(
-                    writer,
-                    "            <S d=\"{}\" />",
-                    ((*duration * 1_000_000.0).round() as u64)
-                )?;
-            }
-            writeln!(writer, "          </SegmentTimeline>")?;
+            track.timeline.write_dash(writer)?;
             writeln!(writer, "        </SegmentTemplate>")?;
         }
         DashManifestLayout::List => {
-            writeln!(writer, "        <SegmentList>")?;
+            writeln!(
+                writer,
+                "        <SegmentList timescale=\"{}\">",
+                track.timeline.dash_timescale()
+            )?;
             writeln!(
                 writer,
                 "          <Initialization sourceURL=\"{}/{}\" />",
                 track.relative_dir, INIT_FILE_NAME
             )?;
-            for index in 0..track.segment_durations.len() {
+            track.timeline.write_dash(writer)?;
+            for index in 0..track.timeline.ticks.len() {
                 writeln!(
                     writer,
                     "          <SegmentURL media=\"{}/{}\" />",
@@ -2532,14 +2765,14 @@ fn collect_divide_plan_warnings(
 
     for plan in plans {
         let track_id = plan.validation.track_id;
-        if plan.segment_durations.is_empty() {
+        if plan.timeline.ticks.is_empty() {
             warnings.push(format!("track {track_id} has no fragmented media segments"));
         }
 
         let zero_duration_segments = plan
-            .segment_durations
-            .iter()
-            .filter(|duration| **duration <= 0.0)
+            .timeline
+            .durations()
+            .filter(|duration| *duration <= 0.0)
             .count();
         if zero_duration_segments > 0 {
             warnings.push(format!(
@@ -2547,14 +2780,12 @@ fn collect_divide_plan_warnings(
             ));
         }
 
-        let duration_changes = count_segment_duration_changes(&plan.segment_durations);
+        let duration_changes = count_segment_duration_changes(plan.timeline.durations());
         if duration_changes > 0 {
             warnings.push(format!(
                 "track {track_id} changes segment duration {duration_changes} time(s)"
             ));
-            if let Some((min_duration, max_duration)) =
-                duration_span(plan.segment_durations.iter().copied())
-            {
+            if let Some((min_duration, max_duration)) = duration_span(plan.timeline.durations()) {
                 warnings.push(format!(
                     "track {track_id} fragmented segment duration spans {} to {}",
                     format_warning_seconds(min_duration),
@@ -2814,11 +3045,11 @@ where
     collect_fragmented_warning_lines(reader, &plans, &DivideOutputOptions::default())
 }
 
-fn count_segment_duration_changes(segment_durations: &[f64]) -> usize {
+fn count_segment_duration_changes(segment_durations: impl Iterator<Item = f64>) -> usize {
     let mut previous = None::<u64>;
     let mut changes = 0usize;
     for duration in segment_durations {
-        let current = seconds_to_micros((*duration).max(0.0));
+        let current = seconds_to_micros(duration.max(0.0));
         if let Some(previous) = previous
             && previous != current
         {
@@ -2860,7 +3091,7 @@ fn validation_codec_label(track: &DivideValidationTrack) -> String {
 
 fn manifest_codec(
     track: &MediaCharacteristicsTrackInfo,
-    audio: Option<&AudioConfig>,
+    config: Option<&TrackConfig>,
 ) -> Option<String> {
     use std::fmt::Write as _;
     let format = authoritative_track_format(&track.summary)?;
@@ -2923,7 +3154,7 @@ fn manifest_codec(
                 u8::from(c.full_range)
             ))
         }
-        (IAMF, _) => audio?.iamf.as_ref()?.codec_string(),
+        (IAMF, _) => config?.iamf.as_ref()?.codec_string(),
         _ => None,
     }
 }

@@ -10,16 +10,6 @@ use super::super::import::{
     SegmentedMuxSourceSegment, SegmentedMuxSourceSegmentData, read_exact_at_sync,
 };
 
-fn segment_logical_end(segment: &SegmentedMuxSourceSegment) -> u64 {
-    segment.logical_offset
-        + match &segment.data {
-            SegmentedMuxSourceSegmentData::Prefix(_) => 4,
-            SegmentedMuxSourceSegmentData::Bytes(bytes) => u64::try_from(bytes.len()).unwrap(),
-            SegmentedMuxSourceSegmentData::FileRange { size, .. } => u64::from(*size),
-            SegmentedMuxSourceSegmentData::ExternalFileRange { size, .. } => u64::from(*size),
-        }
-}
-
 pub(in crate::mux) fn append_file_range_segment(
     segments: &mut Vec<SegmentedMuxSourceSegment>,
     logical_size: &mut u64,
@@ -30,7 +20,7 @@ pub(in crate::mux) fn append_file_range_segment(
         return;
     }
     if let Some(previous) = segments.last_mut() {
-        let previous_end = segment_logical_end(previous);
+        let previous_end = previous.logical_end();
         if previous_end == *logical_size
             && let SegmentedMuxSourceSegmentData::FileRange {
                 source_offset: previous_source_offset,
@@ -78,8 +68,7 @@ pub(in crate::mux) fn read_segmented_bytes_sync(
         if written == buf.len() {
             break;
         }
-        if segment_logical_end(segment) <= logical_offset || segment.logical_offset > logical_offset
-        {
+        if segment.logical_end() <= logical_offset || segment.logical_offset > logical_offset {
             if segment.logical_offset > logical_offset {
                 break;
             }
@@ -103,6 +92,29 @@ pub(in crate::mux) fn read_segmented_bytes_sync(
                     .copy_from_slice(&bytes[segment_offset..segment_offset + to_copy]);
                 written += to_copy;
                 logical_offset += u64::try_from(to_copy).unwrap();
+            }
+            SegmentedMuxSourceSegmentData::Companded {
+                source_offset,
+                size,
+                kind,
+            } => {
+                let mut pos = segment_offset;
+                let end = (u64::from(*size) * 2).min(pos as u64 + (buf.len() - written) as u64);
+                let mut raw = [0; 4096];
+                while (pos as u64) < end {
+                    let count = raw.len().min((end.div_ceil(2) - (pos / 2) as u64) as usize);
+                    read_exact_at_sync(
+                        file,
+                        source_offset + (pos / 2) as u64,
+                        &mut raw[..count],
+                        spec,
+                        truncated_message,
+                    )?;
+                    let produced = kind.decode(&raw[..count], pos, &mut buf[written..]);
+                    written += produced;
+                    pos += produced;
+                    logical_offset += produced as u64;
+                }
             }
             SegmentedMuxSourceSegmentData::FileRange {
                 source_offset,
@@ -188,8 +200,7 @@ pub(in crate::mux) async fn read_segmented_bytes_async(
         if written == buf.len() {
             break;
         }
-        if segment_logical_end(segment) <= logical_offset || segment.logical_offset > logical_offset
-        {
+        if segment.logical_end() <= logical_offset || segment.logical_offset > logical_offset {
             if segment.logical_offset > logical_offset {
                 break;
             }
@@ -213,6 +224,32 @@ pub(in crate::mux) async fn read_segmented_bytes_async(
                     .copy_from_slice(&bytes[segment_offset..segment_offset + to_copy]);
                 written += to_copy;
                 logical_offset += u64::try_from(to_copy).unwrap();
+            }
+            SegmentedMuxSourceSegmentData::Companded {
+                source_offset,
+                size,
+                kind,
+            } => {
+                let mut pos = segment_offset;
+                let end = (u64::from(*size) * 2).min(pos as u64 + (buf.len() - written) as u64);
+                // Keep this scratch space out of the shared import future,
+                // including when it is nested inside other demuxers.
+                let mut raw = vec![0; 4096];
+                while (pos as u64) < end {
+                    let count = raw.len().min((end.div_ceil(2) - (pos / 2) as u64) as usize);
+                    read_exact_at_async(
+                        file,
+                        source_offset + (pos / 2) as u64,
+                        &mut raw[..count],
+                        spec,
+                        truncated_message,
+                    )
+                    .await?;
+                    let produced = kind.decode(&raw[..count], pos, &mut buf[written..]);
+                    written += produced;
+                    pos += produced;
+                    logical_offset += produced as u64;
+                }
             }
             SegmentedMuxSourceSegmentData::FileRange {
                 source_offset,

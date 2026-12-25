@@ -1040,37 +1040,12 @@ fn direct_iamf_policy_keeps_the_audio_clock() {
 }
 
 #[test]
-fn direct_pcm_policy_preserves_aifc_integer_special_case_but_not_floating_aifc() {
-    let aifc_pcm_samples = super::imported_pcm_samples(
-        0,
-        32,
-        4,
-        3,
-        FourCc::from_bytes(*b"ipcm"),
-        super::PcmContainerKind::Aifc,
-    )
-    .unwrap();
-    let aifc_float_samples = super::imported_pcm_samples(
-        0,
-        32,
-        8,
-        3,
-        FourCc::from_bytes(*b"fpcm"),
-        super::PcmContainerKind::Aifc,
-    )
-    .unwrap();
-    let wave_samples = super::imported_pcm_samples(
-        0,
-        32,
-        4,
-        3,
-        FourCc::from_bytes(*b"ipcm"),
-        super::PcmContainerKind::Wave,
-    )
-    .unwrap();
-    assert!(aifc_pcm_samples.iter().all(|sample| sample.duration == 0));
-    assert!(aifc_float_samples.iter().all(|sample| sample.duration == 1));
-    assert!(wave_samples.iter().all(|sample| sample.duration == 1));
+fn direct_pcm_samples_have_unit_duration_across_chunking_policies() {
+    for frame_size in [4, 8] {
+        let samples = super::imported_pcm_samples(0, 32, frame_size, 3).unwrap();
+        assert_eq!(samples.len(), 3);
+        assert!(samples.iter().all(|sample| sample.duration == 1));
+    }
 
     let wave_policy =
         super::direct_pcm_mux_policy(super::PcmContainerKind::Wave, FourCc::from_bytes(*b"ipcm"));
@@ -5108,5 +5083,43 @@ fn presentation_gaps_use_coverage_in_display_order() {
             super::presentation_discontinuities(intervals.into_iter()),
             expected
         );
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn companded_ranges_support_odd_reads_and_random_seeks() {
+    use std::io::{Read, Seek, SeekFrom};
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("companded");
+    let mut bytes = vec![0; 7];
+    bytes.extend([0xd5, 0x55].repeat(5000));
+    std::fs::write(&path, bytes).unwrap();
+    let spec = SourceSpec::Segmented(super::SegmentedMuxSourceSpec {
+        path,
+        total_size: 20000,
+        segments: vec![super::SegmentedMuxSourceSegment {
+            logical_offset: 0,
+            data: super::SegmentedMuxSourceSegmentData::Companded {
+                kind: crate::mux::demux::CompandedPcmKind::Alaw,
+                source_offset: 7,
+                size: 10000,
+            },
+        }],
+    });
+    let mut sync = super::SyncMuxSource::open(&spec).unwrap();
+    let mut asynchronous = super::AsyncMuxSource::open(&spec).await.unwrap();
+    let expected = [8, 0, 248, 255].repeat(5000);
+    for (pos, len) in [(1, 15001), (19999, 1), (8191, 3), (0, 20000)] {
+        let start = SeekFrom::Start(pos as u64);
+        let mut buf = vec![0; len];
+        sync.seek(start).unwrap();
+        sync.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, expected[pos..pos + len]);
+        buf.fill(0);
+        asynchronous.seek(start).await.unwrap();
+        asynchronous.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, expected[pos..pos + len]);
     }
 }

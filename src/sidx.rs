@@ -14,7 +14,7 @@ use crate::FourCc;
 #[cfg(feature = "async")]
 use crate::async_io::{AsyncReadSeek, AsyncWriteSeek};
 use crate::boxes::iso14496_12::{
-    Mdhd, Sidx, SidxReference, Styp, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
+    Elst, Mdhd, Sidx, SidxReference, Styp, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
     TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT, TRUN_FIRST_SAMPLE_FLAGS_PRESENT,
     TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT, TRUN_SAMPLE_DURATION_PRESENT,
     TRUN_SAMPLE_FLAGS_PRESENT, Tfdt, Tfhd, Tkhd, Trex, Trun,
@@ -52,12 +52,14 @@ const SOUN: FourCc = FourCc::from_bytes(*b"soun");
 
 #[derive(Clone)]
 struct InitTrackInfo {
+    trak: BoxInfo,
     track_id: u32,
     handler_type: Option<FourCc>,
     timescale: u32,
 }
 
 struct InitAnalysis {
+    trim: u64,
     timing_track: SidxTimingTrackInfo,
     trex: Trex,
 }
@@ -109,7 +111,7 @@ pub struct SidxMediaSegment {
     pub moof_count: usize,
     /// Number of covered fragments that contributed timing from the selected track.
     pub timing_fragment_count: usize,
-    /// Earliest presentation time in the selected track timescale, including signed composition offsets.
+    /// Earliest presentation time after composition offsets and a single leading media trim.
     pub presentation_time: i128,
     /// Whether the first selected-track sample is a sync sample.
     pub starts_with_sap: bool,
@@ -845,13 +847,7 @@ where
 
     let mut analyzed_segments = Vec::with_capacity(segments.len());
     for (segment_index, segment) in segments.iter().enumerate() {
-        let mut analyzed = analyze_segment(
-            reader,
-            segment_index + 1,
-            segment,
-            init.timing_track.track_id,
-            &init.trex,
-        )?;
+        let mut analyzed = analyze_segment(reader, segment_index + 1, segment, &init)?;
         analyzed.retain_sap_type(&existing_top_level_sidxs, &init.timing_track, segment_index);
         analyzed_segments.push(analyzed);
     }
@@ -917,14 +913,7 @@ where
 
     let mut analyzed_segments = Vec::with_capacity(segments.len());
     for (segment_index, segment) in segments.iter().enumerate() {
-        let mut analyzed = analyze_segment_async(
-            reader,
-            segment_index + 1,
-            segment,
-            init.timing_track.track_id,
-            &init.trex,
-        )
-        .await?;
+        let mut analyzed = analyze_segment_async(reader, segment_index + 1, segment, &init).await?;
         analyzed.retain_sap_type(&existing_top_level_sidxs, &init.timing_track, segment_index);
         analyzed_segments.push(analyzed);
     }
@@ -1265,13 +1254,20 @@ where
         let mdhd = require_single_nested_child_as::<_, Mdhd>(reader, &trak, MDIA, MDHD)?;
         let handler_type = extract_optional_handler_type(reader, &trak)?;
         tracks.push(InitTrackInfo {
+            trak,
             track_id: tkhd.track_id,
             handler_type,
             timescale: mdhd.timescale,
         });
     }
 
-    let timing_track = select_timing_track(&tracks)?;
+    let (timing_track, trak) = select_timing_track(&tracks)?;
+    let edits = extract_box_as::<_, Elst>(
+        reader,
+        Some(&trak),
+        BoxPath::from([FourCc::from_bytes(*b"edts"), FourCc::from_bytes(*b"elst")]),
+    )?;
+    let trim = presentation_trim(&edits).unwrap_or_default();
     let trex = extract_box_as::<_, Trex>(reader, Some(&mvex), BoxPath::from([TREX]))?
         .into_iter()
         .find(|entry| entry.track_id == timing_track.track_id)
@@ -1279,7 +1275,11 @@ where
             track_id: timing_track.track_id,
         })?;
 
-    Ok(InitAnalysis { timing_track, trex })
+    Ok(InitAnalysis {
+        timing_track,
+        trex,
+        trim,
+    })
 }
 
 #[cfg(feature = "async")]
@@ -1303,13 +1303,21 @@ where
             require_single_nested_child_as_async::<_, Mdhd>(reader, &trak, MDIA, MDHD).await?;
         let handler_type = extract_optional_handler_type_async(reader, &trak).await?;
         tracks.push(InitTrackInfo {
+            trak,
             track_id: tkhd.track_id,
             handler_type,
             timescale: mdhd.timescale,
         });
     }
 
-    let timing_track = select_timing_track(&tracks)?;
+    let (timing_track, trak) = select_timing_track(&tracks)?;
+    let edits = extract_box_as_async::<_, Elst>(
+        reader,
+        Some(&trak),
+        BoxPath::from([FourCc::from_bytes(*b"edts"), FourCc::from_bytes(*b"elst")]),
+    )
+    .await?;
+    let trim = presentation_trim(&edits).unwrap_or_default();
     let trex = extract_box_as_async::<_, Trex>(reader, Some(&mvex), BoxPath::from([TREX]))
         .await?
         .into_iter()
@@ -1318,10 +1326,25 @@ where
             track_id: timing_track.track_id,
         })?;
 
-    Ok(InitAnalysis { timing_track, trex })
+    Ok(InitAnalysis {
+        timing_track,
+        trex,
+        trim,
+    })
 }
 
-fn select_timing_track(tracks: &[InitTrackInfo]) -> Result<SidxTimingTrackInfo, SidxAnalysisError> {
+// An empty edit or a multi-edit timeline is not a simple leading media trim.
+pub(crate) fn presentation_trim(lists: &[Elst]) -> Option<u64> {
+    let [list] = lists else { return None };
+    let [edit] = list.entries.as_slice() else {
+        return None;
+    };
+    (edit.media_rate_integer == 1 && list.media_time(0) > 0).then(|| list.media_time(0) as u64)
+}
+
+fn select_timing_track(
+    tracks: &[InitTrackInfo],
+) -> Result<(SidxTimingTrackInfo, BoxInfo), SidxAnalysisError> {
     let track = tracks
         .iter()
         .find(|track| track.handler_type == Some(VIDE))
@@ -1329,11 +1352,14 @@ fn select_timing_track(tracks: &[InitTrackInfo]) -> Result<SidxTimingTrackInfo, 
         .or_else(|| tracks.first())
         .ok_or(SidxAnalysisError::MissingTracks)?;
 
-    Ok(SidxTimingTrackInfo {
-        track_id: track.track_id,
-        handler_type: track.handler_type,
-        timescale: track.timescale,
-    })
+    Ok((
+        SidxTimingTrackInfo {
+            track_id: track.track_id,
+            handler_type: track.handler_type,
+            timescale: track.timescale,
+        },
+        track.trak,
+    ))
 }
 
 fn extract_optional_handler_type<R>(
@@ -1820,8 +1846,7 @@ fn analyze_segment<R>(
     reader: &mut R,
     segment_index: usize,
     segment: &SegmentAccumulator,
-    timing_track_id: u32,
-    trex: &Trex,
+    init: &InitAnalysis,
 ) -> Result<SidxMediaSegment, SidxAnalysisError>
 where
     R: Read + Seek,
@@ -1836,7 +1861,12 @@ where
                 segment_offset: segment.first_box.offset(),
             })?;
 
-    let mut timing = SegmentTiming::default();
+    let timing_track_id = init.timing_track.track_id;
+    let trex = &init.trex;
+    let mut timing = SegmentTiming {
+        trim: init.trim,
+        ..Default::default()
+    };
     let mut timing_fragment_count = 0;
     for moof in &segment.moofs {
         let trafs = extract_boxes(reader, Some(moof), &[BoxPath::from([TRAF])])?;
@@ -1889,8 +1919,7 @@ async fn analyze_segment_async<R>(
     reader: &mut R,
     segment_index: usize,
     segment: &SegmentAccumulator,
-    timing_track_id: u32,
-    trex: &Trex,
+    init: &InitAnalysis,
 ) -> Result<SidxMediaSegment, SidxAnalysisError>
 where
     R: AsyncReadSeek,
@@ -1905,7 +1934,12 @@ where
                 segment_offset: segment.first_box.offset(),
             })?;
 
-    let mut timing = SegmentTiming::default();
+    let timing_track_id = init.timing_track.track_id;
+    let trex = &init.trex;
+    let mut timing = SegmentTiming {
+        trim: init.trim,
+        ..Default::default()
+    };
     let mut timing_fragment_count = 0;
     for moof in &segment.moofs {
         let trafs = extract_boxes_async(reader, Some(moof), &[BoxPath::from([TRAF])]).await?;
@@ -1989,12 +2023,17 @@ fn validate_trun_sample_count(
 
 #[derive(Default)]
 struct SegmentTiming {
+    trim: u64,
     first_tfdt: Option<u64>,
     first_dts: Option<u64>,
     earliest: Option<i128>,
     starts_with_sap: bool,
     first_sap: Option<i128>,
     duration: u64,
+}
+
+fn is_sync_sample(flags: u32) -> bool {
+    flags & 0x0001_0000 == 0 && (flags >> 24) & 3 != 1
 }
 
 impl SegmentTiming {
@@ -2010,7 +2049,9 @@ impl SegmentTiming {
         timing_fragment_count: usize,
     ) -> SidxMediaSegment {
         let base_decode_time = self.first_dts.or(self.first_tfdt).unwrap_or_default();
-        let earliest = self.earliest.unwrap_or(i128::from(base_decode_time));
+        let earliest = self
+            .earliest
+            .unwrap_or(i128::from(base_decode_time.saturating_sub(self.trim)));
         SidxMediaSegment {
             first_box: segment.first_box,
             first_moof_offset: first_moof.offset(),
@@ -2026,15 +2067,33 @@ impl SegmentTiming {
         }
     }
 
-    fn observe_sample(&mut self, pts: i128, flags: u32) {
-        let sync = flags & 0x0001_0000 == 0 && (flags >> 24) & 3 != 1;
-        if self.earliest.is_none() {
-            self.starts_with_sap = sync;
+    // A group of consecutive samples with the same flags and no composition
+    // offsets can be clipped as one interval, even for a count-only trun.
+    fn observe_interval(
+        &mut self,
+        pts: i128,
+        duration: u64,
+        flags: u32,
+    ) -> Result<(), SidxAnalysisError> {
+        let start = pts - i128::from(self.trim);
+        let clipped = if self.trim > 0 {
+            (-start).clamp(0, i128::from(duration)) as u64
+        } else {
+            0
+        };
+        if self.trim > 0 && start < 0 && clipped == duration {
+            return Ok(());
         }
-        self.earliest = Some(self.earliest.map_or(pts, |old| old.min(pts)));
-        if sync {
-            self.first_sap.get_or_insert(pts);
+        let visible_pts = start + i128::from(clipped);
+        self.duration = checked_add(self.duration, duration - clipped, "segment duration")?;
+        self.earliest = Some(
+            self.earliest
+                .map_or(visible_pts, |old| old.min(visible_pts)),
+        );
+        if is_sync_sample(flags) {
+            self.first_sap.get_or_insert(visible_pts);
         }
+        Ok(())
     }
 
     fn observe_run(
@@ -2047,7 +2106,8 @@ impl SegmentTiming {
         if trun.sample_count == 0 {
             return Ok(());
         }
-        if self.first_dts.is_none() {
+        let first_run = self.first_dts.is_none();
+        if first_run {
             self.first_dts =
                 Some(
                     u64::try_from(*dts).map_err(|_| SidxAnalysisError::NumericOverflow {
@@ -2070,14 +2130,24 @@ impl SegmentTiming {
         } else {
             default_flags
         };
-        let start = *dts;
+        if first_run {
+            // Access at the decode boundary still depends on the encoded preroll.
+            self.starts_with_sap =
+                is_sync_sample(if trun.flags() & TRUN_SAMPLE_FLAGS_PRESENT != 0 {
+                    trun.entries[0].sample_flags
+                } else {
+                    first_flags
+                });
+        }
         if trun.entries.is_empty() {
-            // All later samples have identical flags, zero composition offset and nondecreasing PTS.
-            self.observe_sample(start, first_flags);
+            let duration = u64::from(default_duration);
+            self.observe_interval(*dts, duration, first_flags)?;
+            *dts += i128::from(duration);
             if trun.sample_count > 1 {
-                self.observe_sample(start + i128::from(default_duration), default_flags);
+                let remaining = duration * u64::from(trun.sample_count - 1);
+                self.observe_interval(*dts, remaining, default_flags)?;
+                *dts += i128::from(remaining);
             }
-            *dts += i128::from(trun.sample_count) * i128::from(default_duration);
         } else {
             for (index, entry) in trun.entries.iter().enumerate() {
                 let flags = if trun.flags() & TRUN_SAMPLE_FLAGS_PRESENT != 0 {
@@ -2092,17 +2162,15 @@ impl SegmentTiming {
                 } else {
                     0
                 };
-                self.observe_sample(*dts + i128::from(offset), flags);
                 let duration = if trun.flags() & TRUN_SAMPLE_DURATION_PRESENT != 0 {
                     entry.sample_duration
                 } else {
                     default_duration
                 };
+                self.observe_interval(*dts + i128::from(offset), u64::from(duration), flags)?;
                 *dts += i128::from(duration);
             }
         }
-        // A run has at most u32::MAX samples, each at most u32::MAX ticks.
-        self.duration = checked_add(self.duration, (*dts - start) as u64, "segment duration")?;
         Ok(())
     }
 }

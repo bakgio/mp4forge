@@ -119,8 +119,8 @@ TrueHD, leading-sync MHAS MPEG-H, IAMF, H.263 elementary video, MPEG-2 elementar
 H.264 Annex B, H.265 Annex B, VVC Annex B, raw AV1 OBU, raw AV1 Annex B, IVF-backed AV1, IVF-backed VP8, IVF-backed VP9,
 JPEG still images, PNG still images, WAVE/AIFF/AIFC PCM, native FLAC, Ogg-backed FLAC,
 Ogg-backed Opus, Ogg-backed Vorbis, Ogg-backed Speex, Ogg-backed Theora, and CAF-backed ALAC.
-Broader DTS-family
-sample-entry variants remain supported through MP4 track import, and the broader demux-backed
+AIFC A-law and ?-law inputs decode to 16-bit little-endian PCM. Each decoded PCM frame
+lasts one tick at the track sample rate. Broader DTS-family sample-entry variants remain supported through MP4 track import, and the broader demux-backed
 path-only families continue to move over behind the same public shape.
 MP4-track merges continue to cover the broader registered sample-entry families because they
 preserve encoded sample-entry bytes from the source file, and mixed video/audio/text/subtitle jobs
@@ -136,7 +136,16 @@ E-AC-3, AC-4, ALAC, DTS-family entries, FLAC, IAMF, MPEG-H, or PCM, including en
 that preserve those original sample-entry formats. Subtitle and text tracks remain unsupported in
 the current divide output model. Pass `-validate` when you want the same probe-driven layout
 checks without creating any output files. HLS and DASH use decoder configuration for HEVC, AV1,
-VP8, VP9, and IAMF codec strings when available. For a single unit-rate edit, segment durations
+VP8, VP9, Dolby Vision, and IAMF codec strings when available. Compatible Dolby Vision streams
+retain their base codec and advertise the supplemental codec and profile separately. HLS resolution
+accounts for non-square pixels. DASH retains coded dimensions and signals the aspect ratios.
+
+Audio-only HLS output normally includes just the media playlists. Use \`--hls-audio-only-master\`
+to add a root playlist and \`--hls-master-playlist-name <name.m3u8>\` to choose its name.
+DASH includes known audio channel counts or layouts. Both DASH segment templates and lists
+use a timeline rounded at cumulative segment boundaries.
+
+For a single unit-rate edit with a positive media start, \`divide\` and top-level \`sidx\` refresh
 count the visible portion of each sample, including reordered video frames. Media bytes are preserved.
 
 `dump` defaults to the existing human-readable tree view. Pass `-format json` or `-format yaml` for

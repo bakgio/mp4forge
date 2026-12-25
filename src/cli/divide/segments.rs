@@ -177,10 +177,12 @@ impl Segment {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
             }
         }
-        let duration = *track
-            .segment_durations
+        let ticks = *track
+            .timeline
+            .ticks
             .get(index - track.first_segment_index)
             .ok_or_else(|| invalid("fragment count changed during division"))?;
+        let duration = track.timeline.seconds(ticks);
         if duration > 0.0 {
             track.bandwidth = track
                 .bandwidth

@@ -12130,9 +12130,9 @@ impl CodecBox for WaveAudioData {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct OpaqueCodecSpecificData {
+pub(crate) struct OpaqueCodecSpecificData {
     box_type: FourCc,
-    data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
 }
 
 impl Default for OpaqueCodecSpecificData {
