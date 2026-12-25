@@ -355,6 +355,7 @@ fn dump_command_usage_lists_only_supported_options() {
             "  -a                     Show full content for supported boxes\n",
             "  -format <text|json|yaml>  Output format (default: text)\n",
             "  -path <box/path>      Dump only matched parsed subtrees (repeatable)\n",
+            "  --fragments-info <FILE> Read track defaults from an initialization segment\n",
             "  -offset                Show box offsets\n",
             "  -hex                   Use hexadecimal size and offset values\n",
         )
@@ -744,6 +745,53 @@ fn dump_resolves_ambiguous_sample_metadata_only_for_the_matching_track() {
             .unwrap_err();
         assert!(err.to_string().contains("ambiguous"), "{err}");
     }
+    let separate = write_temp_file("dump-media", &fragment(1));
+    let mismatched = write_temp_file("dump-mismatched", &fragment(2));
+    let run = |args: &[&str]| {
+        let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let result = dump::run(&args, &mut out, &mut err);
+        (
+            result,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+    let init_path = fixture_path("sample_init.encv.mp4");
+    let metadata = init_path.to_str().unwrap();
+    let media = separate.to_str().unwrap();
+    for format in ["text", "json", "yaml"] {
+        let (code, text, error) = run(&[
+            "--fragments-info",
+            metadata,
+            "--format",
+            format,
+            "-path",
+            "moof/traf/senc",
+            media,
+        ]);
+        assert_eq!(code, 0, "{error}");
+        assert!(text.contains("senc") && !text.contains("moov"), "{text}");
+    }
+    assert!(run(&[media]).2.contains("ambiguous"));
+    assert!(
+        run(&["--fragments-info", metadata, mismatched.to_str().unwrap()])
+            .2
+            .contains("no matching track")
+    );
+    assert!(run(&["--fragments-info"]).2.contains("missing value"));
+    assert!(
+        run(&[
+            "--fragments-info",
+            metadata,
+            "--fragments-info",
+            metadata,
+            media
+        ])
+        .2
+        .contains("only be provided once")
+    );
     let mut reader = Cursor::new([init, fragment(1)].concat());
     let mut text = Vec::new();
     dump::dump_reader_paths(&mut reader, &options, &paths, &mut text).unwrap();

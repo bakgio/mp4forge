@@ -63,7 +63,7 @@ fn divide_command_writes_playlists_and_segments() {
         master_playlist,
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -139,7 +139,7 @@ fn divide_command_writes_hls_with_base_url_event_type_and_start_offset() {
         read_text(&output_dir.join("playlist.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
             "https://cdn.example.invalid/hls/video/playlist.m3u8\n"
         )
     );
@@ -218,7 +218,7 @@ fn divide_command_writes_manifest_name_overrides() {
         read_text(&output_dir.join("master.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
             "video/media.m3u8\n"
         )
     );
@@ -679,7 +679,7 @@ fn divide_command_derives_master_playlist_signaling_from_probe_metadata() {
         concat!(
             "#EXTM3U\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"6\"\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.4d401f,mp4a.40.5\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.5\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -714,7 +714,7 @@ fn divide_command_writes_multi_audio_group_outputs() {
             "#EXTM3U\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"2\"\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=NO,CHANNELS=\"6\"\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -776,7 +776,7 @@ fn divide_command_prefers_default_language_for_hls_and_dash() {
             "#EXTM3U\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=NO,LANGUAGE=\"eng\",CHANNELS=\"2\"\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=YES,LANGUAGE=\"fra\",CHANNELS=\"6\"\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -834,6 +834,17 @@ fn divide_command_matches_shared_fragmented_fixture_outputs() {
         read_text(&output_dir.join("playlist.m3u8")),
         read_golden("cli_divide/sample_fragmented/master.m3u8")
     );
+    for (folder, id) in [("video", 1), ("audio", 2)] {
+        let init = fs::read(output_dir.join(folder).join("init.mp4")).unwrap();
+        let defaults =
+            mp4forge::extract::extract_box_as_bytes::<mp4forge::boxes::iso14496_12::Trex>(
+                &init,
+                BoxPath::parse("moov/mvex/trex").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].track_id, id);
+    }
     assert_eq!(
         read_text(&output_dir.join("video").join("playlist.m3u8")),
         read_golden("cli_divide/sample_fragmented/video.m3u8")
@@ -1168,7 +1179,7 @@ fn divide_command_derives_master_playlist_signaling_from_broader_codec_metadata(
         assert_eq!(
             read_text(&output_dir.join("playlist.m3u8")),
             format!(
-                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"{channels}\"\n#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"{codecs}\",RESOLUTION=640x360,AUDIO=\"audio\"\nvideo/playlist.m3u8\n"
+                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"{channels}\"\n#EXT-X-STREAM-INF:BANDWIDTH=1392,CODECS=\"{codecs}\",RESOLUTION=640x360,AUDIO=\"audio\"\nvideo/playlist.m3u8\n"
             ),
             "case={name}"
         );
@@ -1209,7 +1220,7 @@ fn divide_command_writes_supported_broader_video_family_outputs() {
         assert_eq!(
             read_text(&output_dir.join("playlist.m3u8")),
             format!(
-                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"{codec}\",RESOLUTION=640x360\nvideo/playlist.m3u8\n"
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=704,CODECS=\"{codec}\",RESOLUTION=640x360\nvideo/playlist.m3u8\n"
             ),
             "case={name}"
         );
@@ -2901,4 +2912,101 @@ fn divide_recognizes_contiguous_legacy_offsets_only_when_inheritance_cannot_fit(
             .unwrap()
             .ends_with(b"right")
     );
+}
+
+#[test]
+fn divide_accounts_for_audio_priming_and_counts_only_the_largest_audio_rendition() {
+    use mp4forge::boxes::iso14496_12::{Elst, ElstEntry};
+    let mut list = Elst::default();
+    list.entry_count = 1;
+    list.entries = vec![ElstEntry {
+        media_time_v0: 250,
+        media_rate_integer: 1,
+        ..Default::default()
+    }];
+    let edit = encode_raw_box(fourcc("edts"), &encode_supported_box(&list, &[]));
+    let trak = build_audio_trak(3, 2, 0x40, &[0x11, 0xb0]);
+    let edited = encode_raw_box(fourcc("trak"), &[&trak[8..], &edit].concat());
+    let data = build_fragmented_input_file(
+        vec![
+            build_video_trak_with_profile(1, 640, 360, 100, 0, 31),
+            build_audio_trak(2, 2, 0x40, &[0x11, 0x90]),
+            edited,
+        ],
+        vec![
+            build_track_segment(1, 0, 1000, 8),
+            build_track_segment(2, 0, 1000, 6),
+            build_track_segment(3, 0, 1000, 7),
+            build_track_segment(3, 1000, 1000, 7),
+        ],
+    );
+    let dir = temp_output_dir("edited-divide");
+    divide::divide_reader(&mut std::io::Cursor::new(data), &dir).unwrap();
+    let durations = read_text(&dir.join("audio_3/playlist.m3u8"));
+    assert!(durations.contains("#EXTINF:0.750000,\n0.mp4\n#EXTINF:1.000000,\n1.mp4"));
+    let video = fs::metadata(dir.join("video/0.mp4")).unwrap().len() * 8;
+    let audio = (fs::metadata(dir.join("audio_3/0.mp4")).unwrap().len() * 8 * 4).div_ceil(3);
+    let master = read_text(&dir.join("playlist.m3u8"));
+    assert!(master.contains(&format!("BANDWIDTH={},", video + audio)));
+    assert!(master.contains("CHANNELS=\"6\""));
+    let dash = read_text(&dir.join("manifest.mpd"));
+    assert!(dash.contains("<S d=\"750000\" />"));
+    assert!(dash.contains(&format!("bandwidth=\"{audio}\"")));
+}
+
+#[test]
+fn mux_imports_the_selected_run_from_a_shared_legacy_fragment() {
+    use mp4forge::mux::MuxMp4TrackSelector;
+    let build = |first| {
+        encode_raw_box(
+            fourcc("moof"),
+            &[
+                split_traf(1, 3, Some(first), None),
+                split_traf(2, 5, Some(first + 3), None),
+            ]
+            .concat(),
+        )
+    };
+    let start = (build(0).len() + 8) as i32;
+    let mut init = fs::read(fixture_path("sample_fragmented.mp4")).unwrap();
+    init.truncate(init.windows(4).position(|w| w == b"moof").unwrap() - 4);
+    let mut padded = b"vidwrong".to_vec();
+    padded.resize(start as usize + 6, 0);
+    padded.extend(b"right");
+    for (media, expected) in [(b"vidsound".as_slice(), b"sound"), (&padded, b"right")] {
+        let input = write_temp_file(
+            "mux-shared",
+            &[
+                init.clone(),
+                build(start),
+                encode_raw_box(fourcc("mdat"), media),
+            ]
+            .concat(),
+        );
+        let request = MuxRequest::new(vec![MuxTrackSpec::mp4(
+            &input,
+            MuxMp4TrackSelector::Audio { occurrence: 1 },
+        )]);
+        let output = write_temp_file("mux-flat", &[]);
+        let verify = || {
+            let payloads = mp4forge::extract::extract_box_payload_bytes(
+                &mut fs::File::open(&output).unwrap(),
+                None,
+                BoxPath::parse("mdat").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(payloads, [expected.to_vec()]);
+        };
+        mux_to_path(&request, &output).unwrap();
+        verify();
+        #[cfg(feature = "async")]
+        {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(mp4forge::mux::mux_to_path_async(&request, &output))
+                .unwrap();
+            verify();
+        }
+    }
 }

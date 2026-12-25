@@ -1489,7 +1489,7 @@ where
 {
     reader.seek(SeekFrom::Start(0))?;
     let summary = probe_detailed(reader)?;
-    let plans = collect_track_plans(&summary)?;
+    let plans = collect_track_plans(reader, &summary)?;
     segments::validate(reader, &plans)?;
     Ok(plans)
 }
@@ -1546,7 +1546,41 @@ fn build_track_outputs(
     Ok(tracks)
 }
 
-fn collect_track_plans(
+// The public probe summary omits the edit rate. Check it before treating
+// a positive media start as encoder priming instead of a dwell or a splice.
+fn audio_priming<R: Read + Seek>(
+    reader: &mut R,
+    summary: &DetailedProbeInfo,
+) -> Result<BTreeMap<u32, u64>, DivideError> {
+    use crate::boxes::iso14496_12::Elst;
+    use crate::extract::{extract_box_as, extract_boxes};
+    let mut trims = BTreeMap::new();
+    if !summary
+        .tracks
+        .iter()
+        .any(|t| matches!(t.summary.edit_list.as_slice(), [edit] if edit.media_time > 0))
+    {
+        return Ok(trims);
+    }
+    for trak in extract_boxes(reader, None, &[BoxPath::from([MOOV, TRAK])])? {
+        let lists = extract_box_as::<_, Elst>(
+            reader,
+            Some(&trak),
+            BoxPath::from([FourCc::from_bytes(*b"edts"), FourCc::from_bytes(*b"elst")]),
+        )?;
+        if let [list] = lists.as_slice()
+            && let [edit] = list.entries.as_slice()
+            && edit.media_rate_integer == 1
+            && list.media_time(0) > 0
+        {
+            trims.insert(trak_track_id(reader, &trak)?, list.media_time(0) as u64);
+        }
+    }
+    Ok(trims)
+}
+
+fn collect_track_plans<R: Read + Seek>(
+    reader: &mut R,
     summary: &DetailedProbeInfo,
 ) -> Result<Vec<ValidatedTrackPlan>, DivideError> {
     let active_track_ids = summary
@@ -1566,6 +1600,7 @@ fn collect_track_plans(
 
     let mut tracks = BTreeMap::new();
     let mut selected_video_track_id = None;
+    let trims = audio_priming(reader, summary)?;
 
     for track in &summary.tracks {
         if !active_track_ids.contains(&track.summary.track_id) {
@@ -1587,18 +1622,41 @@ fn collect_track_plans(
             DivideTrackRole::Audio => {}
         }
 
-        let segment_durations = summary
+        let trim = match layout.role {
+            DivideTrackRole::Audio => trims
+                .get(&track.summary.track_id)
+                .copied()
+                .unwrap_or_default(),
+            DivideTrackRole::Video => 0,
+        };
+        let mut segment_durations = Vec::new();
+        let mut next_decode_time = 0;
+        for segment in summary
             .segments
             .iter()
-            .filter(|segment| segment.track_id == track.summary.track_id)
-            .map(|segment| {
-                if track.summary.timescale == 0 {
-                    0.0
-                } else {
-                    segment.duration as f64 / f64::from(track.summary.timescale)
-                }
-            })
-            .collect::<Vec<_>>();
+            .filter(|s| s.track_id == track.summary.track_id)
+        {
+            // In the absence of tfdt, decode time continues from the preceding fragment.
+            let start = if segment.base_media_decode_time == 0 {
+                next_decode_time
+            } else {
+                segment.base_media_decode_time
+            };
+            next_decode_time = start.saturating_add(segment.duration);
+            let clipped =
+                trim.saturating_sub(start.saturating_add_signed(segment.composition_time_offset));
+            if clipped >= segment.duration && segment.duration != 0 {
+                return Err(invalid_input(format!(
+                    "the edit on track {} removes an entire media segment",
+                    track.summary.track_id
+                )));
+            }
+            segment_durations.push(if track.summary.timescale == 0 {
+                0.0
+            } else {
+                segment.duration.saturating_sub(clipped) as f64 / f64::from(track.summary.timescale)
+            });
+        }
 
         tracks.insert(
             track.summary.track_id,
@@ -1772,7 +1830,9 @@ where
         let child = BoxInfo::read(reader)?;
         remaining_size = remaining_size.saturating_sub(child.size());
 
-        if child.box_type() == TRAK {
+        if child.box_type() == segments::MVEX {
+            segments::write_mvex(reader, child, tracks)?;
+        } else if child.box_type() == TRAK {
             let track_id = trak_track_id(reader, &child)?;
             if let Some(track) = tracks.get_mut(&track_id) {
                 let bytes = read_raw_box_bytes(reader, &child)?;
@@ -1934,7 +1994,13 @@ fn write_hls_playlists(
         write!(
             master,
             "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"",
-            video.bandwidth,
+            video.bandwidth.saturating_add(
+                audio_tracks
+                    .iter()
+                    .map(|track| track.bandwidth)
+                    .max()
+                    .unwrap_or_default()
+            ),
             master_playlist_codecs(video, &audio_tracks)
         )?;
         if let (Some(width), Some(height)) = (video.width, video.height) {

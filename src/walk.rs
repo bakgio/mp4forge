@@ -996,7 +996,7 @@ where
 {
     if path.is_empty() && info.box_type() == FTYP {
         let ftyp = decode_box::<_, Ftyp>(reader, info)?;
-        if ftyp.has_compatible_brand(QT_BRAND) {
+        if ftyp.has_brand(QT_BRAND) {
             info.set_lookup_context(info.lookup_context().with_quicktime_compatible(true));
         }
     }
@@ -1023,7 +1023,7 @@ where
 {
     if path.is_empty() && info.box_type() == FTYP {
         let ftyp = decode_box_async::<_, Ftyp>(reader, info).await?;
-        if ftyp.has_compatible_brand(QT_BRAND) {
+        if ftyp.has_brand(QT_BRAND) {
             info.set_lookup_context(info.lookup_context().with_quicktime_compatible(true));
         }
     }

@@ -2855,6 +2855,11 @@ impl Default for Ftyp {
 }
 
 impl Ftyp {
+    /// Returns whether the brand is the major brand or a listed compatible brand.
+    pub fn has_brand(&self, brand: FourCc) -> bool {
+        self.major_brand == brand || self.compatible_brands.contains(&brand)
+    }
+
     /// Adds `brand` if it is not already listed as compatible.
     pub fn add_compatible_brand(&mut self, brand: FourCc) {
         if !self.has_compatible_brand(brand) {
@@ -2960,6 +2965,13 @@ pub struct Styp {
     pub major_brand: FourCc,
     pub minor_version: u32,
     pub compatible_brands: Vec<FourCc>,
+}
+
+impl Styp {
+    /// Returns whether the brand is the major brand or a listed compatible brand.
+    pub fn has_brand(&self, brand: FourCc) -> bool {
+        self.major_brand == brand || self.compatible_brands.contains(&brand)
+    }
 }
 
 impl Default for Styp {

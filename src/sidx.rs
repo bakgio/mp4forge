@@ -1602,11 +1602,10 @@ where
 }
 
 fn is_chunk_marker(styp: &Styp) -> bool {
-    let has = |brand| styp.major_brand == brand || styp.compatible_brands.contains(&brand);
-    !has(FourCc::from_bytes(*b"cmfs"))
+    !styp.has_brand(FourCc::from_bytes(*b"cmfs"))
         && [*b"cmfl", *b"cmfr", *b"cmff"]
             .into_iter()
-            .any(|b| has(FourCc::from_bytes(b)))
+            .any(|b| styp.has_brand(FourCc::from_bytes(b)))
 }
 
 #[derive(Default)]

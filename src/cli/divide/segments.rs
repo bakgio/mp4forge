@@ -2,8 +2,7 @@
 
 use super::*;
 use crate::boxes::iso14496_12::{
-    TFHD_BASE_DATA_OFFSET_PRESENT, TFHD_DEFAULT_BASE_IS_MOOF, TFHD_DEFAULT_SAMPLE_SIZE_PRESENT,
-    TRUN_DATA_OFFSET_PRESENT, TRUN_SAMPLE_SIZE_PRESENT, Trex, Trun,
+    TFHD_BASE_DATA_OFFSET_PRESENT, TFHD_DEFAULT_BASE_IS_MOOF, TRUN_DATA_OFFSET_PRESENT, Trex, Trun,
 };
 use crate::codec::{CodecBox, ImmutableBox, MutableBox, marshal, unmarshal};
 use crate::header::box_header_size_for_payload;
@@ -11,7 +10,7 @@ use crate::header::box_header_size_for_payload;
 const TRAF: FourCc = FourCc::from_bytes(*b"traf");
 const TRUN: FourCc = FourCc::from_bytes(*b"trun");
 const TREX: FourCc = FourCc::from_bytes(*b"trex");
-const MVEX: FourCc = FourCc::from_bytes(*b"mvex");
+pub(super) const MVEX: FourCc = FourCc::from_bytes(*b"mvex");
 
 fn invalid(message: &str) -> DivideError {
     invalid_input(message.to_owned())
@@ -58,11 +57,41 @@ fn add_typed<B: CodecBox>(buf: &mut Vec<u8>, value: &B) -> Result<(), DivideErro
     Ok(())
 }
 
+pub(super) fn write_mvex<R: Read + Seek>(
+    reader: &mut R,
+    info: BoxInfo,
+    tracks: &mut BTreeMap<u32, TrackOutput>,
+) -> Result<(), DivideError> {
+    let placeholder = BoxInfo::new(MVEX, info.header_size()).with_header_size(info.header_size());
+    for track in tracks.values_mut() {
+        track.init_writer.start_box(placeholder)?;
+    }
+    for child in children(reader, info)? {
+        if child.box_type() == TREX {
+            let defaults: Trex = decode(reader, child)?;
+            if let Some(track) = tracks.get_mut(&defaults.track_id) {
+                track
+                    .init_writer
+                    .write_all(&read_raw_box_bytes(reader, &child)?)?;
+            }
+        } else {
+            let bytes = read_raw_box_bytes(reader, &child)?;
+            for track in tracks.values_mut() {
+                track.init_writer.write_all(&bytes)?;
+            }
+        }
+    }
+    for track in tracks.values_mut() {
+        track.init_writer.end_box()?;
+    }
+    info.seek_to_end(reader)?;
+    Ok(())
+}
+
 struct Segment {
     track: u32,
     metadata: Vec<u8>,
     ranges: Vec<(u64, u64)>,
-    media_size: u64,
 }
 
 impl Segment {
@@ -87,7 +116,7 @@ impl Segment {
         if duration > 0.0 {
             track.bandwidth = track
                 .bandwidth
-                .max((self.media_size as f64 * 8.0 / duration) as u64);
+                .max((file.stream_position()? as f64 * 8.0 / duration).ceil() as u64);
         }
         track.next_segment_index = index.checked_add(1).ok_or(DivideError::NumericOverflow)?;
         Ok(())
@@ -107,27 +136,19 @@ impl Fragment<'_> {
         &mut self,
         reader: &mut R,
         parts: &[BoxInfo],
-        mut header: Tfhd,
+        header: Tfhd,
     ) -> Result<Segment, DivideError> {
         let flags = header.flags();
-        let mut base = if flags & TFHD_BASE_DATA_OFFSET_PRESENT != 0 {
-            header.base_data_offset
-        } else if flags & TFHD_DEFAULT_BASE_IS_MOOF != 0 {
-            self.moof.offset()
-        } else {
-            self.previous_end
-        };
-        let default_size = if flags & TFHD_DEFAULT_SAMPLE_SIZE_PRESENT != 0 {
-            header.default_sample_size
-        } else {
-            self.defaults
-                .get(&header.track_id)
-                .copied()
-                .unwrap_or_default()
-        };
-        header.set_flags((flags & !TFHD_BASE_DATA_OFFSET_PRESENT) | TFHD_DEFAULT_BASE_IS_MOOF);
+        let trex_size = self
+            .defaults
+            .get(&header.track_id)
+            .copied()
+            .unwrap_or_default();
+        let mut rebased = header.clone();
+        rebased.set_flags((flags & !TFHD_BASE_DATA_OFFSET_PRESENT) | TFHD_DEFAULT_BASE_IS_MOOF);
         let mut traf = Vec::new();
-        add_typed(&mut traf, &header)?;
+        add_typed(&mut traf, &rebased)?;
+        let mut base = self.previous_end;
         let mut next = base;
         let mut size = 0u64;
         let mut ranges = Vec::new();
@@ -137,35 +158,23 @@ impl Fragment<'_> {
                 TFHD => {}
                 TRUN => {
                     let mut run: Trun = decode(reader, part)?;
-                    let length = if run.flags() & TRUN_SAMPLE_SIZE_PRESENT != 0 {
-                        run.entries
-                            .iter()
-                            .map(|sample| u64::from(sample.sample_size))
-                            .sum()
-                    } else {
-                        if run.sample_count > 0 && default_size == 0 {
-                            return Err(invalid("missing sample sizes for divided track run"));
-                        }
-                        u64::from(run.sample_count) * u64::from(default_size)
-                    };
-                    if run.flags() & TRUN_DATA_OFFSET_PRESENT != 0 {
-                        let delta = i64::from(run.data_offset);
+                    let length = crate::fragment::run_size(&run, &header, trex_size)
+                        .ok_or_else(|| invalid("missing sample sizes for divided track run"))?;
+                    if runs.is_empty() {
+                        base = crate::fragment::data_base(
+                            &header,
+                            &self.moof,
+                            self.previous_end,
+                            Some(&self.mdat),
+                            Some(&run),
+                            trex_size,
+                        );
+                        next = base;
+                    }
+                    if run.check_flag(TRUN_DATA_OFFSET_PRESENT) {
                         next = base
-                            .checked_add_signed(delta)
+                            .checked_add_signed(i64::from(run.data_offset))
                             .ok_or(DivideError::NumericOverflow)?;
-                        // Some older files use moof-relative offsets without the base flag.
-                        // Trust that interpretation only if inheritance cannot fit and the
-                        // alternate run starts exactly where the preceding track ended.
-                        if runs.is_empty()
-                            && flags & (TFHD_BASE_DATA_OFFSET_PRESENT | TFHD_DEFAULT_BASE_IS_MOOF)
-                                == 0
-                            && self.moof.offset().checked_add_signed(delta)
-                                == Some(self.previous_end)
-                            && next.saturating_add(length) > self.mdat.offset() + self.mdat.size()
-                        {
-                            base = self.moof.offset();
-                            next = self.previous_end;
-                        }
                     }
                     let end = next
                         .checked_add(length)
@@ -223,7 +232,6 @@ impl Fragment<'_> {
             track: header.track_id,
             metadata,
             ranges,
-            media_size,
         })
     }
 }
@@ -298,7 +306,6 @@ fn visit<R: Read + Seek>(
                             track: header.track_id,
                             metadata: Vec::new(),
                             ranges: vec![(moof.offset(), moof.size() + info.size())],
-                            media_size: info.size(),
                         }
                     } else {
                         fragment.split(reader, &parts, header)?

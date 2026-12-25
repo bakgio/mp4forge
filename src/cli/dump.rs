@@ -226,6 +226,10 @@ where
         writer,
         "  -path <box/path>      Dump only matched parsed subtrees (repeatable)"
     )?;
+    writeln!(
+        writer,
+        "  --fragments-info <FILE> Read track defaults from an initialization segment"
+    )?;
     writeln!(writer, "  -offset                Show box offsets")?;
     writeln!(
         writer,
@@ -264,8 +268,22 @@ where
     R: Read + Seek,
     W: Write,
 {
+    let defaults = sample_encryption_defaults(reader, None).unwrap_or_default();
+    dump_reader_paths_with_defaults(reader, options, paths, writer, &defaults)
+}
+
+fn dump_reader_paths_with_defaults<R, W>(
+    reader: &mut R,
+    options: &DumpOptions,
+    paths: &[BoxPath],
+    writer: &mut W,
+    defaults: &BTreeMap<u64, u8>,
+) -> Result<(), DumpError>
+where
+    R: Read + Seek,
+    W: Write,
+{
     let mut dump_error = None;
-    let defaults = sample_encryption_defaults(reader).unwrap_or_default();
     let result = walk_structure(reader, |handle| {
         let selection = match_dump_paths(paths, handle.path());
         if !selection.include {
@@ -401,7 +419,7 @@ where
     let mut stack = Vec::new();
     let mut dump_error = None;
 
-    let defaults = sample_encryption_defaults(reader).unwrap_or_default();
+    let defaults = sample_encryption_defaults(reader, None).unwrap_or_default();
     let result = walk_structure(reader, |handle| {
         let selection = match_dump_paths(paths, handle.path());
         if !selection.include {
@@ -458,11 +476,23 @@ pub fn build_field_structured_report_paths<R>(
 where
     R: Read + Seek,
 {
+    let defaults = sample_encryption_defaults(reader, None).unwrap_or_default();
+    build_field_structured_report_paths_with_defaults(reader, options, paths, &defaults)
+}
+
+fn build_field_structured_report_paths_with_defaults<R>(
+    reader: &mut R,
+    options: &DumpOptions,
+    paths: &[BoxPath],
+    defaults: &BTreeMap<u64, u8>,
+) -> Result<FieldStructuredDumpReport, DumpError>
+where
+    R: Read + Seek,
+{
     let mut roots = Vec::new();
     let mut stack = Vec::new();
     let mut dump_error = None;
 
-    let defaults = sample_encryption_defaults(reader).unwrap_or_default();
     let result = walk_structure(reader, |handle| {
         let selection = match_dump_paths(paths, handle.path());
         if !selection.include {
@@ -605,9 +635,24 @@ where
     let mut format = None;
     let mut paths = Vec::new();
     let mut input_path = None;
+    let mut init_path = None;
     let mut index = 0usize;
     while index < args.len() {
         match args[index].as_str() {
+            "-fragments-info" | "--fragments-info" => {
+                let value = args
+                    .get(index + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                    .ok_or_else(|| {
+                        DumpError::InvalidArgument("missing value for --fragments-info".into())
+                    })?;
+                if init_path.replace(value).is_some() {
+                    return Err(DumpError::InvalidArgument(
+                        "--fragments-info may only be provided once".into(),
+                    ));
+                }
+                index += 2;
+            }
             "-format" | "--format" => {
                 let Some(value) = args.get(index + 1) else {
                     return Err(DumpError::InvalidArgument(
@@ -673,11 +718,22 @@ where
     };
 
     let mut file = File::open(input_path)?;
+    let defaults = if let Some(path) = init_path {
+        let mut init = File::open(path)?;
+        sample_encryption_defaults(&mut file, Some(&mut init)).map_err(|error| {
+            DumpError::InvalidArgument(format!("cannot resolve --fragments-info: {error}"))
+        })?
+    } else {
+        sample_encryption_defaults(&mut file, None).unwrap_or_default()
+    };
     match format {
         Some(format) => {
-            dump_reader_field_structured_paths(&mut file, &options, &paths, format, stdout)
+            let report = build_field_structured_report_paths_with_defaults(
+                &mut file, &options, &paths, &defaults,
+            )?;
+            write_field_structured_report(stdout, &report, format)
         }
-        None => dump_reader_paths(&mut file, &options, &paths, stdout),
+        None => dump_reader_paths_with_defaults(&mut file, &options, &paths, stdout, &defaults),
     }
 }
 
@@ -731,10 +787,11 @@ fn dump_display_depth_base(path: &BoxPath) -> usize {
     if path.is_empty() { 1 } else { path.len() }
 }
 
-// Resolve track defaults without decoding sample payloads. A standalone segment
-// or a group override must retain the ordinary context-free decoding rules.
+// The initialization metadata may live in a different file. Offsets in the
+// resulting map always refer to the media reader, never to the init segment.
 fn sample_encryption_defaults<R: Read + Seek>(
     reader: &mut R,
+    init: Option<&mut R>,
 ) -> Result<BTreeMap<u64, u8>, crate::extract::ExtractError> {
     use crate::boxes::iso14496_12::{TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, Tfhd, Tkhd, Trex};
     use crate::boxes::iso23001_7::Tenc;
@@ -743,33 +800,55 @@ fn sample_encryption_defaults<R: Read + Seek>(
 
     let mut defaults = BTreeMap::new();
     let mut sizes = BTreeMap::new();
+    let mut tracks = BTreeSet::new();
+    let mut trex = BTreeMap::new();
     let path = |value: &str| BoxPath::parse(value).expect("static box path");
-    for track in extract_boxes(reader, None, &[path("moov/trak")])? {
-        let descriptions = extract_boxes(reader, Some(&track), &[path("mdia/minf/stbl/stsd/*")])?;
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let external = init.is_some();
+    if external && !extract_boxes(reader, None, &[path("moov")])?.is_empty() {
+        return Err(invalid("input already contains initialization metadata").into());
+    }
+    let metadata = init.unwrap_or(&mut *reader);
+    for track in extract_boxes(metadata, None, &[path("moov/trak")])? {
+        let headers = extract_box_as::<_, Tkhd>(metadata, Some(&track), path("tkhd"))?;
+        let [header] = headers.as_slice() else {
+            return Err(invalid("expected one track header").into());
+        };
+        if !tracks.insert(header.track_id) {
+            return Err(invalid("duplicate track ID").into());
+        }
+        let descriptions = extract_boxes(metadata, Some(&track), &[path("mdia/minf/stbl/stsd/*")])?;
         for (index, entry) in descriptions.iter().enumerate() {
             if !matches!(entry.box_type().as_bytes(), b"encv" | b"enca") {
                 continue;
             }
-            let tencs = extract_box_as::<_, Tenc>(reader, Some(entry), path("sinf/schi/tenc"))?;
+            let tencs = extract_box_as::<_, Tenc>(metadata, Some(entry), path("sinf/schi/tenc"))?;
             if let [tenc] = tencs.as_slice()
                 && tenc.default_is_protected == 1
-                && let [tkhd] =
-                    extract_box_as::<_, Tkhd>(reader, Some(&track), path("tkhd"))?.as_slice()
             {
                 sizes.insert(
-                    (tkhd.track_id, index as u32 + 1),
+                    (header.track_id, index as u32 + 1),
                     tenc.default_per_sample_iv_size,
                 );
             }
         }
     }
     if sizes.is_empty() {
+        if external {
+            return Err(
+                invalid("no protected sample descriptions in initialization segment").into(),
+            );
+        }
         return Ok(defaults);
     }
-    let trex = extract_box_as::<_, Trex>(reader, None, path("moov/mvex/trex"))?
-        .into_iter()
-        .map(|entry| (entry.track_id, entry.default_sample_description_index))
-        .collect::<BTreeMap<_, _>>();
+    for entry in extract_box_as::<_, Trex>(metadata, None, path("moov/mvex/trex"))? {
+        if trex
+            .insert(entry.track_id, entry.default_sample_description_index)
+            .is_some()
+        {
+            return Err(invalid("duplicate track defaults").into());
+        }
+    }
     for traf in extract_boxes(reader, None, &[path("moof/traf")])? {
         let headers = extract_box_as::<_, Tfhd>(reader, Some(&traf), path("tfhd"))?;
         let [header] = headers.as_slice() else {
@@ -780,14 +859,22 @@ fn sample_encryption_defaults<R: Read + Seek>(
         } else {
             trex.get(&header.track_id).copied().unwrap_or(1)
         };
-        let Some(&size) = sizes.get(&(header.track_id, index)) else {
-            continue;
-        };
         let fields = extract_boxes(
             reader,
             Some(&traf),
             &[path("senc"), path("sbgp"), path("sgpd")],
         )?;
+        let Some(&size) = sizes.get(&(header.track_id, index)) else {
+            if external
+                && fields
+                    .iter()
+                    .any(|info| info.box_type().as_bytes() == b"senc")
+            {
+                return Err(invalid("no matching track and sample description for senc").into());
+            }
+            continue;
+        };
+        // Group overrides can change the IV layout within a single fragment.
         if fields
             .iter()
             .any(|info| info.box_type().as_bytes() != b"senc")

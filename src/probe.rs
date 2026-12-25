@@ -328,7 +328,7 @@ pub struct DetailedTrackInfo {
     pub display_width: Option<u16>,
     /// Display height from the visual sample entry when present.
     pub display_height: Option<u16>,
-    /// Channel count from the audio sample entry when present.
+    /// Channel count from the active decoder configuration, falling back to the audio entry.
     pub channel_count: Option<u16>,
     /// Sample rate from the audio entry or the IAMF media clock, if representable.
     pub sample_rate: Option<u16>,
@@ -791,7 +791,7 @@ pub struct Mp4AudioCodecDetails {
     pub object_type_indication: u8,
     /// AAC audio object type derived from the decoder-specific info payload.
     pub audio_object_type: u8,
-    /// Channel count from the audio sample entry.
+    /// Effective channel count, falling back to the audio sample entry.
     pub channel_count: u16,
     /// Integer sample rate from the audio sample entry when present.
     pub sample_rate: Option<u16>,
@@ -2451,6 +2451,45 @@ pub fn detect_aac_profile(esds: &Esds) -> Result<Option<AacProfileInfo>, ProbeEr
     }))
 }
 
+fn aac_channel_count(esds: &Esds, profile: &AacProfileInfo) -> Option<u16> {
+    if !matches!(profile.object_type_indication, 0x40 | 0x66..=0x68) {
+        return None;
+    }
+    let data = esds.decoder_specific_info()?;
+    let (object_type, bits) = get_audio_object_type_from_slice(data, 0)?;
+    if !matches!(object_type, 1..=6 | 17 | 19 | 20 | 23 | 29 | 39) {
+        return None;
+    }
+    let frequency = read_bits_from_slice(data, bits, 4)?;
+    let offset = bits
+        + match frequency {
+            0..=12 => 4,
+            15 => 28,
+            _ => return None,
+        };
+    match read_bits_from_slice(data, offset, 4)? {
+        1 if profile.audio_object_type == 29 => Some(2), // Parametric stereo.
+        count @ 1..=6 => Some(count as u16),
+        7 => Some(8),
+        _ => None, // A program config element or an unknown layout.
+    }
+}
+
+fn ec3_channel_count(config: &crate::boxes::etsi_ts_102_366::Dec3) -> Option<u16> {
+    // Independent substreams are separate presentations. Count only the first
+    // and its dependent speaker locations, including the vertical pair and center.
+    let stream = config.ec3_substreams.first()?;
+    let mut count = [2, 1, 2, 3, 3, 4, 4, 5][usize::from(stream.acmod)] + u16::from(stream.lfe_on);
+    if stream.num_dep_sub != 0 {
+        for (bit, channels) in [2, 2, 1, 1, 2, 2, 2, 1, 1].into_iter().enumerate() {
+            if stream.chan_loc & (1 << bit) != 0 {
+                count += channels;
+            }
+        }
+    }
+    Some(count)
+}
+
 /// Detects the effective AAC sample rate signaled by one `esds` descriptor stream.
 pub fn detect_aac_effective_sample_rate(esds: &Esds) -> Result<Option<u32>, ProbeError> {
     let Some(decoder_config) = esds.decoder_config_descriptor() else {
@@ -3405,6 +3444,7 @@ fn parse_trak_rich_details(
     let mut audio_sample_entry = None;
     let mut esds = None;
     let mut dops = None;
+    let mut ec3_channels = None;
     let mut dac3 = None;
     let mut pcmc = None;
     let mut xml_subtitle_sample_entry = None;
@@ -3626,6 +3666,9 @@ fn parse_trak_rich_details(
                 track.sample_entry_type = Some(AC_3);
                 audio_sample_entry = Some(downcast_clone::<AudioSampleEntry>(&extracted)?);
             }
+            DEC3 => {
+                ec3_channels = ec3_channel_count(&downcast_clone(&extracted)?);
+            }
             EC_3 => {
                 track.sample_entry_type = Some(EC_3);
                 audio_sample_entry = Some(downcast_clone::<AudioSampleEntry>(&extracted)?);
@@ -3833,7 +3876,11 @@ fn parse_trak_rich_details(
                 rate => Some(rate),
             };
         } else {
-            track.channel_count = Some(entry.channel_count);
+            track.channel_count = match original_format.or(track.sample_entry_type) {
+                Some(EC_3) => ec3_channels,
+                _ => None,
+            }
+            .or(Some(entry.channel_count));
             track.sample_rate = Some(entry.sample_rate_int());
         }
     }
@@ -3859,6 +3906,9 @@ fn parse_trak_rich_details(
     if let (Some(entry), Some(esds)) = (audio_sample_entry.as_ref(), esds.as_ref())
         && let Some(profile) = detect_aac_profile(esds)?
     {
+        if original_format.or(track.sample_entry_type) == Some(MP4A) {
+            track.channel_count = aac_channel_count(esds, &profile).or(track.channel_count);
+        }
         track.summary.mp4a = Some(Mp4aInfo {
             object_type_indication: profile.object_type_indication,
             audio_object_type: profile.audio_object_type,
@@ -4049,7 +4099,7 @@ fn build_track_codec_details(
         return TrackCodecDetails::Mp4Audio(Mp4AudioCodecDetails {
             object_type_indication: mp4a.object_type_indication,
             audio_object_type: mp4a.audio_object_type,
-            channel_count: mp4a.channel_count,
+            channel_count: track.channel_count.unwrap_or(mp4a.channel_count),
             sample_rate: track.sample_rate,
         });
     }

@@ -66,6 +66,7 @@ pub mod encryption;
 pub mod extract;
 /// Four-character box identifier support.
 pub mod fourcc;
+mod fragment;
 /// MP4 box header parsing and encoding helpers.
 pub mod header;
 /// Feature-gated mux planning, real container assembly, and staged payload-copy helpers.

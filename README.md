@@ -131,7 +131,7 @@ task-level request layer. The public `mp4forge::mux::sample_reader` helpers can 
 text or subtitle track identity when you construct them with companion `MuxTrackConfig` values.
 
 `divide` currently targets fragmented inputs with up to one video track from AVC, HEVC, Dolby
-Vision on HEVC, AV1, VP8, or VP9 and one audio track from MP4A-based audio, Opus, AC-3,
+Vision on HEVC, AV1, VP8, or VP9 and multiple audio tracks from MP4A-based audio, Opus, AC-3,
 E-AC-3, AC-4, ALAC, DTS-family entries, FLAC, IAMF, MPEG-H, or PCM, including encrypted wrappers
 that preserve those original sample-entry formats. Subtitle and text tracks remain unsupported in
 the current divide output model. Pass `-validate` when you want the same probe-driven layout
@@ -141,7 +141,9 @@ checks without creating any output files.
 deterministic structured tree export with stable `payload_fields` for supported boxes; `-full` and
 `-a` still control when large raw or unsupported payloads expand beyond the default summary-oriented
 view. Add repeatable `-path <box/path>` filters when you want text or structured output rooted at
-only the matched parsed subtrees instead of the whole file.
+only the matched parsed subtrees instead of the whole file. For a standalone fragment, use
+`dump --fragments-info init.mp4 media.m4s` to read matching sample encryption metadata
+while displaying only the media file.
 
 `edit` keeps the existing global `tfdt` replacement and `-drop` behavior, and now also accepts
 repeatable `-path` filters when you want `-base_media_decode_time` to target only matching parsed

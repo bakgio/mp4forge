@@ -862,6 +862,63 @@ fn probe_detailed_recognizes_av01_track_family() {
 }
 
 #[test]
+fn probe_preserves_raw_aac_count_and_uses_known_decoder_layouts() {
+    for (config, expected) in [
+        (&[0x13, 0x88][..], 1),
+        (&[0x11, 0xb0], 6),
+        (&[0x11, 0xb8], 8),
+        (&[0x11, 0x80], 2),
+        (&[0xe9, 0x88], 2),
+        (&[0x17, 0x80, 0x5d, 0xc0, 0x30], 6),
+    ] {
+        let data = build_channel_probe_file(
+            "mp4a",
+            &encode_supported_box(&aac_profile_esds(0x40, config), &[]),
+        );
+        let info = probe_codec_detailed_bytes(&data).unwrap();
+        let track = &info.tracks[0];
+        assert_eq!(
+            track.summary.summary.mp4a.as_ref().unwrap().channel_count,
+            2
+        );
+        assert_eq!(track.summary.channel_count, Some(expected), "{config:?}");
+        let TrackCodecDetails::Mp4Audio(details) = &track.codec_details else {
+            panic!("missing MP4 audio details")
+        };
+        assert_eq!(details.channel_count, expected);
+    }
+}
+
+#[test]
+fn probe_counts_ec3_vertical_channels_in_the_first_presentation() {
+    let config = Dec3 {
+        ec3_substreams: vec![Ec3Substream {
+            acmod: 7,
+            lfe_on: 1,
+            num_dep_sub: 1,
+            chan_loc: 0xc0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let data = build_channel_probe_file("ec-3", &encode_supported_box(&config, &[]));
+    let info = probe_detailed_bytes(&data).unwrap();
+    assert_eq!(info.tracks[0].channel_count, Some(9));
+}
+
+fn build_channel_probe_file(kind: &str, config: &[u8]) -> Vec<u8> {
+    build_single_track_movie_file(
+        vec![fourcc("isom")],
+        |offsets| {
+            let entry =
+                encode_supported_box(&audio_sample_entry_with_type(kind, 2, 48_000), config);
+            build_single_sample_audio_trak(1, 48_000, 1024, entry, offsets, 4)
+        },
+        vec![0; 4],
+    )
+}
+
+#[test]
 fn probe_detailed_surfaces_additive_family_names_for_new_sample_entry_types() {
     for (
         file,
@@ -874,7 +931,7 @@ fn probe_detailed_surfaces_additive_family_names_for_new_sample_entry_types() {
             build_ec3_movie_file(),
             "ec-3",
             "eac3",
-            Some(6),
+            Some(3), // acmod 4 carries left, right and surround despite the six-channel entry.
             Some(48_000),
         ),
         (build_ac4_movie_file(), "ac-4", "ac4", Some(2), Some(48_000)),

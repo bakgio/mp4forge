@@ -4163,7 +4163,11 @@ where
     let mut file_config = probe_file_config_sync(reader)?;
     let mut source_movie_timescale = file_config.movie_timescale();
     let mut compressed_root_cursor = None::<Cursor<Vec<u8>>>;
-    let moof_infos = extract_box(reader, None, BoxPath::from([MOOF]))?;
+    let moof_infos = fragment_locations(crate::extract::extract_boxes(
+        reader,
+        None,
+        &fragment_paths(),
+    )?);
     let fragmented_hint = !moof_infos.is_empty();
     let mut track_infos = match extract_box(reader, None, BoxPath::from([MOOV, TRAK])) {
         Ok(track_infos) => track_infos,
@@ -4348,7 +4352,9 @@ where
     let mut file_config = probe_file_config_async(reader).await?;
     let mut source_movie_timescale = file_config.movie_timescale();
     let mut compressed_root_cursor = None::<Cursor<Vec<u8>>>;
-    let moof_infos = extract_box_async(reader, None, BoxPath::from([MOOF])).await?;
+    let moof_infos = fragment_locations(
+        crate::extract::extract_boxes_async(reader, None, &fragment_paths()).await?,
+    );
     let fragmented_hint = !moof_infos.is_empty();
     let mut track_infos = match extract_box_async(reader, None, BoxPath::from([MOOV, TRAK])).await {
         Ok(track_infos) => track_infos,
@@ -4579,7 +4585,7 @@ fn append_fragmented_track_samples_sync<R>(
     reader: &mut R,
     tracks: &mut [TrackCandidate],
     carries_by_track_id: &mut BTreeMap<u32, ImportedMp4TrackCarry>,
-    moof_infos: &[HeaderInfo],
+    moof_infos: &[FragmentLocation],
     mut source_segments: Option<&mut Vec<SegmentedMuxSourceSegment>>,
 ) -> Result<(), MuxError>
 where
@@ -4707,7 +4713,7 @@ fn collect_fragment_candidate_samples_sync<R>(
     source_index: usize,
     reader: &mut R,
     track_id: u32,
-    moof_infos: &[HeaderInfo],
+    moof_infos: &[FragmentLocation],
     defaults: &BTreeMap<u32, Trex>,
     reconcile_fragment_durations: bool,
 ) -> Result<ImportedFragmentSamples, MuxError>
@@ -4715,7 +4721,11 @@ where
     R: Read + Seek,
 {
     let mut fragment_batches = Vec::<ImportedFragmentBatch>::new();
-    for moof_info in moof_infos {
+    for FragmentLocation {
+        moof: moof_info,
+        media,
+    } in moof_infos
+    {
         let traf_infos = extract_box(reader, Some(moof_info), BoxPath::from([TRAF]))?;
         let mut headers = Vec::with_capacity(traf_infos.len());
         for traf_info in traf_infos {
@@ -4729,10 +4739,17 @@ where
         }
         let mut previous_end = moof_info.offset();
         for (traf_info, tfhd) in required_traf_headers(headers, track_id) {
-            let base = fragment_data_base(&tfhd, moof_info.offset(), previous_end);
             let trex = defaults.get(&tfhd.track_id);
             let truns = extract_box_as::<_, Trun>(reader, Some(&traf_info), BoxPath::from([TRUN]))?;
             let trun_infos = extract_box(reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+            let base = crate::fragment::data_base(
+                &tfhd,
+                moof_info,
+                previous_end,
+                media.as_ref(),
+                truns.first(),
+                trex.map_or(0, |t| t.default_sample_size),
+            );
             if tfhd.track_id != track_id {
                 previous_end = fragment_data_end(path, base, &tfhd, trex, &truns, &trun_infos)?;
                 continue;
@@ -4805,7 +4822,7 @@ async fn append_fragmented_track_samples_async<R>(
     reader: &mut R,
     tracks: &mut [TrackCandidate],
     carries_by_track_id: &mut BTreeMap<u32, ImportedMp4TrackCarry>,
-    moof_infos: &[HeaderInfo],
+    moof_infos: &[FragmentLocation],
     mut source_segments: Option<&mut Vec<SegmentedMuxSourceSegment>>,
 ) -> Result<(), MuxError>
 where
@@ -4851,7 +4868,7 @@ async fn collect_fragment_candidate_samples_async<R>(
     source_index: usize,
     reader: &mut R,
     track_id: u32,
-    moof_infos: &[HeaderInfo],
+    moof_infos: &[FragmentLocation],
     defaults: &BTreeMap<u32, Trex>,
     reconcile_fragment_durations: bool,
 ) -> Result<ImportedFragmentSamples, MuxError>
@@ -4859,7 +4876,11 @@ where
     R: AsyncReadSeek,
 {
     let mut fragment_batches = Vec::<ImportedFragmentBatch>::new();
-    for moof_info in moof_infos {
+    for FragmentLocation {
+        moof: moof_info,
+        media,
+    } in moof_infos
+    {
         let traf_infos = extract_box_async(reader, Some(moof_info), BoxPath::from([TRAF])).await?;
         let mut headers = Vec::with_capacity(traf_infos.len());
         for traf_info in traf_infos {
@@ -4874,13 +4895,20 @@ where
         }
         let mut previous_end = moof_info.offset();
         for (traf_info, tfhd) in required_traf_headers(headers, track_id) {
-            let base = fragment_data_base(&tfhd, moof_info.offset(), previous_end);
             let trex = defaults.get(&tfhd.track_id);
             let truns =
                 extract_box_as_async::<_, Trun>(reader, Some(&traf_info), BoxPath::from([TRUN]))
                     .await?;
             let trun_infos =
                 extract_box_async(reader, Some(&traf_info), BoxPath::from([TRUN])).await?;
+            let base = crate::fragment::data_base(
+                &tfhd,
+                moof_info,
+                previous_end,
+                media.as_ref(),
+                truns.first(),
+                trex.map_or(0, |t| t.default_sample_size),
+            );
             if tfhd.track_id != track_id {
                 previous_end = fragment_data_end(path, base, &tfhd, trex, &truns, &trun_infos)?;
                 continue;
@@ -5067,14 +5095,38 @@ fn required_traf_headers(
     headers
 }
 
-fn fragment_data_base(tfhd: &Tfhd, moof_offset: u64, previous_end: u64) -> u64 {
-    if tfhd.flags() & TFHD_BASE_DATA_OFFSET_PRESENT != 0 {
-        tfhd.base_data_offset
-    } else if tfhd.flags() & TFHD_DEFAULT_BASE_IS_MOOF != 0 {
-        moof_offset
-    } else {
-        previous_end
-    }
+struct FragmentLocation {
+    moof: HeaderInfo,
+    media: Option<HeaderInfo>,
+}
+
+fn fragment_paths() -> [BoxPath; 2] {
+    [
+        BoxPath::from([MOOF]),
+        BoxPath::from([FourCc::from_bytes(*b"mdat")]),
+    ]
+}
+
+fn fragment_locations(boxes: Vec<HeaderInfo>) -> Vec<FragmentLocation> {
+    // Multiple media boxes may contain noncontiguous runs. Only a single
+    // paired payload can establish unambiguous bounds for the legacy layout.
+    boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, info)| {
+            if info.box_type() != MOOF {
+                return None;
+            }
+            let media = boxes
+                .get(i + 1)
+                .filter(|m| {
+                    m.box_type() != MOOF
+                        && boxes.get(i + 2).is_none_or(|next| next.box_type() == MOOF)
+                })
+                .copied();
+            Some(FragmentLocation { moof: *info, media })
+        })
+        .collect()
 }
 
 fn fragment_run_start(base: u64, previous_end: u64, trun: &Trun) -> Result<u64, MuxError> {

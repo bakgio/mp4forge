@@ -3741,6 +3741,28 @@ fn ftyp_compatible_brand_helpers_preserve_uniqueness() {
 }
 
 #[test]
+fn file_and_segment_brands_include_major_and_compatible_entries() {
+    let major = FourCc::from_bytes(*b"iso6");
+    let other = FourCc::from_bytes(*b"dash");
+    let missing = FourCc::from_bytes(*b"avc1");
+    let file = Ftyp {
+        major_brand: major,
+        compatible_brands: vec![other],
+        ..Default::default()
+    };
+    let segment = Styp {
+        major_brand: major,
+        compatible_brands: vec![other],
+        ..Default::default()
+    };
+    assert!(!file.has_compatible_brand(major));
+    for brand in [major, other, missing] {
+        assert_eq!(file.has_brand(brand), brand != missing);
+        assert_eq!(segment.has_brand(brand), brand != missing);
+    }
+}
+
+#[test]
 fn ssix_requires_two_ranges_per_subsegment() {
     for count in 0..=1 {
         let mut index = Ssix::default();
