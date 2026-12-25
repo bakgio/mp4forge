@@ -19340,3 +19340,102 @@ fn raw_av1_rejects_configuration_without_a_frame() {
         mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&input)]), &output).unwrap_err();
     assert!(error.to_string().contains("did not contain a video frame"));
 }
+
+#[test]
+fn av1_ivf_and_transport_keep_only_static_hdr_in_configuration() {
+    let mut config = support::build_test_av1_sequence_header_obu(320, 240);
+    config.extend([0x2a, 6, 1, 0, 50, 0, 20, 0x80]); // HDR_CLL
+    config.extend([0x2a, 26, 2]); // HDR_MDCV
+    config.extend(1..=24);
+    config.push(0x80);
+    let mut frame = config.clone();
+    frame.extend([0x2a, 3, 4, 0x11, 0x80]); // ITU-T T.35 stays in the sample
+    frame.extend([0x32, 1, 0x10]);
+    for path in [
+        write_test_av1_ivf_file("av1-hdr-ivf", 320, 240, &[0, 40], &[&frame, &frame]),
+        write_test_transport_stream_av1_file("av1-hdr-ts", &[&frame, &frame]),
+    ] {
+        let out = write_temp_file("av1-hdr-output", &[]);
+        let request = MuxRequest::new(vec![MuxTrackSpec::path(&path)]);
+        mux_to_path(&request, &out).unwrap();
+        let verify = |data: &[u8]| {
+            let av1c = extract_boxes::<AV1CodecConfiguration>(
+                data,
+                BoxPath::from(
+                    [
+                        "moov", "trak", "mdia", "minf", "stbl", "stsd", "av01", "av1C",
+                    ]
+                    .map(fourcc),
+                ),
+            );
+            assert_eq!(av1c[0].config_obus, config);
+            let media = mdat_payload(data, read_root_boxes(data)[2]);
+            assert_eq!(
+                media
+                    .windows(frame.len())
+                    .filter(|sample| *sample == frame)
+                    .count(),
+                2
+            );
+        };
+        verify(&fs::read(&out).unwrap());
+        #[cfg(feature = "async")]
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(mp4forge::mux::mux_to_path_async(&request, &out))
+                .unwrap();
+            verify(&fs::read(out).unwrap());
+        }
+    }
+}
+
+#[test]
+fn absolute_time_audio_import_preserves_leading_samples_and_trims_playback() {
+    use mp4forge::boxes::iso14496_12::UUID_FRAGMENT_ABSOLUTE_TIMING;
+    let input = build_audio_input_file("absolute-time-audio", fourcc("dash"), &[b"a1", b"a2"]);
+    let fragmented = write_temp_file("absolute-time-source", &[]);
+    let request = MuxRequest::new(vec![MuxTrackSpec::path(&input)])
+        .with_output_layout(MuxOutputLayout::Fragmented)
+        .with_duration_mode(MuxDurationMode::Fragment { seconds: 1.0 });
+    mux_to_path(&request, &fragmented).unwrap();
+    let mut bytes = fs::read(&fragmented).unwrap();
+    let (mdhd, _) =
+        find_first_box_at_path(&bytes, &["moov", "trak", "mdia", "mdhd"].map(fourcc)).unwrap();
+    assert_eq!(bytes[mdhd + 8], 0);
+    bytes[mdhd + 24..mdhd + 28].fill(0xff);
+    let mut timing = UUID_FRAGMENT_ABSOLUTE_TIMING.to_vec();
+    timing.extend([1, 0, 0, 0]);
+    timing.extend((-5_i64).to_be_bytes());
+    timing.extend(20_u64.to_be_bytes());
+    let uuid = encode_raw_box(fourcc("uuid"), &timing);
+    let path = ["moof", "traf", "tfdt"].map(fourcc);
+    let (pos, size) = find_first_box_at_path(&bytes, &path).unwrap();
+    let (run, _) = find_first_box_at_path(&bytes, &["moof", "traf", "trun"].map(fourcc)).unwrap();
+    let delta = (uuid.len() - size) as u32;
+    for offset in [
+        find_first_box_at_path(&bytes, &path[..1]).unwrap().0,
+        find_first_box_at_path(&bytes, &path[..2]).unwrap().0,
+        run + 16,
+    ] {
+        let field = &mut bytes[offset..offset + 4];
+        let value = u32::from_be_bytes(field.try_into().unwrap());
+        field.copy_from_slice(&(value + delta).to_be_bytes());
+    }
+    bytes.splice(pos..pos + size, uuid);
+    let source = write_temp_file("absolute-time-fragment", &bytes);
+    let out = write_temp_file("absolute-time-remux", &[]);
+    mux_to_path(&MuxRequest::new(vec![MuxTrackSpec::path(&source)]), &out).unwrap();
+    let data = fs::read(out).unwrap();
+    let header = extract_boxes::<Mdhd>(
+        &data,
+        BoxPath::from(["moov", "trak", "mdia", "mdhd"].map(fourcc)),
+    );
+    assert_eq!(header[0].duration(), 20);
+    let report = mp4forge::probe::probe_bytes(&data).unwrap();
+    assert_eq!(report.tracks[0].edit_list[0].media_time, 5);
+    assert_eq!(report.duration * 1000, 15 * u64::from(report.timescale));
+    assert_eq!(mdat_payload(&data, read_root_boxes(&data)[2]), b"a1a2");
+}

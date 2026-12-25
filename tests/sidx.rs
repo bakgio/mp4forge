@@ -1753,3 +1753,69 @@ async fn async_local_index_boundaries_match_sync() {
         expected
     );
 }
+
+fn absolute_time_fragment(version: u8, tfdt: Option<u64>, unrelated: bool) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::UUID_FRAGMENT_ABSOLUTE_TIMING;
+    let mut header = Tfhd::default();
+    header.track_id = 1;
+    header.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT);
+    header.default_sample_duration = 30;
+    let mut children = encode_supported_box(&header, &[]);
+    let mut uuid = UUID_FRAGMENT_ABSOLUTE_TIMING.to_vec();
+    if unrelated {
+        uuid[0] ^= 1;
+    }
+    uuid.extend([version, 0, 0, 0]);
+    if version == 0 {
+        uuid.extend(12_u32.to_be_bytes());
+        uuid.extend(30_u32.to_be_bytes());
+    } else {
+        uuid.extend((-5_i64).to_be_bytes());
+        uuid.extend(30_u64.to_be_bytes());
+    }
+    children.extend(encode_raw_box(fourcc("uuid"), &uuid));
+    if let Some(time) = tfdt {
+        let mut decode = Tfdt::default();
+        decode.set_version(1);
+        decode.base_media_decode_time_v1 = time;
+        children.extend(encode_supported_box(&decode, &[]));
+    }
+    let mut run = Trun::default();
+    run.sample_count = 1;
+    children.extend(encode_supported_box(&run, &[]));
+    [
+        one_track_init(),
+        encode_supported_box(&Moof, &encode_supported_box(&Traf, &children)),
+        encode_raw_box(fourcc("mdat"), &[1, 2]),
+    ]
+    .concat()
+}
+
+#[test]
+fn absolute_time_is_a_fallback_and_only_clips_preroll() {
+    for (version, tfdt, start, duration) in
+        [(0, None, 12, 30), (1, None, 0, 25), (1, Some(56), 56, 30)]
+    {
+        let input = absolute_time_fragment(version, tfdt, false);
+        let analysis = analyze_top_level_sidx_update_bytes(&input).unwrap();
+        assert_eq!(analysis.segments[0].base_decode_time, start);
+        assert_eq!(analysis.segments[0].duration, duration);
+    }
+    assert!(matches!(
+        analyze_top_level_sidx_update_bytes(&absolute_time_fragment(0, None, true)),
+        Err(SidxAnalysisError::MissingTrackFragmentDecodeTime { .. })
+    ));
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_absolute_fragment_timing_matches_sync() {
+    let input = absolute_time_fragment(1, None, false);
+    let analysis = analyze_top_level_sidx_update_async(&mut Cursor::new(&input))
+        .await
+        .unwrap();
+    assert_eq!(
+        analysis,
+        analyze_top_level_sidx_update_bytes(&input).unwrap()
+    );
+}

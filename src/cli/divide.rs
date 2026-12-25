@@ -1,5 +1,6 @@
 //! Fragmented-file split command support.
 
+mod language;
 mod segments;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1468,7 +1469,7 @@ impl VideoSignaling {
                 vp.transfer_characteristics.into(),
                 vp.matrix_coefficients.into(),
             ]),
-            _ => config.and_then(|c| c.hevc_color),
+            _ => config.and_then(|c| c.sps_color),
         };
         let explicit = characteristics
             .color
@@ -1881,6 +1882,16 @@ fn collect_track_plans<R: Read + Seek>(
                 occurrence = 0;
                 previous_moof = Some(segment.moof_offset);
             }
+            let preroll = if timeline.ticks.is_empty() {
+                config
+                    .get(&track.summary.track_id)
+                    .map_or(0, |c| c.initial_preroll)
+            } else {
+                0
+            };
+            let trim = trim
+                .checked_add(preroll)
+                .ok_or(DivideError::NumericOverflow)?;
             // The earliest PTS is a lower bound. Only read the runs again when
             // an edit or a signed composition offset can cross presentation zero.
             let (start, clipped) = if i128::from(segment.base_media_decode_time)
@@ -1911,6 +1922,7 @@ fn collect_track_plans<R: Read + Seek>(
             );
             next_decode_time = start
                 .checked_add(segment.duration)
+                .and_then(|end| end.checked_sub(preroll))
                 .ok_or(DivideError::NumericOverflow)?;
             if clipped >= segment.duration && segment.duration != 0 {
                 return Err(invalid_input(format!(
@@ -2262,6 +2274,7 @@ fn write_hls_playlists(
         let mut master = File::create(output_dir.join(hls_master_playlist_name))?;
         writeln!(master, "#EXTM3U")?;
         let multiple_audio_tracks = audio_tracks.len() > 1;
+        let mut selected_languages = BTreeSet::new();
         for audio in &audio_tracks {
             let media_playlist_uri = hls_uri(
                 output_options.hls_base_url.as_deref(),
@@ -2269,7 +2282,7 @@ fn write_hls_playlists(
             );
             write!(
                 master,
-                "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"{}\",GROUP-ID=\"audio\",NAME=\"{}\",AUTOSELECT=YES",
+                "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"{}\",GROUP-ID=\"audio\",NAME=\"{}\"",
                 media_playlist_uri,
                 if multiple_audio_tracks {
                     format!("audio-{}", audio.track_id)
@@ -2277,17 +2290,20 @@ fn write_hls_playlists(
                     "audio".to_string()
                 }
             )?;
-            if multiple_audio_tracks {
-                write!(
-                    master,
-                    ",DEFAULT={}",
-                    if Some(audio.track_id) == default_audio_track_id {
-                        "YES"
-                    } else {
-                        "NO"
-                    }
-                )?;
-            }
+            let auto = selected_languages.insert(
+                audio
+                    .language
+                    .as_deref()
+                    .unwrap_or("und")
+                    .to_ascii_lowercase(),
+            );
+            let default = Some(audio.track_id) == default_audio_track_id;
+            write!(
+                master,
+                ",AUTOSELECT={},DEFAULT={}",
+                if auto || default { "YES" } else { "NO" },
+                if default { "YES" } else { "NO" }
+            )?;
             if let Some(language) = audio.language.as_deref()
                 && !language.eq_ignore_ascii_case("und")
             {
@@ -2295,10 +2311,17 @@ fn write_hls_playlists(
             }
             if let Some(complexity) = audio.audio.joc_complexity {
                 write!(master, ",CHANNELS=\"{complexity}/JOC\"")?;
-            } else if audio.audio.ac4.is_some_and(|p| p.version == 2) {
-                write!(master, ",CHANNELS=\"2/IMSA\"")?;
             } else if let Some(channels) = audio.audio_channels {
-                write!(master, ",CHANNELS=\"{channels}\"")?;
+                let suffix = if audio
+                    .audio
+                    .ac4
+                    .is_some_and(|p| p.version == 2 || p.channel_based_immersive)
+                {
+                    "/IMSA"
+                } else {
+                    ""
+                };
+                write!(master, ",CHANNELS=\"{channels}{suffix}\"")?;
             }
             writeln!(master)?;
         }
@@ -2711,8 +2734,24 @@ where
             writer,
             "        <AudioChannelConfiguration schemeIdUri=\"tag:dts.com,2018:uhd:audio_channel_configuration\" value=\"{mask:08X}\" />"
         )?;
+    } else if let Some(presentation) = track.audio.ac4
+        && presentation.channel_layout().is_none()
+        && let Some(mask) = presentation.mask
+    {
+        writeln!(
+            writer,
+            "        <AudioChannelConfiguration schemeIdUri=\"tag:dolby.com,2015:dash:audio_channel_configuration:2015\" value=\"{mask:06X}\" />"
+        )?;
     } else if let Some(channels) = track.audio_channels {
-        let (scheme, value) = match track.audio.channel_layout {
+        let layout = track
+            .audio
+            .channel_layout
+            .or_else(|| track.audio.ac4.and_then(|p| p.channel_layout()));
+        let (scheme, value) = match layout {
+            None if track.audio.dts_channel_count => (
+                "tag:dts.com,2014:dash:audio_channel_configuration:2012",
+                channels,
+            ),
             Some(layout) => (
                 "urn:mpeg:mpegB:cicp:ChannelConfiguration",
                 u16::from(layout),
@@ -2810,7 +2849,7 @@ fn normalized_track_language(track: &DetailedTrackInfo) -> Option<String> {
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
         })
-        .map(ToOwned::to_owned)
+        .map(language::normalize)
 }
 
 fn segment_file_name(index: usize) -> String {
@@ -3476,16 +3515,32 @@ fn select_preferred_language_audio_track_id(
     audio_tracks: &[&TrackOutput],
     preferred_language: Option<&str>,
 ) -> Option<u32> {
-    let preferred_language = preferred_language?;
-    audio_tracks
-        .iter()
-        .find(|track| {
-            track.language.as_deref().is_some_and(|language| {
-                !language.eq_ignore_ascii_case("und")
-                    && language.eq_ignore_ascii_case(preferred_language)
-            })
-        })
-        .map(|track| track.track_id)
+    let preferred = language::normalize(preferred_language?);
+    let primary = preferred.split('-').next()?;
+    if primary == "und" {
+        return None;
+    }
+    let mut fallback = None;
+    for track in audio_tracks {
+        let Some(tag) = track.language.as_deref() else {
+            continue;
+        };
+        if tag.eq_ignore_ascii_case(&preferred) {
+            return Some(track.track_id);
+        }
+        // An unqualified language may match a specific region, but two
+        // different explicit regions are not interchangeable.
+        if tag.eq_ignore_ascii_case(primary)
+            || (preferred == primary
+                && tag
+                    .split('-')
+                    .next()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(primary)))
+        {
+            fallback.get_or_insert(track.track_id);
+        }
+    }
+    fallback
 }
 
 fn trak_track_id<R>(reader: &mut R, trak: &BoxInfo) -> Result<u32, DivideError>

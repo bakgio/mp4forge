@@ -1878,25 +1878,29 @@ where
                 continue;
             }
 
-            let tfdt = require_single_child_as::<_, Tfdt>(reader, &traf, TFDT).map_err(
-                |error| match error {
-                    SidxAnalysisError::MissingRequiredChild { .. } => {
+            let time = match require_single_child_as::<_, Tfdt>(reader, &traf, TFDT) {
+                Ok(tfdt) => {
+                    crate::fragment_time::FragmentTime::from_tfdt(tfdt.base_media_decode_time())
+                }
+                Err(SidxAnalysisError::MissingRequiredChild { .. }) => {
+                    crate::fragment_time::fallback(reader, &traf)?.ok_or(
                         SidxAnalysisError::MissingTrackFragmentDecodeTime {
                             segment_index,
                             moof_offset: moof.offset(),
                             track_id: timing_track_id,
-                        }
-                    }
-                    other => other,
-                },
-            )?;
+                        },
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
             let truns = extract_box_as::<_, Trun>(reader, Some(&traf), BoxPath::from([TRUN]))?;
 
             if !matched_timing_fragment {
                 timing_fragment_count += 1;
                 matched_timing_fragment = true;
             }
-            let mut dts = timing.begin_traf(tfdt.base_media_decode_time());
+            timing.trim = checked_add(init.trim, time.preroll, "fragment preroll")?;
+            let mut dts = timing.begin_traf(time.start);
             for trun in &truns {
                 validate_trun_sample_count(trun, moof, timing_track_id)?;
                 timing.observe_run(trun, &tfhd, trex, &mut dts)?;
@@ -1951,18 +1955,21 @@ where
                 continue;
             }
 
-            let tfdt = require_single_child_as_async::<_, Tfdt>(reader, &traf, TFDT)
-                .await
-                .map_err(|error| match error {
-                    SidxAnalysisError::MissingRequiredChild { .. } => {
-                        SidxAnalysisError::MissingTrackFragmentDecodeTime {
+            let time = match require_single_child_as_async::<_, Tfdt>(reader, &traf, TFDT).await {
+                Ok(tfdt) => {
+                    crate::fragment_time::FragmentTime::from_tfdt(tfdt.base_media_decode_time())
+                }
+                Err(SidxAnalysisError::MissingRequiredChild { .. }) => {
+                    crate::fragment_time::fallback_async(reader, &traf)
+                        .await?
+                        .ok_or(SidxAnalysisError::MissingTrackFragmentDecodeTime {
                             segment_index,
                             moof_offset: moof.offset(),
                             track_id: timing_track_id,
-                        }
-                    }
-                    other => other,
-                })?;
+                        })?
+                }
+                Err(error) => return Err(error),
+            };
             let truns =
                 extract_box_as_async::<_, Trun>(reader, Some(&traf), BoxPath::from([TRUN])).await?;
 
@@ -1970,7 +1977,8 @@ where
                 timing_fragment_count += 1;
                 matched_timing_fragment = true;
             }
-            let mut dts = timing.begin_traf(tfdt.base_media_decode_time());
+            timing.trim = checked_add(init.trim, time.preroll, "fragment preroll")?;
+            let mut dts = timing.begin_traf(time.start);
             for trun in &truns {
                 validate_trun_sample_count(trun, moof, timing_track_id)?;
                 timing.observe_run(trun, &tfhd, trex, &mut dts)?;

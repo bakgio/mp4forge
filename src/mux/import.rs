@@ -380,7 +380,8 @@ where
 
 #[cfg(feature = "async")]
 async fn mux_to_path_async_inner(request: &MuxRequest, output_path: &Path) -> Result<(), MuxError> {
-    let prepared = prepare_request_async(request, output_path).await?;
+    // Keep the input scanners out of the caller's future on small Windows stacks.
+    let prepared = Box::pin(prepare_request_async(request, output_path)).await?;
     let mut sources = Vec::with_capacity(prepared.source_specs.len());
     for spec in &prepared.source_specs {
         sources.push(AsyncMuxSource::open(spec).await?);
@@ -423,7 +424,8 @@ async fn mux_fragmented_to_paths_async_inner(
     media_path: &Path,
 ) -> Result<(), MuxError> {
     validate_fragmented_split_paths_async(request, init_path, media_path).await?;
-    let prepared = prepare_request_async(request, media_path).await?;
+    // Keep the input scanners out of the caller's future on small Windows stacks.
+    let prepared = Box::pin(prepare_request_async(request, media_path)).await?;
     let mut sources = Vec::with_capacity(prepared.source_specs.len());
     for spec in &prepared.source_specs {
         sources.push(AsyncMuxSource::open(spec).await?);
@@ -517,6 +519,7 @@ struct ImportedFragmentSamples {
     samples: Vec<CandidateSample>,
     sample_description_indices: Vec<u32>,
     first_base_decode_time: Option<u64>,
+    preroll: u64,
     fragmented_decode_time_gaps: Vec<FragmentedDecodeTimeGap>,
 }
 
@@ -4693,6 +4696,21 @@ fn append_fragment_samples(
     source_segments: Option<&mut Vec<SegmentedMuxSourceSegment>>,
 ) -> Result<(), MuxError> {
     let prefix = track.samples.len();
+    if fragments.preroll != 0 {
+        if prefix != 0 {
+            return Err(MuxError::UnsupportedTrackImport {
+                spec: path.display().to_string(),
+                message: "fragment preroll overlaps the initial sample table".into(),
+            });
+        }
+        track.source_edit_media_time = Some(
+            track
+                .source_edit_media_time
+                .unwrap_or_default()
+                .checked_add(fragments.preroll)
+                .ok_or(MuxError::LayoutOverflow("fragment preroll"))?,
+        );
+    }
     if let Some(base) = fragments.first_base_decode_time {
         if prefix == 0 {
             if let Some(mut policy) = track.mux_policy.header_policy() {
@@ -4782,6 +4800,7 @@ fn collect_fragment_candidate_samples_sync<R>(
 where
     R: Read + Seek,
 {
+    let mut preroll = 0_u64;
     let mut fragment_batches = Vec::<ImportedFragmentBatch>::new();
     for FragmentLocation {
         moof: moof_info,
@@ -4821,7 +4840,13 @@ where
                 &traf_info,
                 BoxPath::from([FourCc::from_bytes(*b"tfdt")]),
             )?;
-            if tfdt.is_none() && truns.iter().any(|trun| trun.sample_count != 0) {
+            let time = match tfdt {
+                Some(t) => Some(crate::fragment_time::FragmentTime::from_tfdt(
+                    t.base_media_decode_time(),
+                )),
+                None => crate::fragment_time::fallback(reader, &traf_info)?,
+            };
+            if time.is_none() && truns.iter().any(|trun| trun.sample_count != 0) {
                 return Err(MuxError::UnsupportedTrackImport {
                     spec: path.display().to_string(),
                     message: format!(
@@ -4847,8 +4872,17 @@ where
                 &mut fragment_sample_description_indices,
             )?;
             if !fragment_samples.is_empty() {
+                let time = time.ok_or(MuxError::LayoutOverflow("missing fragment timing"))?;
+                if fragment_batches.is_empty() {
+                    preroll = time.preroll;
+                }
+                let start = time
+                    .start
+                    .checked_add(preroll)
+                    .and_then(|v| v.checked_sub(time.preroll))
+                    .ok_or(MuxError::LayoutOverflow("fragment preroll"))?;
                 fragment_batches.push(ImportedFragmentBatch {
-                    base_decode_time: tfdt.as_ref().map(fragment_tfdt_base_decode_time),
+                    base_decode_time: Some(start),
                     samples: fragment_samples,
                     sample_description_indices: fragment_sample_description_indices,
                 });
@@ -4873,6 +4907,7 @@ where
         samples,
         sample_description_indices,
         first_base_decode_time,
+        preroll,
         fragmented_decode_time_gaps,
     })
 }
@@ -4937,6 +4972,7 @@ async fn collect_fragment_candidate_samples_async<R>(
 where
     R: AsyncReadSeek,
 {
+    let mut preroll = 0_u64;
     let mut fragment_batches = Vec::<ImportedFragmentBatch>::new();
     for FragmentLocation {
         moof: moof_info,
@@ -4981,7 +5017,13 @@ where
                 BoxPath::from([FourCc::from_bytes(*b"tfdt")]),
             )
             .await?;
-            if tfdt.is_none() && truns.iter().any(|trun| trun.sample_count != 0) {
+            let time = match tfdt {
+                Some(t) => Some(crate::fragment_time::FragmentTime::from_tfdt(
+                    t.base_media_decode_time(),
+                )),
+                None => crate::fragment_time::fallback_async(reader, &traf_info).await?,
+            };
+            if time.is_none() && truns.iter().any(|trun| trun.sample_count != 0) {
                 return Err(MuxError::UnsupportedTrackImport {
                     spec: path.display().to_string(),
                     message: format!(
@@ -5007,8 +5049,17 @@ where
                 &mut fragment_sample_description_indices,
             )?;
             if !fragment_samples.is_empty() {
+                let time = time.ok_or(MuxError::LayoutOverflow("missing fragment timing"))?;
+                if fragment_batches.is_empty() {
+                    preroll = time.preroll;
+                }
+                let start = time
+                    .start
+                    .checked_add(preroll)
+                    .and_then(|v| v.checked_sub(time.preroll))
+                    .ok_or(MuxError::LayoutOverflow("fragment preroll"))?;
                 fragment_batches.push(ImportedFragmentBatch {
-                    base_decode_time: tfdt.as_ref().map(fragment_tfdt_base_decode_time),
+                    base_decode_time: Some(start),
                     samples: fragment_samples,
                     sample_description_indices: fragment_sample_description_indices,
                 });
@@ -5033,16 +5084,9 @@ where
         samples,
         sample_description_indices,
         first_base_decode_time,
+        preroll,
         fragmented_decode_time_gaps,
     })
-}
-
-fn fragment_tfdt_base_decode_time(tfdt: &Tfdt) -> u64 {
-    if tfdt.version() == 1 {
-        tfdt.base_media_decode_time_v1
-    } else {
-        u64::from(tfdt.base_media_decode_time_v0)
-    }
 }
 
 fn collect_fragmented_decode_time_gaps(
@@ -6789,7 +6833,10 @@ fn build_track_candidate_from_components(
                 source_media_creation_time: Some(mdhd.creation_time()),
                 source_media_modification_time: Some(mdhd.modification_time()),
                 source_movie_timescale: Some(source_movie_timescale),
-                source_media_duration: Some(mdhd.duration()),
+                source_media_duration: crate::boxes::iso14496_12::known_header_duration(
+                    mdhd.version(),
+                    mdhd.duration(),
+                ),
                 source_edit_segment_duration,
                 source_media_decode_time_offset: None,
                 source_stss_first_only,

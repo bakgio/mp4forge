@@ -76,6 +76,7 @@ pub(super) fn presentation_clip<R: Read + Seek>(
         let start = if parts
             .iter()
             .any(|b| b.box_type() == FourCc::from_bytes(*b"tfdt"))
+            || crate::fragment_time::fallback(reader, &traf)?.is_some()
         {
             segment.base_media_decode_time
         } else {

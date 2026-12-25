@@ -334,7 +334,7 @@ fn encode_uuid_fragment_absolute_timing(
     Ok(payload)
 }
 
-fn decode_uuid_fragment_absolute_timing(
+pub(crate) fn decode_uuid_fragment_absolute_timing(
     field_name: &'static str,
     payload: &[u8],
 ) -> Result<UuidFragmentAbsoluteTiming, FieldValueError> {
@@ -3552,6 +3552,17 @@ pub struct Mdhd {
 }
 
 impl_full_box!(Mdhd, *b"mdhd");
+
+// Both movie and media headers encode an unknown duration as all ones.
+// Keep the original value in the decoded boxes for lossless round trips.
+pub(crate) fn known_header_duration(version: u8, ticks: u64) -> Option<u64> {
+    let unknown = if version == 0 {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    };
+    (ticks != unknown).then_some(ticks)
+}
 
 impl Mdhd {
     /// Returns the active media creation time for the current box version.

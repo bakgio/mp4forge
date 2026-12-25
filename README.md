@@ -130,6 +130,9 @@ remain available separately when you need staged planning or payload-copy behavi
 task-level request layer. The public `mp4forge::mux::sample_reader` helpers can also expose stable
 text or subtitle track identity when you construct them with companion `MuxTrackConfig` values.
 
+AV1 import from raw streams, IVF, and MPEG-TS includes static content light level and mastering
+display metadata from the initial configuration in `av1C`. Dynamic metadata stays in the samples.
+
 `divide` currently targets fragmented inputs with up to one video track from AVC, HEVC, Dolby
 Vision on HEVC, AV1, VP8, or VP9 and multiple audio tracks from MP4A-based audio, Opus, AC-3,
 E-AC-3, AC-4, ALAC, DTS-family entries, FLAC, IAMF, MPEG-H, or PCM, including encrypted wrappers
@@ -139,15 +142,24 @@ checks without creating any output files. HLS and DASH use decoder configuration
 VP8, VP9, Dolby Vision, and IAMF codec strings when available. Compatible Dolby Vision streams
 retain their base codec and advertise the supplemental codec and profile separately. HLS resolution
 accounts for non-square pixels. DASH retains coded dimensions and signals the aspect ratios.
+When sample entries omit pixel aspect ratio or color information, the manifests use available
+AVC or HEVC sequence parameter set values. Explicit `pasp` and `nclx` values take precedence.
 
 HLS master playlists include peak and average bandwidth, the peak frame rate when known,
 and video range derived from color or Dolby Vision metadata. Audio-only HLS output defaults
 to media playlists. Use `--hls-audio-only-master` to include a master with audio renditions
 and `--hls-master-playlist-name <name.m3u8>` to choose its name.
 
-DASH includes known color properties, constant frame rates, audio layouts and DTS-UHD masks.
-Both formats signal E-AC-3 JOC and AC-4 immersive stereo when the decoder configuration
-identifies them. DASH segment templates and lists preserve the relative track start times and
+Both manifests use two-letter language codes where available and retain region subtags.
+`-default-language` accepts equivalent two- and three-letter codes. HLS selects one default
+audio rendition and disables automatic selection of duplicate languages.
+
+DASH includes known color properties, constant frame rates, audio layouts, DTS channel counts
+and DTS-UHD masks. The manifests signal E-AC-3 JOC, AC-4 immersive stereo and channel-based
+immersive audio when the decoder configuration identifies them. For AC-4, DASH uses a known
+CICP layout or the presentation's speaker mask.
+
+DASH segment templates and lists preserve the relative track start times and
 forward gaps, with rounding at cumulative segment boundaries. HLS marks timeline jumps
 with `#EXT-X-DISCONTINUITY`.
 
@@ -181,7 +193,13 @@ field-order hints. Pass `-detail light` for a lighter-weight probe that skips pe
 per-chunk, bitrate, and IDR aggregation, or use `mp4forge::probe::ProbeOptions` from the library
 when you need the same control programmatically.
 
-For fragmented tracks, the full CLI report keeps the header's `Duration` and adds `SampleDuration`
+The full probe derives unknown (all-ones) media durations from sample timing and unknown movie
+durations from the longest track. Missing timing yields zero. The low-level boxes retain the
+original values. For Smooth Streaming fragments without `tfdt`, probe, mux, divide and index
+refresh read the fragment absolute timing UUID. A negative start crossing zero is treated as
+preroll, preserving the leading samples while trimming their playback time.
+
+For fragmented tracks, the full CLI report keeps a known header `Duration` and adds `SampleDuration`
 and `SampleDurationSeconds`. These sum flat and fragmented sample durations before edits. In the
 library, use `TrackInfo::sample_duration_with_fragments` with a full probe. The CLI reports rates above
 65,535 Hz from `srat`. The library's 16-bit `DetailedTrackInfo::sample_rate` is absent for these rates.

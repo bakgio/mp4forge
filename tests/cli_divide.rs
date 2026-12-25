@@ -682,7 +682,7 @@ fn divide_command_derives_master_playlist_signaling_from_probe_metadata() {
         read_text(&output_dir.join("playlist.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"6\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"6\"\n",
             "#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.5\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
@@ -717,7 +717,7 @@ fn divide_command_writes_multi_audio_group_outputs() {
         concat!(
             "#EXTM3U\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"2\"\n",
-            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=NO,CHANNELS=\"6\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=NO,DEFAULT=NO,CHANNELS=\"6\"\n",
             "#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
@@ -778,19 +778,19 @@ fn divide_command_prefers_default_language_for_hls_and_dash() {
         read_text(&output_dir.join("playlist.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=NO,LANGUAGE=\"eng\",CHANNELS=\"2\"\n",
-            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=YES,LANGUAGE=\"fra\",CHANNELS=\"6\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=NO,LANGUAGE=\"en\",CHANNELS=\"2\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=YES,LANGUAGE=\"fr\",CHANNELS=\"6\"\n",
             "#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
     let manifest = read_text(&output_dir.join("manifest.mpd"));
     assert!(!manifest.contains(concat!(
-        "<AdaptationSet id=\"2\" contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"eng\">\n",
+        "<AdaptationSet id=\"2\" contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"en\">\n",
         "      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"main\" />\n"
     )));
     assert!(manifest.contains(concat!(
-        "<AdaptationSet id=\"3\" contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"fra\">\n",
+        "<AdaptationSet id=\"3\" contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"fr\">\n",
         "      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"main\" />\n"
     )));
 }
@@ -1183,7 +1183,7 @@ fn divide_command_derives_master_playlist_signaling_from_broader_codec_metadata(
         assert_eq!(
             read_text(&output_dir.join("playlist.m3u8")),
             format!(
-                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"{channels}\"\n#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"{codecs}\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\nvideo/playlist.m3u8\n"
+                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"{channels}\"\n#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"{codecs}\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\nvideo/playlist.m3u8\n"
             ),
             "case={name}"
         );
@@ -3466,5 +3466,142 @@ fn divide_signals_color_and_uses_the_base_layer_transfer_for_video_range() {
         if dv {
             assert!(master.contains(if transfer == 14 { "/db4g" } else { "/db4h" }));
         }
+    }
+}
+
+#[test]
+fn divide_uses_avc_vui_when_container_display_metadata_is_absent() {
+    // Baseline SPS: 720x360 cropped, 8:9 extended SAR, BT.2020 with PQ.
+    let sps = [
+        103, 66, 0, 31, 244, 5, 161, 127, 203, 255, 128, 4, 0, 4, 181, 9, 16, 9, 2,
+    ];
+    let mut avcc = vec![1, 66, 0, 31, 255, 225, 0, sps.len() as u8];
+    avcc.extend(sps);
+    avcc.push(0);
+    for explicit in [false, true] {
+        let mut children = encode_raw_box(fourcc("avcC"), &avcc);
+        if explicit {
+            children.extend(encode_raw_box(fourcc("pasp"), &[0, 0, 0, 1, 0, 0, 0, 1]));
+            children.extend(encode_raw_box(fourcc("colr"), b"nclx\0\x01\0\x01\0\x01\0"));
+        }
+        let track = build_video_trak_with_type_and_children(1, 720, 360, "avc1", &children);
+        let input =
+            build_fragmented_input_file(vec![track], vec![build_track_segment(1, 0, 1000, 8)]);
+        let dir = tempfile::tempdir().unwrap();
+        divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+        let master = read_text(&dir.path().join("playlist.m3u8"));
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        let (display, transfer) = if explicit { (720, "SDR") } else { (640, "PQ") };
+        assert!(
+            master.contains(&format!("RESOLUTION={display}x360")),
+            "{master}"
+        );
+        assert!(
+            master.contains(&format!("VIDEO-RANGE={transfer}")),
+            "{master}"
+        );
+        assert_eq!(dash.contains("sar=\"8:9\""), !explicit, "{dash}");
+        assert_eq!(
+            dash.contains("cicp:TransferCharacteristics\" value=\"16\""),
+            !explicit
+        );
+    }
+}
+
+#[test]
+fn divide_signals_ac4_layout_and_immersive_speaker_groups_from_dsi() {
+    // One v1 presentation, with an explicit ID for stereo. The sample entry
+    // deliberately declares two channels even for the multichannel cases.
+    for (body, channels, layout) in [
+        (
+            &[0xf8, 0x80, 0, 0, 0x42, 0, 0, 2, 0][..],
+            "2",
+            "ChannelConfiguration\" value=\"2\"",
+        ),
+        (
+            &[0xf8, 0, 0, 0x09, 0, 0, 0x11, 0xc0][..],
+            "6",
+            "ChannelConfiguration\" value=\"6\"",
+        ),
+        (
+            &[0xf8, 0, 0, 0x0b, 0x08, 0, 0x06, 0x38][..],
+            "8/IMSA",
+            "audio_channel_configuration:2015\" value=\"0000C7\"",
+        ),
+    ] {
+        let mut dsi = vec![
+            0x20,
+            0xa6,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            body.len() as u8,
+        ];
+        dsi.extend_from_slice(body);
+        let (master, dash) = audio_manifests("ac-4", 2, "dac4", &dsi);
+        assert!(
+            master.contains(&format!("CHANNELS=\"{channels}\"")),
+            "{master}"
+        );
+        assert!(dash.contains(layout), "{dash}");
+    }
+}
+
+#[test]
+fn divide_signals_dts_channel_counts_separately_from_uhd_masks() {
+    for entry in ["dtsc", "dtse", "dtsh", "dtsl"] {
+        let (_, dash) = audio_manifests(entry, 6, "free", &[]);
+        assert!(
+            dash.contains("tag:dts.com,2014:dash:audio_channel_configuration:2012\" value=\"6\""),
+            "{entry} {dash}"
+        );
+    }
+}
+
+#[test]
+fn divide_normalizes_aliases_before_selecting_default_audio() {
+    for (first, second, preferred, expected, alias) in [
+        (*b"eng", *b"por", "pt-BR", "pt", false),
+        (*b"fre", *b"fra", "fr", "fr", true),
+    ] {
+        let input = build_avc_with_aac_and_ac3_divide_input_file_with_languages(first, second);
+        let path = write_temp_file("divide-alias", &input);
+        let dir = tempfile::tempdir().unwrap();
+        let args = [
+            "-default-language".to_string(),
+            preferred.to_string(),
+            path.to_string_lossy().into_owned(),
+            dir.path().to_string_lossy().into_owned(),
+        ];
+        let mut stderr = Vec::new();
+        assert_eq!(
+            divide::run(&args, &mut stderr),
+            0,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let master = read_text(&dir.path().join("playlist.m3u8"));
+        assert_eq!(master.matches("DEFAULT=YES").count(), 1);
+        assert!(
+            master.contains(&format!(
+                "AUTOSELECT=YES,DEFAULT=YES,LANGUAGE=\"{expected}\""
+            )),
+            "{master}"
+        );
+        assert_eq!(
+            master.contains("AUTOSELECT=NO,DEFAULT=NO"),
+            alias,
+            "{master}"
+        );
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        assert!(dash.contains(&format!("lang=\"{expected}\"")));
     }
 }

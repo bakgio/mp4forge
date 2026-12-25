@@ -34,6 +34,88 @@ pub(crate) struct Ac4Presentation {
     pub bitstream_version: u8,
     pub version: u8,
     pub mdcompat: u8,
+    pub mask: Option<u32>,
+    pub channel_based_immersive: bool,
+}
+
+// AC-4 speaker groups use one bit per pair or individual speaker.
+pub(crate) fn channels_from_mask(mask: u32) -> u16 {
+    const PAIRS: u32 = 0x721bd;
+    ((mask & 0x7ffff).count_ones() + (mask & PAIRS).count_ones()) as u16
+}
+
+impl Ac4Presentation {
+    pub fn channels(self) -> Option<u16> {
+        if self.version == 2 {
+            return Some(2);
+        }
+        self.mask.map(channels_from_mask)
+    }
+
+    // ETSI TS 103 190-2, Table G.1. Unmapped layouts retain the 24-bit mask.
+    pub fn channel_layout(self) -> Option<u8> {
+        if self.version == 2 {
+            return Some(2);
+        }
+        Some(match self.mask? {
+            0x2 => 1,
+            0x1 => 2,
+            0x3 => 3,
+            0x8003 => 4,
+            0x7 => 5,
+            0x47 => 6,
+            0x20047 => 7,
+            0x8001 => 9,
+            0x5 => 10,
+            0x8047 => 11,
+            0x4f => 12,
+            0x2ff7f | 0x6ff6f => 13,
+            0x57 | 0x40047 => 14,
+            0x145f | 0x4144f => 15,
+            0x77 | 0x40067 => 16,
+            0xa77 | 0x40a67 => 17,
+            0xa7f | 0x40a6f => 18,
+            0x7f | 0x4006f => 19,
+            0x1007f | 0x5006f => 20,
+            _ => return None,
+        })
+    }
+
+    fn parse(data: &[u8], bitstream_version: u8, version: u8) -> Option<Self> {
+        let prefix = *data.first()?;
+        if prefix >> 3 == 6 {
+            return None;
+        }
+        let mut reader = crate::bitio::BitReader::new(&data[1..]);
+        if reader.read_bit().ok()? {
+            reader.read_bits(5).ok()?;
+        }
+        // Frame-rate multiplier and fraction, EMDF version and key identifier.
+        reader.read_bits(19).ok()?;
+        let mut channel_based_immersive = false;
+        let mut mask = None;
+        if reader.read_bit().ok()? {
+            let mode = reader.read_bits(5).ok()?[0];
+            channel_based_immersive = match mode {
+                11..=14 => {
+                    reader.read_bit().ok()?;
+                    reader.read_bits(2).ok()?[0] != 0
+                }
+                15 => true,
+                _ => false,
+            };
+            let bytes = reader.read_bits(24).ok()?;
+            let value = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]);
+            mask = (1..=0x7ffff).contains(&value).then_some(value);
+        }
+        Some(Self {
+            bitstream_version,
+            version,
+            mdcompat: prefix & 7,
+            mask,
+            channel_based_immersive,
+        })
+    }
 }
 
 impl Dac4 {
@@ -69,18 +151,14 @@ impl Dac4 {
                 ));
                 offset += 2;
             }
-            let prefix = *data.get(offset..offset + size)?.first()?;
+            let body = data.get(offset..offset + size)?;
             offset += size;
             // IMS may be followed by one legacy presentation.
             if index == 0 {
-                if !matches!(version, 1 | 2) || (version == 1 && count == 2) || prefix >> 3 == 6 {
+                if !matches!(version, 1 | 2) || (version == 1 && count == 2) {
                     return None;
                 }
-                selected = Some(Ac4Presentation {
-                    bitstream_version,
-                    version,
-                    mdcompat: prefix & 7,
-                });
+                selected = Some(Ac4Presentation::parse(body, bitstream_version, version)?);
             } else if version != 1 {
                 return None;
             }

@@ -48,6 +48,7 @@ extern crate self as mp4forge;
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 pub mod async_io;
+mod avc;
 /// Bit-level reader and writer helpers used by the codec layer.
 pub mod bitio;
 /// Box definitions and registry helpers.
@@ -67,6 +68,7 @@ pub mod extract;
 /// Four-character box identifier support.
 pub mod fourcc;
 mod fragment;
+mod fragment_time;
 /// MP4 box header parsing and encoding helpers.
 pub mod header;
 mod hevc;

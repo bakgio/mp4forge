@@ -4023,3 +4023,27 @@ fn probe_reports_unrecognized_active_entries_and_legacy_media_languages() {
         assert!(!track.summary.encrypted);
     }
 }
+
+#[test]
+fn unknown_durations_use_available_sample_timing_only() {
+    let mut movie = build_movie_file();
+    movie.extend(build_fragment_moof_one(1));
+    movie.extend(encode_raw_box(fourcc("mdat"), &[0; 10]));
+    let positions: Vec<_> = movie
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, kind)| (kind == b"mvhd" || kind == b"mdhd").then_some(i))
+        .collect();
+    assert_eq!(positions.len(), 3);
+    for pos in positions {
+        assert_eq!(movie[pos + 4], 0);
+        movie[pos + 20..pos + 24].fill(0xff);
+    }
+    let full = probe_bytes(&movie).unwrap();
+    assert_eq!(full.tracks[0].duration, 6072);
+    assert_eq!(full.tracks[1].duration, 2048);
+    assert_eq!(full.duration, 68); // 6072 / 90000 rounded up to movie ticks
+    let light = probe_bytes_with_options(&movie, ProbeOptions::lightweight()).unwrap();
+    assert_eq!(light.duration, 0);
+    assert!(light.tracks.iter().all(|track| track.duration == 0));
+}

@@ -911,9 +911,9 @@ fn parse_ac4_stream(frame_payload: &[u8], spec: &str) -> Result<ParsedAc4Stream,
             message: "AC-4 input contained no supported presentations".to_string(),
         })?;
     let channel_count = if default_speaker_group_mask == 0 {
-        ac4_channel_count_from_mask(presentation.presentation_channel_mask)?
+        ac4_channel_count_from_mask(presentation.presentation_channel_mask)
     } else {
-        ac4_channel_count_from_mask(default_speaker_group_mask)?
+        ac4_channel_count_from_mask(default_speaker_group_mask)
     };
 
     Ok(ParsedAc4Stream {
@@ -1607,29 +1607,11 @@ fn ac4_timing_from_frame_rate_index(
     Ok((sample_duration, media_time_scale))
 }
 
-fn ac4_channel_count_from_mask(mask: u32) -> Result<u16, MuxError> {
-    if mask == 0 {
-        return Ok(0);
+fn ac4_channel_count_from_mask(mask: u32) -> u16 {
+    if mask == 3 {
+        return 2;
     }
-    let mut count = 0_u16;
-    for bit in [0_u8, 2, 3, 4, 5, 7, 8, 13, 16, 17, 18] {
-        if mask & (1_u32 << bit) != 0 {
-            count = count
-                .checked_add(2)
-                .ok_or(MuxError::LayoutOverflow("AC-4 channel count"))?;
-        }
-    }
-    for bit in [1_u8, 6, 9, 10, 11, 12, 14, 15] {
-        if mask & (1_u32 << bit) != 0 {
-            count = count
-                .checked_add(1)
-                .ok_or(MuxError::LayoutOverflow("AC-4 channel count"))?;
-        }
-    }
-    if (mask & 1) != 0 && (mask & 2) != 0 && count == 3 {
-        count = 2;
-    }
-    Ok(count)
+    crate::boxes::etsi_ts_103_190::channels_from_mask(mask)
 }
 
 fn ac4_channel_mode_from_mask(mask: u32, fallback: u8) -> u8 {

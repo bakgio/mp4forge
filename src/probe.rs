@@ -186,7 +186,8 @@ pub struct ProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track summaries extracted from `trak` boxes.
     pub tracks: Vec<TrackInfo>,
@@ -258,7 +259,8 @@ pub struct TrackInfo {
     pub track_id: u32,
     /// Media timescale from `mdhd`.
     pub timescale: u32,
-    /// Media duration from `mdhd`.
+    /// Media duration, falling back to known sample timing for an unspecified
+    /// media header duration. Zero if no timing was available.
     pub duration: u64,
     /// High-level codec classification derived from the sample description.
     pub codec: TrackCodec,
@@ -313,7 +315,8 @@ pub struct DetailedProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track detailed summaries extracted from `trak` boxes.
     pub tracks: Vec<DetailedTrackInfo>,
@@ -377,7 +380,8 @@ pub struct CodecDetailedProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track detailed summaries extracted from `trak` boxes.
     pub tracks: Vec<CodecDetailedTrackInfo>,
@@ -424,7 +428,8 @@ pub struct MediaCharacteristicsProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track detailed summaries extracted from `trak` boxes.
     pub tracks: Vec<MediaCharacteristicsTrackInfo>,
@@ -461,7 +466,8 @@ pub struct ExtendedMediaCharacteristicsProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track detailed summaries extracted from `trak` boxes.
     pub tracks: Vec<ExtendedMediaCharacteristicsTrackInfo>,
@@ -520,7 +526,7 @@ pub struct TrackMediaCharacteristics {
     pub declared_bitrate: Option<DeclaredBitrateInfo>,
     /// Declared colorimetry data from `colr` when present.
     pub color: Option<ColorInfo>,
-    /// Declared pixel aspect ratio from `pasp` when present.
+    /// Pixel aspect ratio from the container, falling back to non-square AVC or HEVC pixels.
     pub pixel_aspect_ratio: Option<PixelAspectRatioInfo>,
     /// Declared field-order hint from `fiel` when present.
     pub field_order: Option<FieldOrderInfo>,
@@ -617,7 +623,7 @@ pub struct ContentLightLevelInfo {
     pub max_fall: u16,
 }
 
-/// Declared pixel aspect ratio parsed from `pasp`.
+/// Horizontal and vertical pixel spacing from container or codec metadata.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PixelAspectRatioInfo {
@@ -940,12 +946,14 @@ pub(crate) struct AudioSignaling {
     pub joc_complexity: Option<u8>,
     pub ac4: Option<crate::boxes::etsi_ts_103_190::Ac4Presentation>,
     pub dts_mask: Option<u32>,
+    pub dts_channel_count: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct TrackConfig {
     pub audio: AudioSignaling,
-    pub hevc_color: Option<[u16; 3]>,
+    pub initial_preroll: u64,
+    pub sps_color: Option<[u16; 3]>,
     pub frame_duration_range: Option<(u32, u32)>,
     pub dolby_vision: Option<crate::boxes::dolby::DolbyVisionConfig>,
     pub sample_rate: Option<u32>,
@@ -1155,7 +1163,7 @@ pub struct SegmentInfo {
     pub track_id: u32,
     /// File offset of the owning `moof` box.
     pub moof_offset: u64,
-    /// Base media decode time from `tfdt`.
+    /// Base media decode time from the fragment header or its absolute timing extension, clamped at zero.
     pub base_media_decode_time: u64,
     /// Effective sample duration default from `tfhd` or `trex`.
     pub default_sample_duration: u32,
@@ -1172,6 +1180,7 @@ pub struct SegmentInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ParsedMoofSegment {
     description_index: u32,
+    preroll: u64,
     summary: SegmentInfo,
     zero_duration_sample_count: u32,
     sample_durations: Vec<u32>,
@@ -1346,7 +1355,7 @@ where
             MVHD => {
                 let mvhd = read_payload_as::<_, Mvhd>(reader, &info)?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
             TRAK => tracks.push(info),
             TREX => {
@@ -1385,6 +1394,15 @@ where
         }
     }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -1842,7 +1860,7 @@ where
             MVHD => {
                 let mvhd = read_payload_as_async::<_, Mvhd>(reader, info).await?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
             TRAK => tracks.push(info),
             TREX => {
@@ -1879,6 +1897,15 @@ where
         }
     }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -1942,7 +1969,7 @@ pub(crate) fn probe_media_with_config<R: Read + Seek>(
             MVHD => {
                 let mvhd = read_payload_as::<_, Mvhd>(reader, &info)?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
             TRAK => tracks.push(info),
             TREX => {
@@ -1952,6 +1979,9 @@ pub(crate) fn probe_media_with_config<R: Read + Seek>(
             MOOF if options.include_segments => {
                 for parsed in probe_moof(reader, &info, &descriptions.defaults)? {
                     let track = config.entry(parsed.summary.track_id).or_default();
+                    if track.frame_duration_range.is_none() {
+                        track.initial_preroll = parsed.preroll;
+                    }
                     for &duration in &parsed.sample_durations {
                         let range = track
                             .frame_duration_range
@@ -1978,6 +2008,15 @@ pub(crate) fn probe_media_with_config<R: Read + Seek>(
         )?);
     }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -2015,7 +2054,7 @@ where
             MVHD => {
                 let mvhd = read_payload_as_async::<_, Mvhd>(reader, info).await?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
             TRAK => tracks.push(info),
             TREX => {
@@ -2043,6 +2082,15 @@ where
         );
     }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -2100,7 +2148,7 @@ where
             MVHD => {
                 let mvhd = read_payload_as::<_, Mvhd>(reader, &info)?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
             TRAK => tracks.push(info),
             TREX => {
@@ -2131,6 +2179,15 @@ where
             )?);
     }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -2168,7 +2225,7 @@ where
             MVHD => {
                 let mvhd = read_payload_as_async::<_, Mvhd>(reader, info).await?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
             TRAK => tracks.push(info),
             TREX => {
@@ -2201,6 +2258,15 @@ where
         );
     }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -3337,6 +3403,7 @@ where
     let mut track = probe_trak_rich_details(reader, parent, options, descriptions)?;
     let entry = config.entry(track.summary.summary.track_id).or_default();
     track.config.frame_duration_range = entry.frame_duration_range;
+    track.config.initial_preroll = entry.initial_preroll;
     *entry = track.config;
     Ok(MediaCharacteristicsTrackInfo {
         summary: track.summary,
@@ -3552,6 +3619,7 @@ fn parse_trak_rich_details(
     let mut coll = None;
     let mut colr = None;
     let mut pasp = None;
+    let mut sps_aspect = None;
     let mut fiel = None;
     let mut smdm = None;
     let mut original_format = None;
@@ -3584,7 +3652,7 @@ fn parse_trak_rich_details(
             MDHD => {
                 let payload = downcast_clone::<crate::boxes::iso14496_12::Mdhd>(&extracted)?;
                 track.summary.timescale = payload.timescale;
-                track.summary.duration = payload.duration();
+                track.summary.duration = header_duration(payload.version(), payload.duration());
                 if elng.is_none() {
                     track.language = Some(decode_language(payload.language));
                 }
@@ -3606,26 +3674,49 @@ fn parse_trak_rich_details(
                 visual_sample_entry = Some(downcast_clone::<VisualSampleEntry>(&extracted)?);
             }
             AVCC => {
-                avcc = Some(downcast_clone::<AVCDecoderConfiguration>(&extracted)?);
+                let parsed = downcast_clone::<AVCDecoderConfiguration>(&extracted)?;
+                if let Some(sps) = parsed
+                    .sequence_parameter_sets
+                    .iter()
+                    .find_map(|nal| crate::avc::parse_h264_sps(&nal.nal_unit, "avcC").ok())
+                {
+                    sps_aspect = sps.pixel_aspect_ratio.map(|p| PixelAspectRatioInfo {
+                        h_spacing: p.h_spacing,
+                        v_spacing: p.v_spacing,
+                    });
+                    config.sps_color = sps.color_info.map(|c| {
+                        [
+                            c.colour_primaries,
+                            c.transfer_characteristics,
+                            c.matrix_coefficients,
+                        ]
+                    });
+                }
+                avcc = Some(parsed);
             }
             HVCC => {
                 let parsed = downcast_clone::<HEVCDecoderConfiguration>(&extracted)?;
-                config.hevc_color = parsed
+                if let Some(sps) = parsed
                     .nalu_arrays
                     .iter()
                     .filter(|a| a.nalu_type == 33)
                     .flat_map(|array| &array.nalus)
                     .find_map(|nal| {
-                        let color =
-                            crate::hevc::parse_h265_sps_configuration(&nal.nal_unit, "hvcC")
-                                .ok()?
-                                .color_info?;
-                        Some([
-                            color.colour_primaries,
-                            color.transfer_characteristics,
-                            color.matrix_coefficients,
-                        ])
+                        crate::hevc::parse_h265_sps_configuration(&nal.nal_unit, "hvcC").ok()
+                    })
+                {
+                    sps_aspect = sps.pixel_aspect_ratio.map(|p| PixelAspectRatioInfo {
+                        h_spacing: p.h_spacing,
+                        v_spacing: p.v_spacing,
                     });
+                    config.sps_color = sps.color_info.map(|c| {
+                        [
+                            c.colour_primaries,
+                            c.transfer_characteristics,
+                            c.matrix_coefficients,
+                        ]
+                    });
+                }
                 hvcc = Some(parsed);
             }
             HEV1 => {
@@ -4030,7 +4121,10 @@ fn parse_trak_rich_details(
                 rate => Some(rate),
             };
         } else {
-            track.channel_count = match original_format.or(track.sample_entry_type) {
+            let format = original_format.or(track.sample_entry_type);
+            config.audio.dts_channel_count = matches!(format, Some(DTSC | DTSE | DTSH | DTSL));
+            track.channel_count = match format {
+                Some(AC_4) => config.audio.ac4.and_then(|p| p.channels()),
                 Some(AC_3) => dac3
                     .as_ref()
                     .and_then(|cfg| ac3_channel_count(cfg.acmod, cfg.lfe_on != 0)),
@@ -4220,7 +4314,15 @@ fn parse_trak_rich_details(
         fiel: fiel.as_ref(),
         smdm: smdm.as_ref(),
     };
-    let media_characteristics = build_track_media_characteristics(&media_refs);
+    let mut media_characteristics = build_track_media_characteristics(&media_refs);
+    if media_characteristics
+        .pixel_aspect_ratio
+        .as_ref()
+        .is_none_or(|p| p.h_spacing == 0 || p.v_spacing == 0)
+        && sps_aspect.is_some()
+    {
+        media_characteristics.pixel_aspect_ratio = sps_aspect;
+    }
     let visual_metadata = build_track_visual_metadata(&media_refs);
 
     Ok(ParsedRichTrackInfo {
@@ -4579,6 +4681,39 @@ fn decode_language(language: [u8; 3]) -> String {
         .collect()
 }
 
+// Use one marker until the sample and fragment tables are available.
+fn header_duration(version: u8, duration: u64) -> u64 {
+    crate::boxes::iso14496_12::known_header_duration(version, duration).unwrap_or(u64::MAX)
+}
+
+fn resolve_unknown_durations<'a>(
+    movie: &mut u64,
+    scale: u32,
+    tracks: impl Iterator<Item = &'a mut TrackInfo>,
+    segments: &[SegmentInfo],
+) -> Result<(), ProbeError> {
+    let mut longest = 0;
+    for track in tracks {
+        if track.duration == u64::MAX {
+            track.duration = track.sample_duration_with_fragments(segments)?;
+        }
+        if *movie == u64::MAX && track.timescale != 0 {
+            let ticks = (u128::from(track.duration) * u128::from(scale))
+                .div_ceil(u128::from(track.timescale));
+            longest =
+                longest.max(
+                    u64::try_from(ticks).map_err(|_| ProbeError::NumericOverflow {
+                        field_name: "derived movie duration",
+                    })?,
+                );
+        }
+    }
+    if *movie == u64::MAX {
+        *movie = longest;
+    }
+    Ok(())
+}
+
 fn track_fragment_paths() -> [BoxPath; 3] {
     [
         BoxPath::from([TFHD]),
@@ -4596,7 +4731,17 @@ fn probe_moof<R: Read + Seek>(
     let mut segments = Vec::with_capacity(trafs.len());
     for traf in trafs {
         let boxes = extract_boxes_with_payload(reader, Some(&traf), &track_fragment_paths())?;
-        segments.push(parse_track_fragment(boxes, parent.offset(), defaults)?);
+        let fallback = if boxes.iter().any(|b| b.info.box_type() == TFDT) {
+            None
+        } else {
+            crate::fragment_time::fallback(reader, &traf)?
+        };
+        let mut segment = parse_track_fragment(boxes, parent.offset(), defaults)?;
+        if let Some(time) = fallback {
+            segment.summary.base_media_decode_time = time.start;
+            segment.preroll = time.preroll;
+        }
+        segments.push(segment);
     }
     Ok(segments)
 }
@@ -4612,7 +4757,17 @@ async fn probe_moof_async<R: AsyncReadSeek>(
     for traf in trafs {
         let boxes =
             extract_boxes_with_payload_async(reader, Some(&traf), &track_fragment_paths()).await?;
-        segments.push(parse_track_fragment(boxes, parent.offset(), defaults)?);
+        let fallback = if boxes.iter().any(|b| b.info.box_type() == TFDT) {
+            None
+        } else {
+            crate::fragment_time::fallback_async(reader, &traf).await?
+        };
+        let mut segment = parse_track_fragment(boxes, parent.offset(), defaults)?;
+        if let Some(time) = fallback {
+            segment.summary.base_media_decode_time = time.start;
+            segment.preroll = time.preroll;
+        }
+        segments.push(segment);
     }
     Ok(segments)
 }

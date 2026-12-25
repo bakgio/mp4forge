@@ -3,7 +3,7 @@ use super::super::import::{SegmentedMuxSourceSpec, StagedSample};
 use crate::nal::NalError;
 pub(in crate::mux) use crate::nal::{
     nal_to_rbsp, read_bit_labeled, read_bits_u8_labeled, read_bits_u16_labeled,
-    read_bits_u32_labeled, read_se_labeled, read_ue_labeled, skip_bits_labeled,
+    read_bits_u32_labeled, read_ue_labeled, skip_bits_labeled,
 };
 
 pub(in crate::mux) struct IndexedAnnexBTrack {
