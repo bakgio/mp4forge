@@ -29,13 +29,14 @@ pub(in crate::mux) struct ParsedDashPeriodSource {
 pub(in crate::mux) struct DashSource {
     pub(in crate::mux) spec: SegmentedMuxSourceSpec,
     pub(in crate::mux) language: Option<String>,
-    pub(in crate::mux) window: Option<DashWindow>,
+    pub(in crate::mux) window: DashWindow,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(in crate::mux) struct DashWindow {
+    pub(in crate::mux) single_file: bool,
     pub(in crate::mux) offset: u64,
-    pub(in crate::mux) timescale: u64,
+    pub(in crate::mux) timescale: Option<u64>,
     pub(in crate::mux) duration_us: Option<u64>,
     pub(in crate::mux) next_offset: Option<u64>,
 }
@@ -57,14 +58,12 @@ struct DashRepresentationPlan {
     representation_id: Option<String>,
     bandwidth: Option<usize>,
     initialization: Option<DashTemplateExpansion>,
+    window: DashWindow,
     media_plan: DashMediaPlan,
 }
 
 #[derive(Clone, Copy, Default)]
 struct SegmentBase {
-    offset: u64,
-    timescale: Option<u64>,
-    next_offset: Option<u64>,
     initialization: Option<(u64, u64)>,
     index: Option<(u64, u64)>,
 }
@@ -163,12 +162,13 @@ struct PendingRepresentationDefaults {
     language: Option<String>,
     template_initialization: Option<String>,
     template_media: Option<String>,
-    template_start_number: usize,
+    template_start_number: Option<usize>,
     template_segment_times: Vec<Option<u64>>,
     template_next_time: Option<u64>,
     list_initialization: Option<String>,
     list_media: Vec<String>,
     segment_base: Option<SegmentBase>,
+    window: DashWindow,
 }
 
 #[derive(Default)]
@@ -179,12 +179,13 @@ struct PendingRepresentation {
     base_url: Option<String>,
     template_initialization: Option<String>,
     template_media: Option<String>,
-    template_start_number: usize,
+    template_start_number: Option<usize>,
     template_segment_times: Vec<Option<u64>>,
     template_next_time: Option<u64>,
     list_initialization: Option<String>,
     list_media: Vec<String>,
     segment_base: Option<SegmentBase>,
+    window: DashWindow,
 }
 
 impl PendingRepresentation {
@@ -199,6 +200,7 @@ impl PendingRepresentation {
             pending.list_initialization = defaults.list_initialization.clone();
             pending.list_media = defaults.list_media.clone();
             pending.segment_base = defaults.segment_base;
+            pending.window = defaults.window;
             pending.language.clone_from(&defaults.language);
         }
         pending
@@ -235,6 +237,7 @@ enum PendingBaseUrlTarget {
 #[derive(Default)]
 struct DashManifestBuilder {
     saw_root: bool,
+    presentation_duration: Option<String>,
     period_open: bool,
     current_period_plans: Vec<DashRepresentationPlan>,
     periods: Vec<ParsedDashPeriodPlan>,
@@ -497,6 +500,10 @@ impl DashManifestBuilder {
 
         if name.eq_ignore_ascii_case("MPD") {
             self.saw_root = true;
+            if tag.attrs.get("type").is_none_or(|kind| kind != "dynamic") {
+                self.presentation_duration =
+                    attrs_optional_string(path, &tag.attrs, "mediaPresentationDuration")?;
+            }
             return Ok(());
         }
         if !self.saw_root {
@@ -585,32 +592,43 @@ impl DashManifestBuilder {
         else {
             return Ok(());
         };
-        if name.eq_ignore_ascii_case("SegmentBase") {
-            let base = pending.segment_base().get_or_insert_default();
+        if name.eq_ignore_ascii_case("SegmentBase")
+            || name.eq_ignore_ascii_case("SegmentTemplate")
+            || name.eq_ignore_ascii_case("SegmentList")
+        {
+            let window = pending.window();
             if let Some(scale) = attrs_optional_u64(path, &tag.attrs, "timescale")? {
                 if scale == 0 {
-                    return Err(invalid_dash_manifest(path, "zero SegmentBase timescale"));
+                    return Err(invalid_dash_manifest(
+                        path,
+                        &format!("zero {name} timescale"),
+                    ));
                 }
-                base.timescale = Some(scale);
+                window.timescale = Some(scale);
             }
             if let Some(offset) = attrs_optional_u64(path, &tag.attrs, "presentationTimeOffset")? {
-                base.offset = offset;
+                window.offset = offset;
             }
+        }
+        if name.eq_ignore_ascii_case("SegmentBase") {
+            let base = pending.segment_base().get_or_insert_default();
             if let Some(index) = SegmentBase::range(path, &tag.attrs, "indexRange")? {
                 base.index = Some(index);
             }
             return Ok(());
         }
         if name.eq_ignore_ascii_case("SegmentTemplate") {
-            pending.set_template_initialization(attrs_optional_string(
-                path,
-                &tag.attrs,
-                "initialization",
-            )?);
-            pending.set_template_media(attrs_optional_string(path, &tag.attrs, "media")?);
-            pending.set_template_start_number(
-                attrs_optional_usize(path, &tag.attrs, "startNumber")?.unwrap_or(1),
-            );
+            // A representation can override just its offset while inheriting
+            // the addressing and timeline from its adaptation set.
+            if let Some(init) = attrs_optional_string(path, &tag.attrs, "initialization")? {
+                pending.set_template_initialization(init);
+            }
+            if let Some(media) = attrs_optional_string(path, &tag.attrs, "media")? {
+                pending.set_template_media(media);
+            }
+            if let Some(number) = attrs_optional_usize(path, &tag.attrs, "startNumber")? {
+                pending.set_template_start_number(number);
+            }
             return Ok(());
         }
         if name.eq_ignore_ascii_case("S") {
@@ -721,6 +739,24 @@ impl DashManifestBuilder {
                 _ => None,
             };
         }
+        // The overall presentation can end before the last coded audio
+        // packet. Use it as a fallback only for segmented text windows.
+        if let Some(last) = self.periods.last_mut()
+            && last.duration_us.is_none()
+            && let (Some(start), Some(duration)) = (last.start_us, self.presentation_duration)
+        {
+            for plan in &mut last.representations {
+                if !matches!(plan.media_plan, DashMediaPlan::SingleFile { .. }) {
+                    let end = parse_dash_duration_us(path, &duration)?;
+                    plan.window.duration_us = Some(end.checked_sub(start).ok_or_else(|| {
+                        invalid_dash_manifest(
+                            path,
+                            "final DASH period starts after the presentation ends",
+                        )
+                    })?);
+                }
+            }
+        }
         for i in 1..self.periods.len() {
             let (before, after) = self.periods.split_at_mut(i);
             let earlier = &mut before[i - 1];
@@ -738,21 +774,22 @@ impl DashManifestBuilder {
                 .iter_mut()
                 .zip(&later.representations)
             {
-                if let (
-                    DashMediaPlan::SingleFile {
-                        path: a,
-                        ranges: left,
-                    },
-                    DashMediaPlan::SingleFile {
-                        path: b,
-                        ranges: right,
-                    },
-                ) = (&mut prev.media_plan, &next.media_plan)
-                    && a == b
-                    && left.timescale == right.timescale
-                    && right.offset > left.offset
+                let adjacent = match (&prev.media_plan, &next.media_plan) {
+                    (
+                        DashMediaPlan::SingleFile { path: a, .. },
+                        DashMediaPlan::SingleFile { path: b, .. },
+                    ) => a == b,
+                    (DashMediaPlan::SingleFile { .. }, _)
+                    | (_, DashMediaPlan::SingleFile { .. }) => false,
+                    // Segments already select the media. Use the next offset
+                    // only to reconcile a rounded, known period boundary.
+                    _ => earlier.duration_us.is_some(),
+                };
+                if adjacent
+                    && prev.window.timescale.unwrap_or(1) == next.window.timescale.unwrap_or(1)
+                    && next.window.offset > prev.window.offset
                 {
-                    left.next_offset = Some(right.offset);
+                    prev.window.next_offset = Some(next.window.offset);
                 }
             }
         }
@@ -832,6 +869,13 @@ enum PendingDashTarget<'a> {
 }
 
 impl PendingDashTarget<'_> {
+    fn window(&mut self) -> &mut DashWindow {
+        match self {
+            Self::Representation(pending) => &mut pending.window,
+            Self::AdaptationDefaults(pending) => &mut pending.window,
+        }
+    }
+
     fn segment_base(&mut self) -> &mut Option<SegmentBase> {
         match self {
             Self::Representation(pending) => &mut pending.segment_base,
@@ -839,24 +883,24 @@ impl PendingDashTarget<'_> {
         }
     }
 
-    fn set_template_initialization(&mut self, value: Option<String>) {
+    fn set_template_initialization(&mut self, value: String) {
         match self {
-            Self::Representation(pending) => pending.template_initialization = value,
-            Self::AdaptationDefaults(pending) => pending.template_initialization = value,
+            Self::Representation(pending) => pending.template_initialization = Some(value),
+            Self::AdaptationDefaults(pending) => pending.template_initialization = Some(value),
         }
     }
 
-    fn set_template_media(&mut self, value: Option<String>) {
+    fn set_template_media(&mut self, value: String) {
         match self {
-            Self::Representation(pending) => pending.template_media = value,
-            Self::AdaptationDefaults(pending) => pending.template_media = value,
+            Self::Representation(pending) => pending.template_media = Some(value),
+            Self::AdaptationDefaults(pending) => pending.template_media = Some(value),
         }
     }
 
     fn set_template_start_number(&mut self, value: usize) {
         match self {
-            Self::Representation(pending) => pending.template_start_number = value,
-            Self::AdaptationDefaults(pending) => pending.template_start_number = value,
+            Self::Representation(pending) => pending.template_start_number = Some(value),
+            Self::AdaptationDefaults(pending) => pending.template_start_number = Some(value),
         }
     }
 
@@ -974,7 +1018,7 @@ fn build_representation_plan(
             }
             DashMediaPlan::NumberTemplate {
                 media_template,
-                start_number: representation.template_start_number,
+                start_number: representation.template_start_number.unwrap_or(1),
             }
         } else {
             DashMediaPlan::Explicit(
@@ -985,6 +1029,7 @@ fn build_representation_plan(
                     .map(|(index, time)| {
                         let number = representation
                             .template_start_number
+                            .unwrap_or(1)
                             .checked_add(index)
                             .ok_or(MuxError::LayoutOverflow("MPD segment number"))?;
                         Ok(DashTemplateExpansion {
@@ -1006,6 +1051,7 @@ fn build_representation_plan(
         representation_id: representation.representation_id,
         bandwidth: representation.bandwidth,
         initialization,
+        window: representation.window,
         media_plan,
     })
 }
@@ -1016,14 +1062,10 @@ impl DashRepresentationPlan {
         paths: Vec<ResolvedDashSegmentPath>,
         duration_us: Option<u64>,
     ) -> Result<DashSource, MuxError> {
-        let window = match self.media_plan {
-            DashMediaPlan::SingleFile { ranges, .. } => Some(DashWindow {
-                timescale: ranges.timescale.unwrap_or(1),
-                offset: ranges.offset,
-                duration_us,
-                next_offset: ranges.next_offset,
-            }),
-            _ => None,
+        let window = DashWindow {
+            single_file: matches!(self.media_plan, DashMediaPlan::SingleFile { .. }),
+            duration_us: duration_us.or(self.window.duration_us),
+            ..self.window
         };
         Ok(DashSource {
             spec: build_segmented_source_spec(&self.manifest_path, paths)?,

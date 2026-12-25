@@ -19622,6 +19622,157 @@ fn shared_dash_text_clips_cues_at_both_ends_and_preserves_period_duration() {
 }
 
 #[test]
+fn segmented_dash_text_respects_fragment_times_and_period_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = build_wvtt_input_file(
+        "cues",
+        fourcc("isom"),
+        &[b"a", b"b", b"c", b"d", b"e", b"f"],
+    );
+    let fragments = MuxRequest::new(vec![MuxTrackSpec::path(&input)])
+        .with_output_layout(MuxOutputLayout::Fragmented)
+        .with_duration_mode(MuxDurationMode::Fragment { seconds: 0.02 });
+    let media = dir.path().join("media.mp4");
+    mux_fragmented_to_paths(&fragments, dir.path().join("init.mp4"), &media).unwrap();
+    let data = fs::read(media).unwrap();
+    let boxes = read_root_boxes(&data);
+    let mut count = 0;
+    for pair in boxes
+        .windows(2)
+        .filter(|pair| pair[0].box_type() == fourcc("moof"))
+    {
+        assert_eq!(pair[1].box_type(), fourcc("mdat"));
+        let start = pair[0].offset() as usize;
+        let end = (pair[1].offset() + pair[1].size()) as usize;
+        count += 1;
+        fs::write(
+            dir.path().join(format!("part-{count}.m4s")),
+            &data[start..end],
+        )
+        .unwrap();
+    }
+    assert_eq!(count, 3);
+
+    // The first fragment ends one text tick before the declared boundary.
+    // The second period starts at tfdt 20 and ends midway through cue d.
+    let manifest = dir.path().join("text.mpd");
+    fs::write(&manifest, r#"<MPD type="static">
+        <Period><AdaptationSet><Representation id="text">
+            <SegmentTemplate timescale="90000" initialization="init.mp4" media="part-$Number$.m4s">
+                <SegmentTimeline><S t="0" d="1800"/></SegmentTimeline>
+            </SegmentTemplate>
+        </Representation></AdaptationSet></Period>
+        <Period start="PT0.021S" duration="PT0.015S"><AdaptationSet>
+            <SegmentTemplate timescale="90000" initialization="init.mp4" media="part-$Number$.m4s" startNumber="2">
+                <SegmentTimeline><S t="1800" d="1800" r="1"/></SegmentTimeline>
+            </SegmentTemplate>
+            <Representation id="text"><SegmentTemplate presentationTimeOffset="1800"/></Representation>
+        </AdaptationSet></Period>
+    </MPD>"#).unwrap();
+    let report = inspect_direct_ingest_path(&manifest).unwrap();
+    let track = &report.tracks[0];
+    assert_eq!(track.total_duration, 36);
+    assert_eq!(
+        track.samples.iter().map(|s| s.duration).collect::<Vec<_>>(),
+        [10, 11, 10, 5]
+    );
+
+    let request = MuxRequest::new(vec![MuxTrackSpec::path(&manifest)]);
+    let flat = dir.path().join("flat.mp4");
+    mux_to_path(&request, &flat).unwrap();
+    let bytes = fs::read(&flat).unwrap();
+    assert_eq!(mdat_payload(&bytes, read_root_boxes(&bytes)[2]), b"abcd");
+    assert_eq!(
+        inspect_direct_ingest_path(&flat).unwrap().tracks[0].total_duration,
+        36
+    );
+    #[cfg(feature = "async")]
+    {
+        let other = dir.path().join("async.mp4");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(mux_to_path_async(&request, &other)).unwrap();
+        assert_mp4_files_match_ignoring_time_fields(&flat, &other);
+    }
+    let fragmented = dir.path().join("fragmented.mp4");
+    let request = request
+        .with_output_layout(MuxOutputLayout::Fragmented)
+        .with_duration_mode(MuxDurationMode::Fragment { seconds: 1.0 });
+    mux_to_path(&request, &fragmented).unwrap();
+    let output = inspect_direct_ingest_path(fragmented).unwrap();
+    assert_eq!(output.tracks[0].total_duration, 36);
+    assert_eq!(output.tracks[0].sample_count, 4);
+}
+
+#[test]
+fn segmented_dash_list_clips_only_text_and_preserves_audio_preroll() {
+    let dir = tempfile::tempdir().unwrap();
+    let samples: &[&[u8]] = &[b"a", b"b", b"c", b"d"];
+    let text = build_wvtt_input_file("text", fourcc("isom"), samples);
+    let audio = build_audio_input_file("audio", fourcc("isom"), samples);
+    fs::copy(&text, dir.path().join("text.mp4")).unwrap();
+    fs::copy(&audio, dir.path().join("audio.mp4")).unwrap();
+    let manifest = dir.path().join("list.mpd");
+    fs::write(&manifest, r#"<MPD type="static"><Period duration="PT0.012S">
+        <AdaptationSet><Representation id="a">
+            <SegmentList timescale="1000" presentationTimeOffset="15"><SegmentURL media="audio.mp4"/></SegmentList>
+        </Representation></AdaptationSet>
+        <AdaptationSet><SegmentList timescale="1000" presentationTimeOffset="15">
+            <SegmentURL media="text.mp4"/>
+        </SegmentList><Representation id="t"/></AdaptationSet>
+    </Period></MPD>"#).unwrap();
+    let report = inspect_direct_ingest_path(&manifest).unwrap();
+    assert_eq!(report.tracks[0].sample_count, 4);
+    assert_eq!(report.tracks[0].total_duration, 40);
+    assert_eq!(
+        report.tracks[1]
+            .samples
+            .iter()
+            .map(|s| s.duration)
+            .collect::<Vec<_>>(),
+        [5, 7]
+    );
+}
+
+#[test]
+fn segmented_dash_number_template_honors_the_final_presentation_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = build_wvtt_input_file("text", fourcc("isom"), &[b"a", b"b", b"c"]);
+    fs::copy(&input, dir.path().join("text-1.mp4")).unwrap();
+    let audio = build_audio_input_file("audio", fourcc("isom"), &[b"a", b"b", b"c"]);
+    fs::copy(&audio, dir.path().join("audio.mp4")).unwrap();
+    let manifest = dir.path().join("number.mpd");
+    let write = |scale| {
+        fs::write(&manifest, format!(r#"<MPD type="static" mediaPresentationDuration="PT0.113S">
+        <Period start="PT0.1S"><AdaptationSet><Representation id="1">
+            <SegmentTemplate timescale="{scale}" presentationTimeOffset="5" media="text-$Number$.mp4"/>
+        </Representation></AdaptationSet><AdaptationSet><Representation id="2">
+            <BaseURL>audio.mp4</BaseURL><SegmentBase/>
+        </Representation></AdaptationSet></Period></MPD>"#)).unwrap()
+    };
+    write(1000);
+    let report = inspect_direct_ingest_path(&manifest).unwrap();
+    assert_eq!(
+        report.tracks[0]
+            .samples
+            .iter()
+            .map(|s| s.duration)
+            .collect::<Vec<_>>(),
+        [5, 8]
+    );
+    // The movie duration alone must not discard trailing audio packets.
+    assert_eq!(report.tracks[1].sample_count, 3);
+    write(0);
+    let err = inspect_direct_ingest_path(&manifest).unwrap_err();
+    assert!(
+        err.to_string().contains("zero SegmentTemplate timescale"),
+        "{err}"
+    );
+}
+
+#[test]
 fn dash_periods_can_begin_at_distinct_fragment_decode_times() {
     let dir = tempfile::tempdir().unwrap();
     let input = build_audio_input_file("timed-fragment", fourcc("isom"), &[b"ab", b"cd"]);

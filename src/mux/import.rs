@@ -3032,9 +3032,7 @@ fn materialize_parsed_dash_source(
                 parsed.file_config.as_ref(),
             );
             for mut track in parsed.tracks {
-                if let Some(window) = source.window {
-                    select_dash_window(manifest_path, &mut track, window)?;
-                }
+                select_dash_window(manifest_path, &mut track, source.window)?;
                 apply_dash_language(
                     manifest_path,
                     sources,
@@ -3094,9 +3092,7 @@ async fn materialize_parsed_dash_source_async(
                 parsed.file_config.as_ref(),
             );
             for mut track in parsed.tracks {
-                if let Some(window) = source.window {
-                    select_dash_window(manifest_path, &mut track, window)?;
-                }
+                select_dash_window(manifest_path, &mut track, source.window)?;
                 apply_dash_language(
                     manifest_path,
                     sources,
@@ -3173,7 +3169,6 @@ fn apply_dash_language(
     Ok(())
 }
 
-// SegmentBase describes a presentation interval in a complete local file.
 // Select by presentation timestamp, preserving decode order and the original
 // file offsets. A leading decoder priming sample belongs to the first period.
 fn select_dash_window(
@@ -3181,6 +3176,12 @@ fn select_dash_window(
     track: &mut TrackCandidate,
     window: super::demux::DashWindow,
 ) -> Result<(), MuxError> {
+    // Explicit segments already select the audio and video access units,
+    // including decoder preroll. Text cues can outlive those same periods.
+    let text = track.kind.is_textual();
+    if !window.single_file && !text {
+        return Ok(());
+    }
     if window.offset == 0 && window.duration_us.is_none() && window.next_offset.is_none() {
         return Ok(());
     }
@@ -3188,15 +3189,16 @@ fn select_dash_window(
     let ticks = |value: u64, rate: u64| {
         (i128::from(value) * scale + i128::from(rate / 2)) / i128::from(rate)
     };
-    let start = ticks(window.offset, window.timescale);
+    let timescale = window.timescale.unwrap_or(1);
+    let start = ticks(window.offset, timescale);
     let nominal_end = window
         .duration_us
         .map(|duration| start + ticks(duration, 1_000_000));
     let mut end = nominal_end;
     // Adjacent periods can round the same boundary differently. Prefer the
-    // next explicit media offset when both periods share that file.
+    // next media offset when it identifies the same point to within one tick.
     if let Some(next) = window.next_offset {
-        let next = ticks(next, window.timescale);
+        let next = ticks(next, timescale);
         if end.is_none_or(|end| (end - next).abs() <= 1) {
             end = Some(next);
         }
@@ -3208,7 +3210,6 @@ fn select_dash_window(
         .unwrap_or(0);
     let trim = track.source_edit_media_time.unwrap_or(0);
     let mut decode = i128::from(base) - i128::from(trim);
-    let text = track.kind.is_textual();
     track.samples.retain_mut(|sample| {
         let pts = decode + i128::from(sample.composition_time_offset);
         decode += i128::from(sample.duration);

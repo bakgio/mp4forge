@@ -16,7 +16,9 @@
 //!   Declared initialization and index ranges are inclusive, must not overlap and must contain
 //!   a complete `moov` and `sidx`, respectively. This mode excludes external initialization files
 //!   and standalone subtitle sidecars. Period durations and presentation offsets select the
-//!   samples of a shared file. A representation language overrides its adaptation set language.
+//!   samples of a shared file. For local MP4 segments addressed by `SegmentTemplate` or
+//!   `SegmentList`, text cues are clipped to the period while audio and video retain their
+//!   decoder preroll. A representation language overrides its adaptation set language.
 //!   Regional tags are preserved in an extended language box.
 //! - AVI supports selected audio streams and H.263, JPEG, PNG, MPEG-4 Part 2 and H.264 video.
 //!   MPEG-PS and MPEG-TS support MPEG audio and MPEG-4 Part 2, H.264, HEVC and VVC video.
