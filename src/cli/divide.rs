@@ -38,7 +38,7 @@
 //!   DASH uses a CICP layout or speaker mask for AC-4 and reports DTS channel counts and
 //!   DTS-UHD masks when available.
 
-mod language;
+use crate::language;
 mod segments;
 
 use std::collections::{BTreeMap, BTreeSet};

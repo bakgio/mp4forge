@@ -22,7 +22,22 @@ pub(in crate::mux) struct ParsedDashSource {
 #[derive(Clone)]
 pub(in crate::mux) struct ParsedDashPeriodSource {
     pub(in crate::mux) start_millis: u64,
-    pub(in crate::mux) sources: Vec<SegmentedMuxSourceSpec>,
+    pub(in crate::mux) sources: Vec<DashSource>,
+}
+
+#[derive(Clone)]
+pub(in crate::mux) struct DashSource {
+    pub(in crate::mux) spec: SegmentedMuxSourceSpec,
+    pub(in crate::mux) language: Option<String>,
+    pub(in crate::mux) window: Option<DashWindow>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::mux) struct DashWindow {
+    pub(in crate::mux) offset: u64,
+    pub(in crate::mux) timescale: u64,
+    pub(in crate::mux) duration_us: Option<u64>,
+    pub(in crate::mux) next_offset: Option<u64>,
 }
 
 struct ParsedDashManifest {
@@ -30,13 +45,15 @@ struct ParsedDashManifest {
 }
 
 struct ParsedDashPeriodPlan {
-    start_millis: u64,
+    start_us: Option<u64>,
+    duration_us: Option<u64>,
     representations: Vec<DashRepresentationPlan>,
 }
 
 struct DashRepresentationPlan {
     manifest_path: PathBuf,
     base_url_parts: Vec<String>,
+    language: Option<String>,
     representation_id: Option<String>,
     bandwidth: Option<usize>,
     initialization: Option<DashTemplateExpansion>,
@@ -45,6 +62,9 @@ struct DashRepresentationPlan {
 
 #[derive(Clone, Copy, Default)]
 struct SegmentBase {
+    offset: u64,
+    timescale: Option<u64>,
+    next_offset: Option<u64>,
     initialization: Option<(u64, u64)>,
     index: Option<(u64, u64)>,
 }
@@ -140,6 +160,7 @@ struct ResolvedDashSegmentPath {
 
 #[derive(Clone, Default)]
 struct PendingRepresentationDefaults {
+    language: Option<String>,
     template_initialization: Option<String>,
     template_media: Option<String>,
     template_start_number: usize,
@@ -152,6 +173,7 @@ struct PendingRepresentationDefaults {
 
 #[derive(Default)]
 struct PendingRepresentation {
+    language: Option<String>,
     representation_id: Option<String>,
     bandwidth: Option<usize>,
     base_url: Option<String>,
@@ -177,6 +199,7 @@ impl PendingRepresentation {
             pending.list_initialization = defaults.list_initialization.clone();
             pending.list_media = defaults.list_media.clone();
             pending.segment_base = defaults.segment_base;
+            pending.language.clone_from(&defaults.language);
         }
         pending
     }
@@ -215,7 +238,8 @@ struct DashManifestBuilder {
     period_open: bool,
     current_period_plans: Vec<DashRepresentationPlan>,
     periods: Vec<ParsedDashPeriodPlan>,
-    current_period_start_millis: u64,
+    current_period_start_us: Option<u64>,
+    current_period_duration_us: Option<u64>,
     global_base_url: Option<String>,
     period_base_url: Option<String>,
     adaptation_base_url: Option<String>,
@@ -247,10 +271,11 @@ pub(in crate::mux) fn parse_dash_source_sync(path: &Path) -> Result<ParsedDashSo
     for period in manifest.periods {
         let mut representation_sources = Vec::with_capacity(period.representations.len());
         for plan in period.representations {
-            representation_sources.push(build_representation_source_spec_sync(plan)?);
+            let paths = resolve_representation_paths_sync(&plan)?;
+            representation_sources.push(plan.into_source(paths, period.duration_us)?);
         }
         periods.push(ParsedDashPeriodSource {
-            start_millis: period.start_millis,
+            start_millis: period.start_us.unwrap_or_default().saturating_add(500) / 1000,
             sources: representation_sources,
         });
     }
@@ -268,10 +293,11 @@ pub(in crate::mux) async fn parse_dash_source_async(
     for period in manifest.periods {
         let mut representation_sources = Vec::with_capacity(period.representations.len());
         for plan in period.representations {
-            representation_sources.push(build_representation_source_spec_async(plan).await?);
+            let paths = resolve_representation_paths_async(&plan).await?;
+            representation_sources.push(plan.into_source(paths, period.duration_us)?);
         }
         periods.push(ParsedDashPeriodSource {
-            start_millis: period.start_millis,
+            start_millis: period.start_us.unwrap_or_default().saturating_add(500) / 1000,
             sources: representation_sources,
         });
     }
@@ -424,14 +450,16 @@ impl DashManifestBuilder {
             if name.eq_ignore_ascii_case("Period") {
                 if !self.current_period_plans.is_empty() {
                     self.periods.push(ParsedDashPeriodPlan {
-                        start_millis: self.current_period_start_millis,
+                        start_us: self.current_period_start_us,
+                        duration_us: self.current_period_duration_us,
                         representations: std::mem::take(&mut self.current_period_plans),
                     });
                 }
                 self.period_base_url = None;
                 self.adaptation_base_url = None;
                 self.adaptation_defaults = None;
-                self.current_period_start_millis = 0;
+                self.current_period_start_us = None;
+                self.current_period_duration_us = None;
                 self.period_open = false;
                 return Ok(());
             }
@@ -481,7 +509,8 @@ impl DashManifestBuilder {
         if name.eq_ignore_ascii_case("Period") {
             if self.period_open && !self.current_period_plans.is_empty() {
                 self.periods.push(ParsedDashPeriodPlan {
-                    start_millis: self.current_period_start_millis,
+                    start_us: self.current_period_start_us,
+                    duration_us: self.current_period_duration_us,
                     representations: std::mem::take(&mut self.current_period_plans),
                 });
             }
@@ -489,10 +518,13 @@ impl DashManifestBuilder {
             self.period_open = true;
             self.adaptation_base_url = None;
             self.adaptation_defaults = None;
-            self.current_period_start_millis = attrs_optional_string(path, &tag.attrs, "start")?
-                .map(|value| parse_dash_duration_millis(path, &value))
-                .transpose()?
-                .unwrap_or(0);
+            let time = |key| {
+                attrs_optional_string(path, &tag.attrs, key)?
+                    .map(|value| parse_dash_duration_us(path, &value))
+                    .transpose()
+            };
+            self.current_period_start_us = time("start")?;
+            self.current_period_duration_us = time("duration")?;
             return Ok(());
         }
         if name.eq_ignore_ascii_case("AdaptationSet") {
@@ -502,7 +534,10 @@ impl DashManifestBuilder {
                     "encountered `<AdaptationSet>` outside `<Period>`",
                 ));
             }
-            self.adaptation_defaults = Some(PendingRepresentationDefaults::default());
+            self.adaptation_defaults = Some(PendingRepresentationDefaults {
+                language: attrs_optional_string(path, &tag.attrs, "lang")?,
+                ..Default::default()
+            });
             return Ok(());
         }
         if name.eq_ignore_ascii_case("Representation") {
@@ -520,6 +555,9 @@ impl DashManifestBuilder {
             }
             let mut pending =
                 PendingRepresentation::from_defaults(self.adaptation_defaults.as_ref());
+            if let Some(tag) = attrs_optional_string(path, &tag.attrs, "lang")? {
+                pending.language = Some(tag);
+            }
             pending.representation_id = attrs_optional_string(path, &tag.attrs, "id")?;
             pending.bandwidth = attrs_optional_usize(path, &tag.attrs, "bandwidth")?;
             self.representation = Some(pending);
@@ -549,6 +587,15 @@ impl DashManifestBuilder {
         };
         if name.eq_ignore_ascii_case("SegmentBase") {
             let base = pending.segment_base().get_or_insert_default();
+            if let Some(scale) = attrs_optional_u64(path, &tag.attrs, "timescale")? {
+                if scale == 0 {
+                    return Err(invalid_dash_manifest(path, "zero SegmentBase timescale"));
+                }
+                base.timescale = Some(scale);
+            }
+            if let Some(offset) = attrs_optional_u64(path, &tag.attrs, "presentationTimeOffset")? {
+                base.offset = offset;
+            }
             if let Some(index) = SegmentBase::range(path, &tag.attrs, "indexRange")? {
                 base.index = Some(index);
             }
@@ -639,7 +686,8 @@ impl DashManifestBuilder {
         }
         if !self.current_period_plans.is_empty() {
             self.periods.push(ParsedDashPeriodPlan {
-                start_millis: self.current_period_start_millis,
+                start_us: self.current_period_start_us,
+                duration_us: self.current_period_duration_us,
                 representations: self.current_period_plans,
             });
         }
@@ -659,13 +707,62 @@ impl DashManifestBuilder {
                 "one MPD Period did not describe any local representation-backed sources",
             ));
         }
+        // Period starts can be implicit. Preserve sub-millisecond precision until
+        // converting the presentation window to the individual media clock.
+        let mut implicit_start = Some(0);
+        for period in &mut self.periods {
+            period.start_us = period.start_us.or(implicit_start);
+            implicit_start = match (period.start_us, period.duration_us) {
+                (Some(start), Some(duration)) => Some(
+                    start
+                        .checked_add(duration)
+                        .ok_or(MuxError::LayoutOverflow("DASH period end"))?,
+                ),
+                _ => None,
+            };
+        }
+        for i in 1..self.periods.len() {
+            let (before, after) = self.periods.split_at_mut(i);
+            let earlier = &mut before[i - 1];
+            let later = &after[0];
+            if earlier.duration_us.is_none()
+                && let (Some(a), Some(b)) = (earlier.start_us, later.start_us)
+            {
+                earlier.duration_us =
+                    Some(b.checked_sub(a).ok_or_else(|| {
+                        invalid_dash_manifest(path, "decreasing DASH period starts")
+                    })?);
+            }
+            for (prev, next) in earlier
+                .representations
+                .iter_mut()
+                .zip(&later.representations)
+            {
+                if let (
+                    DashMediaPlan::SingleFile {
+                        path: a,
+                        ranges: left,
+                    },
+                    DashMediaPlan::SingleFile {
+                        path: b,
+                        ranges: right,
+                    },
+                ) = (&mut prev.media_plan, &next.media_plan)
+                    && a == b
+                    && left.timescale == right.timescale
+                    && right.offset > left.offset
+                {
+                    left.next_offset = Some(right.offset);
+                }
+            }
+        }
         Ok(ParsedDashManifest {
             periods: self.periods,
         })
     }
 }
 
-fn parse_dash_duration_millis(path: &Path, value: &str) -> Result<u64, MuxError> {
+fn parse_dash_duration_us(path: &Path, value: &str) -> Result<u64, MuxError> {
     let Some(mut remainder) = value.strip_prefix("PT") else {
         return Err(invalid_dash_manifest(
             path,
@@ -719,14 +816,14 @@ fn parse_dash_duration_millis(path: &Path, value: &str) -> Result<u64, MuxError>
         return Err(invalid_dash_manifest(path, "empty DASH duration string"));
     }
 
-    let millis = (total_seconds * 1000.0).round();
-    if !millis.is_finite() || millis < 0.0 || millis > u64::MAX as f64 {
+    let micros = (total_seconds * 1_000_000.0).round();
+    if !micros.is_finite() || micros < 0.0 || micros > u64::MAX as f64 {
         return Err(invalid_dash_manifest(
             path,
             "DASH duration is too large for the current local ingest surface",
         ));
     }
-    Ok(millis as u64)
+    Ok(micros as u64)
 }
 
 enum PendingDashTarget<'a> {
@@ -905,6 +1002,7 @@ fn build_representation_plan(
     Ok(DashRepresentationPlan {
         manifest_path: manifest_path.to_path_buf(),
         base_url_parts,
+        language: representation.language,
         representation_id: representation.representation_id,
         bandwidth: representation.bandwidth,
         initialization,
@@ -912,19 +1010,27 @@ fn build_representation_plan(
     })
 }
 
-fn build_representation_source_spec_sync(
-    plan: DashRepresentationPlan,
-) -> Result<SegmentedMuxSourceSpec, MuxError> {
-    let source_paths = resolve_representation_paths_sync(&plan)?;
-    build_segmented_source_spec(&plan.manifest_path, source_paths)
-}
-
-#[cfg(feature = "async")]
-async fn build_representation_source_spec_async(
-    plan: DashRepresentationPlan,
-) -> Result<SegmentedMuxSourceSpec, MuxError> {
-    let source_paths = resolve_representation_paths_async(&plan).await?;
-    build_segmented_source_spec(&plan.manifest_path, source_paths)
+impl DashRepresentationPlan {
+    fn into_source(
+        self,
+        paths: Vec<ResolvedDashSegmentPath>,
+        duration_us: Option<u64>,
+    ) -> Result<DashSource, MuxError> {
+        let window = match self.media_plan {
+            DashMediaPlan::SingleFile { ranges, .. } => Some(DashWindow {
+                timescale: ranges.timescale.unwrap_or(1),
+                offset: ranges.offset,
+                duration_us,
+                next_offset: ranges.next_offset,
+            }),
+            _ => None,
+        };
+        Ok(DashSource {
+            spec: build_segmented_source_spec(&self.manifest_path, paths)?,
+            language: self.language,
+            window,
+        })
+    }
 }
 
 fn resolve_representation_paths_sync(

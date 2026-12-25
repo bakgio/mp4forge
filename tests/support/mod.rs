@@ -2576,6 +2576,49 @@ pub fn write_test_program_stream_vobsub_file(
 }
 
 #[cfg(feature = "mux")]
+pub fn write_timed_transport_aac(descriptors: &[u8]) -> PathBuf {
+    let mut bytes = build_test_transport_stream_pat_packet(0).to_vec();
+    bytes.extend_from_slice(
+        &build_test_transport_stream_pmt_packet_for_stream_type_with_descriptors(
+            0,
+            0x0f,
+            descriptors,
+        ),
+    );
+    let mut counter = 0;
+    for i in 0..119_u64 {
+        // The PES clock wraps between the first two ADTS headers.
+        // Add a small clock correction to distinguish anchor handling from free running.
+        let shift = if i >= 32 { 2 } else { 0 };
+        let pts = ((1_u64 << 33) - 1000 + i * 1024 * 90_000 / 44_100 + shift) % (1_u64 << 33);
+        let frame = build_adts_frame(&[i as u8, 0x80]);
+        let pes = build_test_transport_stream_mpeg_audio_pes_packet_with_pts(pts, &frame);
+        bytes.extend_from_slice(&packetize_test_transport_stream_pes(
+            0x0101,
+            &mut counter,
+            &pes,
+        ));
+    }
+    write_temp_file_with_extension("timed-audio", "ts", &bytes)
+}
+
+#[cfg(feature = "mux")]
+pub fn write_mixed_window_vorbis() -> PathBuf {
+    let mut bytes = build_ogg_page(42, 0, 2, 0, &[build_vorbis_identification_packet()]);
+    bytes.extend(build_ogg_page(
+        42,
+        1,
+        0,
+        0,
+        &[build_vorbis_comment_packet(), build_vorbis_setup_packet()],
+    ));
+    // Small (64), large (128), large, small. Clip the last overlap by 10.
+    bytes.extend(build_ogg_page(42, 2, 0, 48, &[vec![0, 1], vec![2, 2]]));
+    bytes.extend(build_ogg_page(42, 3, 4, 150, &[vec![2, 3], vec![0, 4]]));
+    write_temp_file_with_extension("mixed-window", "ogg", &bytes)
+}
+
+#[cfg(feature = "mux")]
 pub fn write_test_ogg_vorbis_file(prefix: &str, audio_payloads: &[&[u8]]) -> PathBuf {
     let serial = 0x564F_5242_u32;
     let mut bytes = Vec::new();

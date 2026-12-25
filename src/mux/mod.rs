@@ -15,7 +15,9 @@
 //! - Local DASH supports self-contained MP4 representations with `BaseURL` and `SegmentBase`.
 //!   Declared initialization and index ranges are inclusive, must not overlap and must contain
 //!   a complete `moov` and `sidx`, respectively. This mode excludes external initialization files
-//!   and standalone subtitle sidecars.
+//!   and standalone subtitle sidecars. Period durations and presentation offsets select the
+//!   samples of a shared file. A representation language overrides its adaptation set language.
+//!   Regional tags are preserved in an extended language box.
 //! - AVI supports selected audio streams and H.263, JPEG, PNG, MPEG-4 Part 2 and H.264 video.
 //!   MPEG-PS and MPEG-TS support MPEG audio and MPEG-4 Part 2, H.264, HEVC and VVC video.
 //!   MPEG-PS also supports LPCM. MPEG-TS also supports MPEG-2, AV1, AVS3, AAC LATM, MHAS,
@@ -28,6 +30,13 @@
 //!   and CAF with ALAC. Ogg supports FLAC, Opus, Vorbis, Speex and Theora.
 //!
 //! # Timing and metadata
+//!
+//! MPEG-TS audio import uses available language and accessibility descriptors and retains
+//! declared maximum bitrates in supported audio decoder configurations. AAC timing follows
+//! the PES clock. Vorbis timing uses adjacent block sizes and the final Ogg granule position.
+//!
+//! Inspect a partial MP4 before muxing. The inspection report identifies trailing samples
+//! omitted because their data is missing and inputs with no supported tracks.
 //!
 //! Raw ProRes derives pixel aspect ratio from the display aspect ratio and coded dimensions.
 //! AV1 from raw streams, IVF and MPEG-TS carries initial content light level and mastering
@@ -96,6 +105,7 @@ pub use import::mux_into_path_async;
 pub use import::mux_to_path;
 #[cfg(feature = "async")]
 pub use import::mux_to_path_async;
+pub(crate) use import::{mux_fragmented_to_paths_inner, mux_into_path_inner, mux_to_path_inner};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MuxRawCodec {
@@ -1790,6 +1800,7 @@ pub struct MuxTrackConfig {
     tkhd_flags: u32,
     layer: i16,
     extended_language_box: Option<Vec<u8>>,
+    audio_role: Option<&'static str>,
     fragmented_edit: Option<FragmentedEdit>,
     rescaled_edit_duration: Option<u64>,
     alternate_group: i16,
@@ -1860,6 +1871,7 @@ impl MuxTrackConfig {
             tkhd_flags: DEFAULT_TKHD_FLAGS,
             layer: 0,
             extended_language_box: None,
+            audio_role: None,
             fragmented_edit: None,
             rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Audio),
@@ -1909,6 +1921,7 @@ impl MuxTrackConfig {
             tkhd_flags: DEFAULT_TKHD_FLAGS,
             layer: 0,
             extended_language_box: None,
+            audio_role: None,
             fragmented_edit: None,
             rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Video),
@@ -1958,6 +1971,7 @@ impl MuxTrackConfig {
             tkhd_flags: DEFAULT_TKHD_FLAGS,
             layer: 0,
             extended_language_box: None,
+            audio_role: None,
             fragmented_edit: None,
             rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Text),
@@ -2007,6 +2021,7 @@ impl MuxTrackConfig {
             tkhd_flags: DEFAULT_TKHD_FLAGS,
             layer: 0,
             extended_language_box: None,
+            audio_role: None,
             fragmented_edit: None,
             rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Subtitle),

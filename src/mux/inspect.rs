@@ -422,9 +422,20 @@ pub async fn inspect_direct_ingest_packets_async(
     super::import::inspect_direct_ingest_packets_async(path.as_ref()).await
 }
 
+pub(super) const NO_TRACKS: &str = "input has no supported tracks for flat muxing";
+pub(super) const MISSING_DATA: &str = "because the source ends before their declared byte ranges";
+
+fn import_warnings(note: Option<&str>) -> Vec<String> {
+    note.into_iter()
+        .flat_map(|text| text.split("; "))
+        .filter(|&message| message == NO_TRACKS || message.ends_with(MISSING_DATA))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Collects warning-grade diagnostics from one track-focused direct-ingest report.
 pub fn collect_track_report_warnings(report: &DirectIngestReport) -> Vec<String> {
-    let mut warnings = Vec::new();
+    let mut warnings = import_warnings(report.note.as_deref());
     for track in &report.tracks {
         if !track.starts_with_sync_sample {
             warnings.push(format!(
@@ -480,7 +491,7 @@ pub fn collect_track_report_warnings(report: &DirectIngestReport) -> Vec<String>
 
 /// Collects warning-grade diagnostics from one packet-focused direct-ingest report.
 pub fn collect_packet_report_warnings(report: &DirectIngestPacketReport) -> Vec<String> {
-    let mut warnings = Vec::new();
+    let mut warnings = import_warnings(report.note.as_deref());
     if report.packet_count != 0 && !report.starts_with_sync_packet {
         warnings.push("packet view does not start with a sync packet".to_string());
     }

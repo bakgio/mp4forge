@@ -50,6 +50,7 @@ mod fragment_time;
 /// MP4 box header parsing and encoding helpers.
 pub mod header;
 mod hevc;
+mod language;
 #[cfg(feature = "mux")]
 #[cfg_attr(docsrs, doc(cfg(feature = "mux")))]
 pub mod mux;

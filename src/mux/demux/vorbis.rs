@@ -38,6 +38,7 @@ struct VorbisParser {
     mode_bits: u8,
     mode_flags: [bool; 64],
     saw_identification: bool,
+    previous_block: Option<u32>,
 }
 
 impl Default for VorbisParser {
@@ -50,6 +51,7 @@ impl Default for VorbisParser {
             mode_bits: 0,
             mode_flags: [false; 64],
             saw_identification: false,
+            previous_block: None,
         }
     }
 }
@@ -390,7 +392,7 @@ async fn process_vorbis_completed_page_async(
 #[allow(clippy::too_many_arguments)]
 fn append_vorbis_audio_packets(
     spec: &str,
-    parser: &VorbisParser,
+    parser: &mut VorbisParser,
     decoded_samples: &mut u64,
     logical_size: &mut u64,
     transformed_segments: &mut Vec<SegmentedMuxSourceSegment>,
@@ -399,30 +401,40 @@ fn append_vorbis_audio_packets(
     granule_position: u64,
     eos: bool,
 ) -> Result<(), MuxError> {
-    let mut nominal_durations = Vec::with_capacity(audio_packets.len());
-    for (_, packet_bytes) in &audio_packets {
-        nominal_durations.push(u64::from(parser.packet_duration(packet_bytes, spec)?));
+    let mut durations = Vec::with_capacity(audio_packets.len());
+    let mut first_half_window = 0;
+    for (_, bytes) in &audio_packets {
+        let block = parser.packet_block_size(bytes, spec)?;
+        if parser.previous_block.is_none() {
+            first_half_window = u64::from(block / 2);
+        }
+        // The first window primes the decoder. Each subsequent packet
+        // advances from the center of the previous window to this one.
+        let duration = parser
+            .previous_block
+            .replace(block)
+            .map_or(0, |previous| (previous + block) / 4);
+        durations.push(u64::from(duration));
     }
-    let last_index = audio_packets.len().saturating_sub(1);
-    for (index, (packet, _packet_bytes)) in audio_packets.into_iter().enumerate() {
-        let mut duration = nominal_durations[index];
-        if eos && index == last_index && granule_position != u64::MAX {
-            let remaining = granule_position.saturating_sub(*decoded_samples);
-            if duration == 0 {
-                duration = if remaining > 0 {
-                    remaining
-                } else {
-                    nominal_durations[..index]
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(|value| *value != 0)
-                        .unwrap_or(0)
-                };
-            } else if remaining > 0 && remaining < duration {
-                duration = remaining;
+    if granule_position != u64::MAX && !durations.is_empty() {
+        let available = granule_position.saturating_sub(*decoded_samples);
+        let nominal = durations.iter().sum::<u64>();
+        if samples.is_empty() && available > nominal {
+            // Some streams explicitly time the first packet.
+            durations[0] = (available - nominal).min(first_half_window);
+        } else if eos && available < nominal {
+            let mut trim = nominal - available;
+            for duration in durations.iter_mut().rev() {
+                let cut = trim.min(*duration);
+                *duration -= cut;
+                trim -= cut;
+                if trim == 0 {
+                    break;
+                }
             }
         }
+    }
+    for ((packet, _), duration) in audio_packets.into_iter().zip(durations) {
         let data_offset = *logical_size;
         for span in &packet.spans {
             transformed_segments.push(SegmentedMuxSourceSegment {
@@ -904,7 +916,7 @@ impl VorbisParser {
         Ok(())
     }
 
-    fn packet_duration(&self, packet: &[u8], spec: &str) -> Result<u32, MuxError> {
+    fn packet_block_size(&self, packet: &[u8], spec: &str) -> Result<u32, MuxError> {
         if self.mode_bits == 0 {
             return Err(MuxError::UnsupportedTrackImport {
                 spec: spec.to_string(),
@@ -942,7 +954,7 @@ impl VorbisParser {
         } else {
             self.min_block
         };
-        Ok(block_size / 2)
+        Ok(block_size)
     }
 }
 

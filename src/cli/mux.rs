@@ -11,7 +11,7 @@ use super::{format_post_run_diagnostics_unavailable, write_error_line, write_war
 use crate::cli::divide::collect_fragmented_file_warnings;
 use crate::mux::{
     MuxDestinationMode, MuxDurationMode, MuxError, MuxOutputLayout, MuxRequest, MuxTrackSpec,
-    mux_fragmented_to_paths, mux_into_path, mux_to_path,
+    mux_fragmented_to_paths_inner, mux_into_path_inner, mux_to_path_inner,
 };
 
 /// Runs the mux subcommand with `args`, writing failures to `stderr`.
@@ -163,15 +163,18 @@ where
         &parsed.target,
         MuxCliTarget::Out(_) | MuxCliTarget::Destination(_)
     );
-    match &parsed.target {
+    let import_warnings = match &parsed.target {
         MuxCliTarget::Destination(destination_path) => {
-            mux_into_path(&parsed.request, destination_path)?
+            mux_into_path_inner(&parsed.request, destination_path)?
         }
-        MuxCliTarget::Out(output_path) => mux_to_path(&parsed.request, output_path)?,
+        MuxCliTarget::Out(output_path) => mux_to_path_inner(&parsed.request, output_path)?,
         MuxCliTarget::Split {
             init_path,
             media_path,
-        } => mux_fragmented_to_paths(&parsed.request, init_path, media_path)?,
+        } => mux_fragmented_to_paths_inner(&parsed.request, init_path, media_path)?,
+    };
+    if parsed.emit_warnings {
+        let _ = write_warning_lines(stderr, &import_warnings);
     }
     if parsed.emit_warnings
         && matches!(output_layout, MuxOutputLayout::Fragmented)

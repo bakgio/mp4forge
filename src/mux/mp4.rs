@@ -1113,6 +1113,16 @@ fn build_fragmented_mvhd(
     Ok(mvhd)
 }
 
+fn audio_role_box(track: &PreparedTrack<'_>) -> Result<Option<Vec<u8>>, MuxError> {
+    let Some(role) = track.config.audio_role else {
+        return Ok(None);
+    };
+    let mut kind = crate::boxes::iso14496_12::Kind::default();
+    kind.scheme_uri = "urn:mpeg:dash:role:2011".into();
+    kind.value = role.into();
+    encode_raw_box(FourCc::from_bytes(*b"udta"), &encode_typed_box(&kind, &[])?).map(Some)
+}
+
 fn build_fragmented_trak_bytes(
     track: &PreparedTrack<'_>,
     fragmented_creation_time: u32,
@@ -1125,6 +1135,7 @@ fn build_fragmented_trak_bytes(
     } else if let Some(edts) = build_edts_bytes(track, 0)? {
         children.push(edts);
     }
+    children.extend(audio_role_box(track)?);
     encode_typed_box(&Trak, &children.concat())
 }
 
@@ -2981,6 +2992,7 @@ fn build_trak_bytes(
     }
     children.extend(preserved_tref);
     children.push(mdia);
+    children.extend(audio_role_box(track)?);
     children.extend(preserved_other_boxes);
     encode_typed_box(&Trak, &children.concat())
 }

@@ -101,7 +101,7 @@ const PES_STREAM_ID_PRIVATE_STREAM_1: u8 = 0xBD;
 const DIRECT_SUBTITLE_TIMESCALE: u32 = 1_000;
 const DIRECT_SUBTITLE_SAMPLE_DURATION: u32 = 1_000;
 const TRANSPORT_VIDEO_TIMESCALE: u32 = 90_000;
-const TRANSPORT_AC3_ANCHOR_JITTER_TOLERANCE_90K: u32 = 16;
+const TRANSPORT_AUDIO_ANCHOR_JITTER_TOLERANCE_90K: u32 = 16;
 const TRANSPORT_INITIAL_PCR_WRAP_BACKOFF_27M: u64 = 4_800;
 const TRANSPORT_FLAT_AUDIO_INTERLEAVE_TARGET_90K: u64 = 45_000;
 const TRANSPORT_MP4V_FALLBACK_SAMPLE_DURATION: u32 = 3_000;
@@ -152,6 +152,7 @@ struct TransportTrackBuilder {
     total_size: u64,
     sample_offsets: Vec<u64>,
     pts_anchors: Vec<TransportTimestampAnchor>,
+    audio_metadata: TransportAudioMetadata,
     language: [u8; 3],
     dvb_subtitle: Option<DvbSubtitleConfig>,
     av1_descriptor: Option<[u8; 4]>,
@@ -204,6 +205,7 @@ fn new_transport_track_builder(pid: u16, kind: TransportTrackKind) -> TransportT
         total_size: 0,
         sample_offsets: Vec::new(),
         pts_anchors: Vec::new(),
+        audio_metadata: TransportAudioMetadata::default(),
         language: *b"und",
         dvb_subtitle: None,
         av1_descriptor: None,
@@ -736,6 +738,76 @@ fn parse_transport_packet_pcr(
     )))
 }
 
+#[derive(Clone, Copy, Default)]
+struct TransportAudioMetadata {
+    language: Option<[u8; 3]>,
+    role: Option<&'static str>,
+    max_bitrate: Option<u32>,
+}
+
+impl TransportAudioMetadata {
+    fn apply(self, track: &mut TrackCandidate) -> Result<(), MuxError> {
+        if let Some(language) = self.language {
+            track.language = language;
+        }
+        track.mux_policy.audio_role = self.role;
+        track.mux_policy.declared_max_bitrate = self.max_bitrate;
+        if self.max_bitrate.is_some() && track.sample_entry_box.get(4..8) == Some(b"mp4a") {
+            super::super::import::apply_declared_audio_bitrate(track)?;
+        }
+        Ok(())
+    }
+}
+
+fn transport_audio_metadata(
+    spec: &str,
+    mut descriptors: &[u8],
+) -> Result<TransportAudioMetadata, MuxError> {
+    let invalid = || MuxError::UnsupportedTrackImport {
+        spec: spec.to_owned(),
+        message: "invalid transport-stream audio descriptor length".into(),
+    };
+    let mut metadata = TransportAudioMetadata::default();
+    while !descriptors.is_empty() {
+        let [tag, length, rest @ ..] = descriptors else {
+            return Err(invalid());
+        };
+        let (payload, tail) = rest
+            .split_at_checked(usize::from(*length))
+            .ok_or_else(invalid)?;
+        match tag {
+            // Use the first language and its associated audio type for this PID.
+            0x0a if metadata.language.is_none() => {
+                if !payload.len().is_multiple_of(4) {
+                    return Err(invalid());
+                }
+                if let [a, b, c, kind, ..] = payload {
+                    let mut code = [*a, *b, *c];
+                    if code.iter().all(u8::is_ascii_alphabetic) {
+                        code.make_ascii_lowercase();
+                        metadata.language = Some(code);
+                        metadata.role = match kind {
+                            2 => Some("enhanced-audio-intelligibility"),
+                            3 => Some("description"),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+            0x0e => {
+                let [a, b, c] = payload else {
+                    return Err(invalid());
+                };
+                let rate = u32::from_be_bytes([0, a & 0x3f, *b, *c]) * 400;
+                metadata.max_bitrate = (rate != 0).then_some(rate);
+            }
+            _ => {}
+        }
+        descriptors = tail;
+    }
+    Ok(metadata)
+}
+
 fn parse_pmt_section(
     spec: &str,
     payload: &[u8],
@@ -896,6 +968,23 @@ fn parse_pmt_section(
                     ),
                 });
             }
+        }
+        if let Some(builder) = builders.get_mut(&elementary_pid)
+            && matches!(
+                builder.kind,
+                TransportTrackKind::Mp3
+                    | TransportTrackKind::Aac
+                    | TransportTrackKind::Latm
+                    | TransportTrackKind::Mhas
+                    | TransportTrackKind::Ac3
+                    | TransportTrackKind::Truehd
+                    | TransportTrackKind::Eac3
+                    | TransportTrackKind::Ac4
+                    | TransportTrackKind::Dts
+            )
+            && !es_info.is_empty()
+        {
+            builder.audio_metadata = transport_audio_metadata(spec, es_info)?;
         }
         entry_offset = es_info_end;
     }
@@ -1551,7 +1640,11 @@ fn transport_anchor_sample_indexes(
             _ => {}
         }
     }
-    if !anchors_by_offset.contains_key(&samples[0].data_offset) {
+    // ADTS timestamps point to the frame header, while data_offset skips
+    // the seven- or nine-byte header. The first PES starts at byte zero.
+    if !anchors_by_offset.contains_key(&0)
+        && !anchors_by_offset.contains_key(&samples[0].data_offset)
+    {
         return Ok(None);
     }
 
@@ -1587,19 +1680,40 @@ fn build_transport_ac3_packet_anchored_samples(
         &samples,
         pts_anchors,
     )?;
+    let rescaled = clocked_audio_samples(&samples, source_timescale, anchors.as_deref())?;
+    let flat_chunk_sample_counts = if anchors.is_some() {
+        let durations: Vec<_> = rescaled.iter().map(|sample| sample.duration).collect();
+        Some(build_transport_ac3_flat_chunk_sample_counts(
+            spec, &durations,
+        )?)
+    } else {
+        None
+    };
+    Ok((
+        TRANSPORT_VIDEO_TIMESCALE,
+        rescaled,
+        flat_chunk_sample_counts,
+    ))
+}
+
+fn clocked_audio_samples(
+    samples: &[StagedSample],
+    source_timescale: u32,
+    anchors: Option<&[(usize, u64)]>,
+) -> Result<Vec<CandidateSample>, MuxError> {
     // Carry fractional ticks across frames, including the tail after the last PES.
     let rate = u64::from(source_timescale);
     let mut remainder = 0;
     let mut durations = Vec::with_capacity(samples.len());
-    for sample in &samples {
+    for sample in samples {
         let ticks = u64::from(sample.duration) * u64::from(TRANSPORT_VIDEO_TIMESCALE) + remainder;
         durations.push(
             u32::try_from(ticks / rate)
-                .map_err(|_| MuxError::LayoutOverflow("transport-stream AC-3 duration"))?,
+                .map_err(|_| MuxError::LayoutOverflow("transport-stream audio duration"))?,
         );
         remainder = ticks % rate;
     }
-    if let Some(anchors) = &anchors {
+    if let Some(anchors) = anchors {
         for pair in anchors.windows(2) {
             let [(start, pts), (end, next)] = [pair[0], pair[1]];
             let Some(span) = transport_audio_delta(pts, next) else {
@@ -1608,7 +1722,7 @@ fn build_transport_ac3_packet_anchored_samples(
             let expected: u64 = durations[start..end].iter().copied().map(u64::from).sum();
             // Only reconcile rounding and jitter. A clock reset must not stretch a frame.
             if expected.abs_diff(u64::from(span))
-                <= u64::from(TRANSPORT_AC3_ANCHOR_JITTER_TOLERANCE_90K)
+                <= u64::from(TRANSPORT_AUDIO_ANCHOR_JITTER_TOLERANCE_90K)
             {
                 let mut left = span;
                 let mut count = (end - start) as u64;
@@ -1620,26 +1734,18 @@ fn build_transport_ac3_packet_anchored_samples(
             }
         }
     }
-    let flat_chunk_sample_counts = anchors
-        .map(|_| build_transport_ac3_flat_chunk_sample_counts(spec, &durations))
-        .transpose()?;
-
-    Ok((
-        TRANSPORT_VIDEO_TIMESCALE,
-        samples
-            .iter()
-            .zip(durations)
-            .map(|(sample, duration)| CandidateSample {
-                source_index: usize::MAX,
-                data_offset: sample.data_offset,
-                data_size: sample.data_size,
-                duration,
-                composition_time_offset: 0,
-                is_sync_sample: sample.is_sync_sample,
-            })
-            .collect(),
-        flat_chunk_sample_counts,
-    ))
+    Ok(samples
+        .iter()
+        .zip(durations)
+        .map(|(sample, duration)| CandidateSample {
+            source_index: usize::MAX,
+            data_offset: sample.data_offset,
+            data_size: sample.data_size,
+            duration,
+            composition_time_offset: 0,
+            is_sync_sample: sample.is_sync_sample,
+        })
+        .collect())
 }
 
 fn build_transport_ac3_flat_chunk_sample_counts(
@@ -1736,7 +1842,8 @@ fn finalize_transport_tracks_sync(
             skipped_empty_text_tracks = true;
             continue;
         }
-        let finalized = match builder.kind {
+        let metadata = builder.audio_metadata;
+        let mut finalized = match builder.kind {
             TransportTrackKind::Mp3 => FinalizedTransportTrack::without_flat_chunk_sample_counts(
                 finalize_transport_mp3_track_sync(path, spec, file, track_index, builder)?,
             ),
@@ -1806,6 +1913,7 @@ fn finalize_transport_tracks_sync(
                 chunk_sample_counts,
             );
         }
+        metadata.apply(&mut finalized.composite_track.track)?;
         tracks.push(finalized.composite_track);
     }
     if tracks.is_empty() {
@@ -1853,7 +1961,8 @@ async fn finalize_transport_tracks_async(
             skipped_empty_text_tracks = true;
             continue;
         }
-        let finalized = match builder.kind {
+        let metadata = builder.audio_metadata;
+        let mut finalized = match builder.kind {
             TransportTrackKind::Mp3 => FinalizedTransportTrack::without_flat_chunk_sample_counts(
                 finalize_transport_mp3_track_async(path, spec, file, track_index, builder).await?,
             ),
@@ -1927,6 +2036,7 @@ async fn finalize_transport_tracks_async(
                 chunk_sample_counts,
             );
         }
+        metadata.apply(&mut finalized.composite_track.track)?;
         tracks.push(finalized.composite_track);
     }
     if tracks.is_empty() {
@@ -2067,13 +2177,14 @@ fn finalize_transport_aac_track_sync(
     builder: TransportTrackBuilder,
 ) -> Result<CompositeTrackCandidate, MuxError> {
     let parsed = scan_adts_segmented_sync(file, &builder.segments, builder.total_size, spec)?;
-    let (timescale, samples) = build_transport_timestamped_audio_samples(
+    let anchors = transport_anchor_sample_indexes(
         spec,
         "transport-stream AAC audio",
-        parsed.samples,
-        parsed.sample_rate,
+        &parsed.samples,
         &builder.pts_anchors,
     )?;
+    let samples = clocked_audio_samples(&parsed.samples, parsed.sample_rate, anchors.as_deref())?;
+    let timescale = TRANSPORT_VIDEO_TIMESCALE;
     Ok(CompositeTrackCandidate {
         track: TrackCandidate {
             track_id: u32::from(builder.pid),
@@ -2857,13 +2968,14 @@ async fn finalize_transport_aac_track_async(
 ) -> Result<CompositeTrackCandidate, MuxError> {
     let parsed =
         scan_adts_segmented_async(file, &builder.segments, builder.total_size, spec).await?;
-    let (timescale, samples) = build_transport_timestamped_audio_samples(
+    let anchors = transport_anchor_sample_indexes(
         spec,
         "transport-stream AAC audio",
-        parsed.samples,
-        parsed.sample_rate,
+        &parsed.samples,
         &builder.pts_anchors,
     )?;
+    let samples = clocked_audio_samples(&parsed.samples, parsed.sample_rate, anchors.as_deref())?;
+    let timescale = TRANSPORT_VIDEO_TIMESCALE;
     Ok(CompositeTrackCandidate {
         track: TrackCandidate {
             track_id: u32::from(builder.pid),

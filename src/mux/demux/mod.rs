@@ -86,7 +86,7 @@ pub(super) use caf_common::detect_caf_track_kind_async;
 pub(super) use caf_common::detect_caf_track_kind_sync;
 #[cfg(feature = "async")]
 pub(super) use dash::parse_dash_source_async;
-pub(super) use dash::{ParsedDashSource, parse_dash_source_sync};
+pub(super) use dash::{DashWindow, ParsedDashSource, parse_dash_source_sync};
 pub(super) use detect::{
     DetectedContainerPathKind, DetectedPathTrackKind,
     detect_container_path_kind_from_path_and_prefix, detect_id3_wrapped_audio_from_prefix,
