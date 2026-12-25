@@ -184,11 +184,11 @@ pub struct DirectIngestTrackReport {
     pub minimum_previous_decode_delta: Option<u64>,
     /// Largest decode-time delta observed between consecutive samples.
     pub maximum_previous_decode_delta: Option<u64>,
-    /// Number of times one sample started after the previous presentation end time.
+    /// Number of gaps between presentation intervals in presentation order within each track.
     pub presentation_gap_count: usize,
-    /// Number of times one sample started before the previous presentation end time.
+    /// Number of overlapping presentation intervals in presentation order within each track.
     pub presentation_overlap_count: usize,
-    /// Number of times one sample presentation time moved backward relative to the previous one.
+    /// Number of backward presentation timestamps in decode order, including normal frame reordering.
     pub presentation_regression_count: usize,
     /// Number of times adjacent samples changed decode duration.
     pub duration_change_count: usize,
@@ -346,11 +346,11 @@ pub struct DirectIngestPacketReport {
     pub minimum_previous_presentation_delta: Option<i64>,
     /// Largest presentation-time delta surfaced by the flattened packet view.
     pub maximum_previous_presentation_delta: Option<i64>,
-    /// Number of times one packet started after the previous presentation end time within a track.
+    /// Number of gaps between presentation intervals in presentation order within each track.
     pub presentation_gap_count: usize,
-    /// Number of times one packet started before the previous presentation end time within a track.
+    /// Number of overlapping presentation intervals in presentation order within each track.
     pub presentation_overlap_count: usize,
-    /// Number of times one packet presentation time moved backward within a track.
+    /// Number of backward presentation timestamps in decode order, including normal frame reordering.
     pub presentation_regression_count: usize,
     /// Number of times adjacent packets changed decode duration within a track.
     pub duration_change_count: usize,
@@ -450,7 +450,9 @@ pub fn collect_track_report_warnings(report: &DirectIngestReport) -> Vec<String>
                 track.track_id, track.kind, track.presentation_overlap_count
             ));
         }
-        if track.presentation_regression_count != 0 {
+        if track.presentation_regression_count != 0
+            && (track.presentation_gap_count != 0 || track.presentation_overlap_count != 0)
+        {
             warnings.push(format!(
                 "track {} ({}) has {} presentation regression(s)",
                 track.track_id, track.kind, track.presentation_regression_count
@@ -497,7 +499,9 @@ pub fn collect_packet_report_warnings(report: &DirectIngestPacketReport) -> Vec<
             report.presentation_overlap_count
         ));
     }
-    if report.presentation_regression_count != 0 {
+    if report.presentation_regression_count != 0
+        && (report.presentation_gap_count != 0 || report.presentation_overlap_count != 0)
+    {
         warnings.push(format!(
             "packet view has {} presentation regression(s)",
             report.presentation_regression_count

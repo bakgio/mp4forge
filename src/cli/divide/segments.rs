@@ -45,6 +45,74 @@ fn decode<R: Read + Seek, B: Default + CodecBox>(
     Ok(value)
 }
 
+// Sum only the part of each presentation interval before the edit. Decode
+// order may differ from presentation order, and a frame can straddle the cut.
+pub(super) fn presentation_clip<R: Read + Seek>(
+    reader: &mut R,
+    segment: &crate::probe::SegmentInfo,
+    mut occurrence: usize,
+    next_decode_time: u64,
+    trim: u64,
+) -> Result<(u64, u64), DivideError> {
+    use crate::boxes::iso14496_12::TRUN_SAMPLE_DURATION_PRESENT;
+    reader.seek(SeekFrom::Start(segment.moof_offset))?;
+    let moof = BoxInfo::read(reader)?;
+    for traf in children(reader, moof)?
+        .into_iter()
+        .filter(|b| b.box_type() == TRAF)
+    {
+        let parts = children(reader, traf)?;
+        let header = parts
+            .iter()
+            .find(|b| b.box_type() == TFHD)
+            .ok_or(DivideError::MissingTrackId)?;
+        if decode::<_, Tfhd>(reader, *header)?.track_id != segment.track_id {
+            continue;
+        }
+        if occurrence != 0 {
+            occurrence -= 1;
+            continue;
+        }
+        let start = if parts
+            .iter()
+            .any(|b| b.box_type() == FourCc::from_bytes(*b"tfdt"))
+        {
+            segment.base_media_decode_time
+        } else {
+            next_decode_time
+        };
+        let mut dts = i128::from(start);
+        let mut clipped = 0;
+        let mut account = |duration: u64, offset: i64| {
+            let pts = dts + i128::from(offset);
+            clipped += (i128::from(trim) - pts).clamp(0, i128::from(duration)) as u64;
+            dts += i128::from(duration);
+        };
+        for part in parts.into_iter().filter(|b| b.box_type() == TRUN) {
+            let run: Trun = decode(reader, part)?;
+            if run.entries.is_empty() {
+                account(
+                    u64::from(segment.default_sample_duration) * u64::from(run.sample_count),
+                    0,
+                );
+            }
+            for (index, entry) in run.entries.iter().enumerate() {
+                let duration = if run.flags() & TRUN_SAMPLE_DURATION_PRESENT != 0 {
+                    entry.sample_duration
+                } else {
+                    segment.default_sample_duration
+                };
+                account(
+                    u64::from(duration),
+                    run.sample_composition_time_offset(index),
+                );
+            }
+        }
+        return Ok((start, clipped));
+    }
+    Err(DivideError::MissingTrackId)
+}
+
 fn add_box(buf: &mut Vec<u8>, kind: FourCc, data: &[u8]) {
     buf.extend(BoxInfo::new(kind, data.len() as u64 + 8).encode());
     buf.extend_from_slice(data);

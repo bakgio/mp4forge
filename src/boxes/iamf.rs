@@ -141,6 +141,94 @@ pub struct Iacb {
     pub config_obus: Vec<u8>,
 }
 
+impl Iacb {
+    /// Returns the manifest codec string when all descriptor OBUs identify
+    /// a single codec and a sequence header supplies both profile numbers.
+    pub fn codec_string(&self) -> Option<String> {
+        fn leb(bytes: &mut &[u8]) -> Option<usize> {
+            let (value, used) = read_leb128(&mut std::io::Cursor::new(*bytes), "OBU").ok()?;
+            *bytes = bytes.get(used as usize..)?;
+            Some(value)
+        }
+        fn descriptor(bytes: &[u8], tag: u8) -> Option<&[u8]> {
+            let (&kind, mut data) = bytes.split_first()?;
+            if kind != tag {
+                return None;
+            }
+            let mut size = 0;
+            for _ in 0..4 {
+                let (&b, rest) = data.split_first()?;
+                size = (size << 7) | usize::from(b & 127);
+                if b < 128 {
+                    return rest.get(..size);
+                }
+                data = rest;
+            }
+            None
+        }
+        if self.configuration_version != 1 {
+            return None;
+        }
+        let mut bytes = self.config_obus.as_slice();
+        let mut profiles = None;
+        let mut codec = None;
+        while !bytes.is_empty() {
+            let (&header, rest) = bytes.split_first()?;
+            bytes = rest;
+            let size = leb(&mut bytes)?;
+            let (mut payload, rest) = bytes.split_at_checked(size)?;
+            bytes = rest;
+            if header & 2 != 0 {
+                return None;
+            }
+            if header & 1 != 0 {
+                let len = leb(&mut payload)?;
+                payload = payload.get(len..)?;
+            }
+            match header >> 3 {
+                31 => {
+                    let profile = payload.strip_prefix(b"iamf")?;
+                    profiles = Some((*profile.first()?, *profile.get(1)?));
+                }
+                0 => {
+                    leb(&mut payload)?;
+                    let (id, rest) = payload.split_at_checked(4)?;
+                    payload = rest;
+                    leb(&mut payload)?;
+                    let config = payload.get(2..)?; // audio roll distance
+                    let name = match id {
+                        b"Opus" => "Opus",
+                        b"ipcm" => "ipcm",
+                        b"fLaC" => "fLaC",
+                        b"mp4a" => {
+                            let asc = if config.first() == Some(&4) {
+                                let decoder = descriptor(config, 4)?;
+                                if decoder.first() != Some(&0x40) {
+                                    return None;
+                                }
+                                descriptor(decoder.get(13..)?, 5)?
+                            } else {
+                                config
+                            };
+                            if asc.len() < 2 || asc[0] >> 3 != 2 {
+                                return None;
+                            }
+                            "mp4a.40.2"
+                        }
+                        _ => return None,
+                    };
+                    if codec.replace(name).is_some_and(|prev| prev != name) {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (primary, additional) = profiles?;
+        Some(format!("iamf.{primary:03}.{additional:03}.{}", codec?))
+    }
+}
+
 impl FieldHooks for Iacb {}
 
 impl ImmutableBox for Iacb {

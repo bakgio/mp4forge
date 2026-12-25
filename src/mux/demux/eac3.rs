@@ -56,7 +56,7 @@ pub(in crate::mux) fn scan_eac3_file_sync(
 ) -> Result<ParsedEac3Track, MuxError> {
     let mut file = File::open(path)?;
     let file_size = file.metadata()?.len();
-    let mut offset = 0_u64;
+    let mut offset = super::id3::audio_start_sync(&mut file, file_size, spec)?;
     let mut samples = Vec::new();
     let mut expected = None::<Eac3DecoderConfig>;
     while offset < file_size {
@@ -377,7 +377,7 @@ pub(in crate::mux) async fn scan_eac3_file_async(
 ) -> Result<ParsedEac3Track, MuxError> {
     let mut file = TokioFile::open(path).await?;
     let file_size = file.metadata().await?.len();
-    let mut offset = 0_u64;
+    let mut offset = super::id3::audio_start_async(&mut file, file_size, spec).await?;
     let mut samples = Vec::new();
     let mut expected = None::<Eac3DecoderConfig>;
     while offset < file_size {

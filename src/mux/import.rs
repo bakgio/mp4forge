@@ -52,16 +52,16 @@ use super::demux::{
     PcmContainerKind, build_h264_sample_entry_from_avc_config_with_box_type_and_options,
     detect_caf_track_kind_sync, detect_container_path_kind_from_path_and_prefix,
     detect_id3_wrapped_audio_from_prefix, detect_nhml_sidecar_kind, detect_ogg_track_kind_sync,
-    detect_path_track_kind_from_prefix, id3v2_size_from_prefix, nal_to_rbsp,
-    parse_dash_source_sync, parse_nhml_source_sync, read_ue_labeled, scan_ac3_file_sync,
-    scan_ac4_file_sync, scan_adts_file_sync, scan_amr_file_sync, scan_amr_wb_file_sync,
-    scan_av1_file_sync, scan_avi_source_sync, scan_bmp_file_sync, scan_caf_alac_file_sync,
-    scan_dts_file_sync, scan_eac3_file_sync, scan_flac_file_sync, scan_h263_file_sync,
-    scan_iamf_file_sync, scan_j2k_file_sync, scan_jpeg_file_sync, scan_latm_file_sync,
-    scan_mhas_file_sync, scan_mp3_file_sync, scan_mp4v_file_sync, scan_mpeg2v_file_sync,
-    scan_ogg_flac_file_sync, scan_ogg_opus_file_sync, scan_ogg_speex_file_sync,
-    scan_ogg_theora_file_sync, scan_ogg_vorbis_file_sync, scan_pcm_file_sync, scan_png_file_sync,
-    scan_program_stream_sync, scan_prores_file_sync, scan_qcp_file_sync, scan_raw_video_file_sync,
+    detect_path_track_kind_from_prefix, nal_to_rbsp, parse_dash_source_sync,
+    parse_nhml_source_sync, read_ue_labeled, scan_ac3_file_sync, scan_ac4_file_sync,
+    scan_adts_file_sync, scan_amr_file_sync, scan_amr_wb_file_sync, scan_av1_file_sync,
+    scan_avi_source_sync, scan_bmp_file_sync, scan_caf_alac_file_sync, scan_dts_file_sync,
+    scan_eac3_file_sync, scan_flac_file_sync, scan_h263_file_sync, scan_iamf_file_sync,
+    scan_j2k_file_sync, scan_jpeg_file_sync, scan_latm_file_sync, scan_mhas_file_sync,
+    scan_mp3_file_sync, scan_mp4v_file_sync, scan_mpeg2v_file_sync, scan_ogg_flac_file_sync,
+    scan_ogg_opus_file_sync, scan_ogg_speex_file_sync, scan_ogg_theora_file_sync,
+    scan_ogg_vorbis_file_sync, scan_pcm_file_sync, scan_png_file_sync, scan_program_stream_sync,
+    scan_prores_file_sync, scan_qcp_file_sync, scan_raw_video_file_sync,
     scan_transport_stream_sync, scan_truehd_file_sync, scan_vobsub_source_sync, scan_vp8_file_sync,
     scan_vp9_file_sync, scan_vp10_file_sync, scan_y4m_file_sync, stage_annex_b_h264_sync,
     stage_annex_b_h265_sync, stage_annex_b_vvc_sync, wrapped_dts_family_has_native_core_sync_sync,
@@ -13293,7 +13293,7 @@ fn detect_path_track_kind_sync(path: &Path) -> Result<DetectedPathTrackKind, Mux
     if let Some(kind) = detect_nhml_sidecar_kind(path, prefix) {
         return Ok(DetectedPathTrackKind::Container(kind));
     }
-    if let Some(kind) = detect_id3_wrapped_audio_sync(&mut file, prefix)? {
+    if let Some(kind) = detect_id3_wrapped_audio_sync(&mut file, prefix, path)? {
         return Ok(kind);
     }
     if let Some(kind) = detect_vobsub_track_kind_sync(path, prefix)? {
@@ -13348,7 +13348,7 @@ async fn detect_path_track_kind_async(path: &Path) -> Result<DetectedPathTrackKi
     if let Some(kind) = detect_nhml_sidecar_kind(path, prefix) {
         return Ok(DetectedPathTrackKind::Container(kind));
     }
-    if let Some(kind) = detect_id3_wrapped_audio_async(&mut file, prefix).await? {
+    if let Some(kind) = detect_id3_wrapped_audio_async(&mut file, prefix, path).await? {
         return Ok(kind);
     }
     if let Some(kind) = detect_vobsub_track_kind_async(path, prefix).await? {
@@ -13445,39 +13445,40 @@ async fn detect_vobsub_track_kind_async(
 fn detect_id3_wrapped_audio_sync(
     file: &mut File,
     prefix: &[u8],
+    path: &Path,
 ) -> Result<Option<DetectedPathTrackKind>, MuxError> {
-    let Some(id3_offset) = id3v2_size_from_prefix(prefix) else {
+    if !prefix.starts_with(b"ID3") {
         return Ok(None);
-    };
-    if let Some(kind) = detect_id3_wrapped_audio_from_prefix(prefix, id3_offset) {
-        return Ok(Some(kind));
     }
+    let size = file.metadata()?.len();
+    let offset = super::demux::id3::audio_start_sync(file, size, &path.to_string_lossy())?;
     let mut header = [0_u8; 7];
-    file.seek(SeekFrom::Start(
-        u64::try_from(id3_offset).map_err(|_| MuxError::LayoutOverflow("ID3v2 size"))?,
-    ))?;
+    file.seek(SeekFrom::Start(offset))?;
     let read = file.read(&mut header)?;
-    Ok(detect_id3_wrapped_audio_from_prefix(&header[..read], 0))
+    Ok(Some(
+        detect_id3_wrapped_audio_from_prefix(&header[..read], 0)
+            .unwrap_or(DetectedPathTrackKind::Unknown),
+    ))
 }
 
 #[cfg(feature = "async")]
 async fn detect_id3_wrapped_audio_async(
     file: &mut TokioFile,
     prefix: &[u8],
+    path: &Path,
 ) -> Result<Option<DetectedPathTrackKind>, MuxError> {
-    let Some(id3_offset) = id3v2_size_from_prefix(prefix) else {
+    if !prefix.starts_with(b"ID3") {
         return Ok(None);
-    };
-    if let Some(kind) = detect_id3_wrapped_audio_from_prefix(prefix, id3_offset) {
-        return Ok(Some(kind));
     }
-    file.seek(SeekFrom::Start(
-        u64::try_from(id3_offset).map_err(|_| MuxError::LayoutOverflow("ID3v2 size"))?,
-    ))
-    .await?;
+    let size = file.metadata().await?.len();
+    let offset = super::demux::id3::audio_start_async(file, size, &path.to_string_lossy()).await?;
     let mut header = [0_u8; 7];
+    file.seek(SeekFrom::Start(offset)).await?;
     let read = file.read(&mut header).await?;
-    Ok(detect_id3_wrapped_audio_from_prefix(&header[..read], 0))
+    Ok(Some(
+        detect_id3_wrapped_audio_from_prefix(&header[..read], 0)
+            .unwrap_or(DetectedPathTrackKind::Unknown),
+    ))
 }
 
 fn path_starts_with_sync(path: &Path, signature: &[u8]) -> Result<bool, MuxError> {
@@ -13882,19 +13883,41 @@ fn sync_packet_anchor_summary(packets: &[DirectIngestPacketEntry]) -> SyncPacket
     )
 }
 
+// Decode-order deltas describe reordering. Gaps and overlaps describe the
+// union of presentation intervals, including frames nested inside longer ones.
+fn presentation_discontinuities(
+    intervals: impl Iterator<Item = (i64, i64)> + Clone,
+) -> (usize, usize) {
+    fn count(intervals: impl Iterator<Item = (i64, i64)>) -> (usize, usize) {
+        let (mut gaps, mut overlaps) = (0, 0);
+        let mut covered_until = None;
+        for (start, end) in intervals {
+            if let Some(previous) = covered_until {
+                gaps += usize::from(start > previous);
+                overlaps += usize::from(start < previous);
+            }
+            covered_until = Some(covered_until.unwrap_or(end).max(end));
+        }
+        (gaps, overlaps)
+    }
+    if intervals.clone().is_sorted_by_key(|(start, _)| start) {
+        return count(intervals);
+    }
+    let mut sorted = intervals.collect::<Vec<_>>();
+    sorted.sort_unstable();
+    count(sorted.into_iter())
+}
+
 fn track_candidate_to_direct_ingest_report(track: &TrackCandidate) -> DirectIngestTrackReport {
     let mut decode_time = 0_u64;
     let mut previous_decode_time = None::<u64>;
     let mut previous_presentation_time = None::<i64>;
-    let mut previous_presentation_end_time = None::<i64>;
     let mut previous_duration = None::<u32>;
     let mut previous_composition_time_offset = None::<i32>;
     let mut minimum_previous_decode_delta = None::<u64>;
     let mut maximum_previous_decode_delta = None::<u64>;
     let mut minimum_previous_presentation_delta = None::<i64>;
     let mut maximum_previous_presentation_delta = None::<i64>;
-    let mut presentation_gap_count = 0usize;
-    let mut presentation_overlap_count = 0usize;
     let mut presentation_regression_count = 0usize;
     let mut duration_change_count = 0usize;
     let mut composition_time_offset_change_count = 0usize;
@@ -13932,13 +13955,6 @@ fn track_candidate_to_direct_ingest_report(track: &TrackCandidate) -> DirectInge
             {
                 presentation_regression_count += 1;
             }
-            if let Some(previous_end_time) = previous_presentation_end_time {
-                if presentation_time > previous_end_time {
-                    presentation_gap_count += 1;
-                } else if presentation_time < previous_end_time {
-                    presentation_overlap_count += 1;
-                }
-            }
             if let Some(duration) = previous_duration
                 && sample.duration != duration
             {
@@ -13965,12 +13981,16 @@ fn track_candidate_to_direct_ingest_report(track: &TrackCandidate) -> DirectInge
             previous_decode_time = Some(decode_time);
             decode_time += u64::from(sample.duration);
             previous_presentation_time = Some(presentation_time);
-            previous_presentation_end_time = Some(presentation_end_time);
             previous_duration = Some(sample.duration);
             previous_composition_time_offset = Some(sample.composition_time_offset);
             report
         })
         .collect::<Vec<_>>();
+    let (presentation_gap_count, presentation_overlap_count) = presentation_discontinuities(
+        samples
+            .iter()
+            .map(|sample| (sample.presentation_time, sample.presentation_end_time)),
+    );
     let total_duration = track
         .samples
         .iter()
@@ -14103,15 +14123,12 @@ fn imported_track_to_direct_ingest_report(track: &ImportedTrack) -> DirectIngest
     let mut decode_time = 0_u64;
     let mut previous_decode_time = None::<u64>;
     let mut previous_presentation_time = None::<i64>;
-    let mut previous_presentation_end_time = None::<i64>;
     let mut previous_duration = None::<u32>;
     let mut previous_composition_time_offset = None::<i32>;
     let mut minimum_previous_decode_delta = None::<u64>;
     let mut maximum_previous_decode_delta = None::<u64>;
     let mut minimum_previous_presentation_delta = None::<i64>;
     let mut maximum_previous_presentation_delta = None::<i64>;
-    let mut presentation_gap_count = 0usize;
-    let mut presentation_overlap_count = 0usize;
     let mut presentation_regression_count = 0usize;
     let mut duration_change_count = 0usize;
     let mut composition_time_offset_change_count = 0usize;
@@ -14149,13 +14166,6 @@ fn imported_track_to_direct_ingest_report(track: &ImportedTrack) -> DirectIngest
             {
                 presentation_regression_count += 1;
             }
-            if let Some(previous_end_time) = previous_presentation_end_time {
-                if presentation_time > previous_end_time {
-                    presentation_gap_count += 1;
-                } else if presentation_time < previous_end_time {
-                    presentation_overlap_count += 1;
-                }
-            }
             if let Some(duration) = previous_duration
                 && sample.duration != duration
             {
@@ -14182,12 +14192,16 @@ fn imported_track_to_direct_ingest_report(track: &ImportedTrack) -> DirectIngest
             previous_decode_time = Some(decode_time);
             decode_time += u64::from(sample.duration);
             previous_presentation_time = Some(presentation_time);
-            previous_presentation_end_time = Some(presentation_end_time);
             previous_duration = Some(sample.duration);
             previous_composition_time_offset = Some(sample.composition_time_offset);
             report
         })
         .collect::<Vec<_>>();
+    let (presentation_gap_count, presentation_overlap_count) = presentation_discontinuities(
+        samples
+            .iter()
+            .map(|sample| (sample.presentation_time, sample.presentation_end_time)),
+    );
     let total_duration = track
         .samples
         .iter()
@@ -14826,31 +14840,31 @@ fn direct_ingest_packet_report_sync(
             .iter()
             .filter_map(|packet| packet.previous_presentation_delta),
     );
-    let mut presentation_gap_count = 0usize;
-    let mut presentation_overlap_count = 0usize;
-    let mut presentation_regression_count = 0usize;
-    let mut duration_change_count = 0usize;
-    let mut composition_time_offset_change_count = 0usize;
-    for track in &report.tracks {
-        for window in track.samples.windows(2) {
-            let previous = &window[0];
-            let current = &window[1];
-            if current.presentation_time < previous.presentation_time {
-                presentation_regression_count += 1;
-            }
-            if current.presentation_time > previous.presentation_end_time {
-                presentation_gap_count += 1;
-            } else if current.presentation_time < previous.presentation_end_time {
-                presentation_overlap_count += 1;
-            }
-            if current.duration != previous.duration {
-                duration_change_count += 1;
-            }
-            if current.composition_time_offset != previous.composition_time_offset {
-                composition_time_offset_change_count += 1;
-            }
-        }
-    }
+    let presentation_gap_count = report
+        .tracks
+        .iter()
+        .map(|track| track.presentation_gap_count)
+        .sum();
+    let presentation_overlap_count = report
+        .tracks
+        .iter()
+        .map(|track| track.presentation_overlap_count)
+        .sum();
+    let presentation_regression_count = report
+        .tracks
+        .iter()
+        .map(|track| track.presentation_regression_count)
+        .sum();
+    let duration_change_count = report
+        .tracks
+        .iter()
+        .map(|track| track.duration_change_count)
+        .sum();
+    let composition_time_offset_change_count = report
+        .tracks
+        .iter()
+        .map(|track| track.composition_time_offset_change_count)
+        .sum();
     let (
         minimum_sync_packet_decode_delta,
         maximum_sync_packet_decode_delta,
@@ -15079,31 +15093,31 @@ async fn direct_ingest_packet_report_async(
             .iter()
             .filter_map(|packet| packet.previous_presentation_delta),
     );
-    let mut presentation_gap_count = 0usize;
-    let mut presentation_overlap_count = 0usize;
-    let mut presentation_regression_count = 0usize;
-    let mut duration_change_count = 0usize;
-    let mut composition_time_offset_change_count = 0usize;
-    for track in &report.tracks {
-        for window in track.samples.windows(2) {
-            let previous = &window[0];
-            let current = &window[1];
-            if current.presentation_time < previous.presentation_time {
-                presentation_regression_count += 1;
-            }
-            if current.presentation_time > previous.presentation_end_time {
-                presentation_gap_count += 1;
-            } else if current.presentation_time < previous.presentation_end_time {
-                presentation_overlap_count += 1;
-            }
-            if current.duration != previous.duration {
-                duration_change_count += 1;
-            }
-            if current.composition_time_offset != previous.composition_time_offset {
-                composition_time_offset_change_count += 1;
-            }
-        }
-    }
+    let presentation_gap_count = report
+        .tracks
+        .iter()
+        .map(|track| track.presentation_gap_count)
+        .sum();
+    let presentation_overlap_count = report
+        .tracks
+        .iter()
+        .map(|track| track.presentation_overlap_count)
+        .sum();
+    let presentation_regression_count = report
+        .tracks
+        .iter()
+        .map(|track| track.presentation_regression_count)
+        .sum();
+    let duration_change_count = report
+        .tracks
+        .iter()
+        .map(|track| track.duration_change_count)
+        .sum();
+    let composition_time_offset_change_count = report
+        .tracks
+        .iter()
+        .map(|track| track.composition_time_offset_change_count)
+        .sum();
     let (
         minimum_sync_packet_decode_delta,
         maximum_sync_packet_decode_delta,
@@ -15615,6 +15629,8 @@ pub(in crate::mux) fn build_generic_audio_sample_entry_box(
     sample_size: u16,
     child_boxes: &[Vec<u8>],
 ) -> Result<Vec<u8>, MuxError> {
+    let mut children = child_boxes.concat();
+    let rate_field = super::mp4::encode_audio_sample_rate(sample_rate, &mut children)?;
     super::mp4::encode_typed_box(
         &AudioSampleEntry {
             sample_entry: SampleEntry {
@@ -15623,10 +15639,10 @@ pub(in crate::mux) fn build_generic_audio_sample_entry_box(
             },
             channel_count,
             sample_size,
-            sample_rate: sample_rate << 16,
+            sample_rate: rate_field,
             ..AudioSampleEntry::default()
         },
-        &child_boxes.concat(),
+        &children,
     )
 }
 

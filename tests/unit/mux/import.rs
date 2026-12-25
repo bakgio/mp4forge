@@ -5096,3 +5096,17 @@ fn opaque_fragmented_child_box(box_type: [u8; 4]) -> Vec<u8> {
     bytes.extend_from_slice(&box_type);
     bytes
 }
+
+#[test]
+fn presentation_gaps_use_coverage_in_display_order() {
+    for (intervals, expected) in [
+        ([(0, 1), (3, 4), (1, 2), (2, 3)], (0, 0)),
+        ([(0, 5), (1, 2), (4, 6), (7, 8)], (1, 2)),
+        ([(0, 1), (1, 2), (1, 2), (3, 4)], (1, 1)),
+    ] {
+        assert_eq!(
+            super::presentation_discontinuities(intervals.into_iter()),
+            expected
+        );
+    }
+}

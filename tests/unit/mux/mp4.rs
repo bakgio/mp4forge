@@ -1893,8 +1893,8 @@ fn fragmented_mp4a_sample_entry_sample_rate_falls_back_to_sample_entry_header() 
         encode_typed_box(&sample_entry, &encode_typed_box(&esds, &[]).expect("esds"))
             .expect("mp4a sample entry");
 
-    let sample_rate =
-        fragmented_mp4a_sample_entry_sample_rate(&sample_entry_box).expect("sample rate");
-
-    assert_eq!(sample_rate, 44_100 << 16);
+    let normalized =
+        canonicalize_fragmented_audio_sample_entry_box(&sample_entry_box, false, &[]).unwrap();
+    let (entry, _, _) = decode_audio_sample_entry_parts(&normalized).unwrap();
+    assert_eq!(entry.sample_rate, 44_100 << 16);
 }

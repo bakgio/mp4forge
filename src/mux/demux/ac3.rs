@@ -44,7 +44,7 @@ pub(in crate::mux) fn scan_ac3_file_sync(
 ) -> Result<ParsedAc3Track, MuxError> {
     let mut file = File::open(path)?;
     let file_size = file.metadata()?.len();
-    let mut offset = 0_u64;
+    let mut offset = super::id3::audio_start_sync(&mut file, file_size, spec)?;
     let mut samples = Vec::new();
     let mut expected = None::<Ac3DecoderConfig>;
     while offset < file_size {
@@ -185,7 +185,7 @@ pub(in crate::mux) async fn scan_ac3_file_async(
 ) -> Result<ParsedAc3Track, MuxError> {
     let mut file = TokioFile::open(path).await?;
     let file_size = file.metadata().await?.len();
-    let mut offset = 0_u64;
+    let mut offset = super::id3::audio_start_async(&mut file, file_size, spec).await?;
     let mut samples = Vec::new();
     let mut expected = None::<Ac3DecoderConfig>;
     while offset < file_size {
@@ -375,7 +375,7 @@ pub(in crate::mux) fn parse_ac3_frame_header(
         spec: spec.to_string(),
         message: format!("unsupported AC-3 sample-rate code {fscod}"),
     })?;
-    let channel_count = ac3_sample_entry_channel_count(acmod, lfe_on != 0).ok_or_else(|| {
+    let channel_count = crate::probe::ac3_channel_count(acmod, lfe_on != 0).ok_or_else(|| {
         MuxError::UnsupportedTrackImport {
             spec: spec.to_string(),
             message: format!("unsupported AC-3 channel mode {acmod}"),
@@ -588,20 +588,6 @@ fn ac3_frame_size_bytes(fscod: u8, frmsizecod: u8) -> Option<u32> {
         _ => return None,
     };
     Some(u32::from(frame_words[sample_rate_index]) * 2)
-}
-
-const fn ac3_sample_entry_channel_count(acmod: u8, _lfe_on: bool) -> Option<u16> {
-    Some(match acmod {
-        0 => 2,
-        1 => 1,
-        2 => 2,
-        3 => 3,
-        4 => 3,
-        5 => 4,
-        6 => 4,
-        7 => 5,
-        _ => return None,
-    })
 }
 
 fn skip_bits_labeled<R>(

@@ -16,8 +16,10 @@ use crate::boxes::iso14496_12::{Tfhd, Tkhd};
 use crate::extract::{ExtractError, extract_boxes_with_payload};
 use crate::header::{BoxInfo, HeaderError};
 use crate::probe::{
-    DetailedProbeInfo, DetailedTrackInfo, FragmentedTrackWarningDiagnostics, ProbeError,
+    AudioConfig, DetailedProbeInfo, DetailedTrackInfo, FragmentedTrackWarningDiagnostics,
+    MediaCharacteristicsProbeInfo, MediaCharacteristicsTrackInfo, ProbeError, TrackCodecDetails,
     TrackCodecFamily, fragmented_track_warning_diagnostics, probe_detailed,
+    probe_media_with_audio_config,
 };
 use crate::walk::BoxPath;
 use crate::writer::{Writer, WriterError};
@@ -1434,7 +1436,7 @@ struct TrackLayout {
     codecs: String,
     language: Option<String>,
     audio_channels: Option<u16>,
-    sample_rate: Option<u16>,
+    sample_rate: Option<u32>,
     width: Option<u16>,
     height: Option<u16>,
 }
@@ -1445,7 +1447,7 @@ struct TrackOutput {
     codecs: String,
     language: Option<String>,
     audio_channels: Option<u16>,
-    sample_rate: Option<u16>,
+    sample_rate: Option<u32>,
     width: Option<u16>,
     height: Option<u16>,
     segment_durations: Vec<f64>,
@@ -1488,8 +1490,9 @@ where
     R: Read + Seek,
 {
     reader.seek(SeekFrom::Start(0))?;
-    let summary = probe_detailed(reader)?;
-    let plans = collect_track_plans(reader, &summary)?;
+    let mut audio = BTreeMap::new();
+    let summary = probe_media_with_audio_config(reader, Default::default(), &mut audio)?;
+    let plans = collect_track_plans(reader, &summary, &audio)?;
     segments::validate(reader, &plans)?;
     Ok(plans)
 }
@@ -1548,9 +1551,9 @@ fn build_track_outputs(
 
 // The public probe summary omits the edit rate. Check it before treating
 // a positive media start as encoder priming instead of a dwell or a splice.
-fn audio_priming<R: Read + Seek>(
+fn presentation_trims<R: Read + Seek>(
     reader: &mut R,
-    summary: &DetailedProbeInfo,
+    summary: &MediaCharacteristicsProbeInfo,
 ) -> Result<BTreeMap<u32, u64>, DivideError> {
     use crate::boxes::iso14496_12::Elst;
     use crate::extract::{extract_box_as, extract_boxes};
@@ -1558,7 +1561,7 @@ fn audio_priming<R: Read + Seek>(
     if !summary
         .tracks
         .iter()
-        .any(|t| matches!(t.summary.edit_list.as_slice(), [edit] if edit.media_time > 0))
+        .any(|t| matches!(t.summary.summary.edit_list.as_slice(), [edit] if edit.media_time > 0))
     {
         return Ok(trims);
     }
@@ -1581,7 +1584,8 @@ fn audio_priming<R: Read + Seek>(
 
 fn collect_track_plans<R: Read + Seek>(
     reader: &mut R,
-    summary: &DetailedProbeInfo,
+    summary: &MediaCharacteristicsProbeInfo,
+    audio: &BTreeMap<u32, AudioConfig>,
 ) -> Result<Vec<ValidatedTrackPlan>, DivideError> {
     let active_track_ids = summary
         .segments
@@ -1591,7 +1595,7 @@ fn collect_track_plans<R: Read + Seek>(
     let known_track_ids = summary
         .tracks
         .iter()
-        .map(|track| track.summary.track_id)
+        .map(|track| track.summary.summary.track_id)
         .collect::<BTreeSet<_>>();
 
     if let Some(track_id) = active_track_ids.difference(&known_track_ids).next() {
@@ -1600,13 +1604,14 @@ fn collect_track_plans<R: Read + Seek>(
 
     let mut tracks = BTreeMap::new();
     let mut selected_video_track_id = None;
-    let trims = audio_priming(reader, summary)?;
+    let trims = presentation_trims(reader, summary)?;
 
-    for track in &summary.tracks {
+    for details in &summary.tracks {
+        let track = &details.summary;
         if !active_track_ids.contains(&track.summary.track_id) {
             continue;
         }
-        let layout = track_layout(track)?;
+        let layout = track_layout(details, audio.get(&track.summary.track_id))?;
         match layout.role {
             DivideTrackRole::Video => {
                 if let Some(existing_track_id) =
@@ -1622,13 +1627,12 @@ fn collect_track_plans<R: Read + Seek>(
             DivideTrackRole::Audio => {}
         }
 
-        let trim = match layout.role {
-            DivideTrackRole::Audio => trims
-                .get(&track.summary.track_id)
-                .copied()
-                .unwrap_or_default(),
-            DivideTrackRole::Video => 0,
-        };
+        let trim = trims
+            .get(&track.summary.track_id)
+            .copied()
+            .unwrap_or_default();
+        let mut previous_moof = None;
+        let mut occurrence = 0;
         let mut segment_durations = Vec::new();
         let mut next_decode_time = 0;
         for segment in summary
@@ -1636,15 +1640,28 @@ fn collect_track_plans<R: Read + Seek>(
             .iter()
             .filter(|s| s.track_id == track.summary.track_id)
         {
-            // In the absence of tfdt, decode time continues from the preceding fragment.
-            let start = if segment.base_media_decode_time == 0 {
-                next_decode_time
+            if previous_moof == Some(segment.moof_offset) {
+                occurrence += 1;
             } else {
-                segment.base_media_decode_time
+                occurrence = 0;
+                previous_moof = Some(segment.moof_offset);
+            }
+            // The earliest PTS is a lower bound. Only read the runs again when
+            // an edit or a signed composition offset can cross presentation zero.
+            let (start, clipped) = if i128::from(segment.base_media_decode_time)
+                + i128::from(segment.composition_time_offset)
+                < i128::from(trim)
+            {
+                segments::presentation_clip(reader, segment, occurrence, next_decode_time, trim)?
+            } else {
+                let start = if segment.base_media_decode_time == 0 {
+                    next_decode_time
+                } else {
+                    segment.base_media_decode_time
+                };
+                (start, 0)
             };
             next_decode_time = start.saturating_add(segment.duration);
-            let clipped =
-                trim.saturating_sub(start.saturating_add_signed(segment.composition_time_offset));
             if clipped >= segment.duration && segment.duration != 0 {
                 return Err(invalid_input(format!(
                     "the edit on track {} removes an entire media segment",
@@ -1704,7 +1721,15 @@ fn audio_track_kind(track: &DetailedTrackInfo) -> TrackKind {
     }
 }
 
-fn track_layout(track: &DetailedTrackInfo) -> Result<TrackLayout, DivideError> {
+fn track_layout(
+    details: &MediaCharacteristicsTrackInfo,
+    audio: Option<&AudioConfig>,
+) -> Result<TrackLayout, DivideError> {
+    let track = &details.summary;
+    let rate = audio
+        .and_then(|cfg| cfg.sample_rate)
+        .or(track.sample_rate.map(u32::from))
+        .filter(|&rate| rate != 0);
     match authoritative_track_format(track) {
         Some(format @ (AVC1 | AVC3)) => {
             let avc = track.summary.avc.as_ref().ok_or_else(|| {
@@ -1730,7 +1755,7 @@ fn track_layout(track: &DetailedTrackInfo) -> Result<TrackLayout, DivideError> {
         Some(HEV1 | HVC1 | DVHE | DVH1 | AV01 | VP08 | VP09) => Ok(TrackLayout {
             role: DivideTrackRole::Video,
             kind: video_track_kind(track),
-            codecs: track_codec_label(track),
+            codecs: manifest_codec(details, audio).unwrap_or_else(|| track_codec_label(track)),
             language: normalized_track_language(track),
             audio_channels: None,
             sample_rate: None,
@@ -1749,7 +1774,7 @@ fn track_layout(track: &DetailedTrackInfo) -> Result<TrackLayout, DivideError> {
                 .channel_count
                 .or_else(|| track.summary.mp4a.as_ref().map(|mp4a| mp4a.channel_count))
                 .filter(|value| *value != 0),
-            sample_rate: track.sample_rate.filter(|value| *value != 0),
+            sample_rate: rate,
             width: None,
             height: None,
         }),
@@ -1759,10 +1784,10 @@ fn track_layout(track: &DetailedTrackInfo) -> Result<TrackLayout, DivideError> {
         ) => Ok(TrackLayout {
             role: DivideTrackRole::Audio,
             kind: audio_track_kind(track),
-            codecs: track_codec_label(track),
+            codecs: manifest_codec(details, audio).unwrap_or_else(|| track_codec_label(track)),
             language: normalized_track_language(track),
             audio_channels: track.channel_count.filter(|value| *value != 0),
-            sample_rate: track.sample_rate.filter(|value| *value != 0),
+            sample_rate: rate,
             width: None,
             height: None,
         }),
@@ -2831,6 +2856,76 @@ fn validation_codec_label(track: &DivideValidationTrack) -> String {
             TrackCodecFamily::TextSubtitle => "sbtt".to_string(),
             TrackCodecFamily::WebVtt => "wvtt".to_string(),
         })
+}
+
+fn manifest_codec(
+    track: &MediaCharacteristicsTrackInfo,
+    audio: Option<&AudioConfig>,
+) -> Option<String> {
+    use std::fmt::Write as _;
+    let format = authoritative_track_format(&track.summary)?;
+    match (format, &track.codec_details) {
+        (HVC1 | HEV1, TrackCodecDetails::Hevc(c)) if c.level_idc != 0 => {
+            let space = ["", "A", "B", "C"].get(usize::from(c.profile_space))?;
+            let tier = if c.tier_flag { 'H' } else { 'L' };
+            let mut codec = format!(
+                "{format}.{space}{}.{:X}.{tier}{}",
+                c.profile_idc,
+                c.profile_compatibility_mask.reverse_bits(),
+                c.level_idc
+            );
+            if let Some(last) = c.constraint_indicator.iter().rposition(|&b| b != 0) {
+                for byte in &c.constraint_indicator[..=last] {
+                    write!(codec, ".{byte:02X}").ok()?;
+                }
+            }
+            Some(codec)
+        }
+        (AV01, TrackCodecDetails::Av1(c)) => {
+            let tier = if c.seq_tier_0 == 0 { 'M' } else { 'H' };
+            let mut codec = format!(
+                "av01.{}.{:02}{tier}.{:02}",
+                c.seq_profile, c.seq_level_idx_0, c.bit_depth
+            );
+            if let Some(color) = &track.media_characteristics.color
+                && let (Some(cp), Some(tc), Some(mc), Some(full)) = (
+                    color.colour_primaries,
+                    color.transfer_characteristics,
+                    color.matrix_coefficients,
+                    color.full_range,
+                )
+            {
+                write!(
+                    codec,
+                    ".{}.{}{}{}.{cp:02}.{tc:02}.{mc:02}.{}",
+                    u8::from(c.monochrome),
+                    c.chroma_subsampling_x,
+                    c.chroma_subsampling_y,
+                    c.chroma_sample_position,
+                    u8::from(full)
+                )
+                .ok()?;
+            }
+            Some(codec)
+        }
+        (VP08, TrackCodecDetails::Vp8(c)) | (VP09, TrackCodecDetails::Vp9(c))
+            if c.bit_depth != 0 =>
+        {
+            Some(format!(
+                "{format}.{:02}.{:02}.{:02}.{:02}.{:02}.{:02}.{:02}.{:02}",
+                c.profile,
+                c.level,
+                c.bit_depth,
+                c.chroma_subsampling,
+                c.colour_primaries,
+                c.transfer_characteristics,
+                c.matrix_coefficients,
+                u8::from(c.full_range)
+            ))
+        }
+        (IAMF, _) => audio?.iamf.as_ref()?.codec_string(),
+        _ => None,
+    }
 }
 
 fn track_codec_label(track: &DetailedTrackInfo) -> String {

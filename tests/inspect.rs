@@ -1164,3 +1164,60 @@ async fn inspect_direct_ingest_path_async_matches_sync_for_vobsub_sidecars() {
 
     assert_eq!(async_report, sync_report);
 }
+
+#[test]
+fn leading_id3_tags_preserve_real_audio_offsets_and_reject_packed_segments() {
+    for input in [
+        support::write_test_adts_file("id3-aac", &[b"abc"]),
+        support::write_test_ac3_file("id3-ac3", &[b"abc"]),
+        support::write_test_eac3_file("id3-ec3", &[b"abc"]),
+    ] {
+        let audio = std::fs::read(&input).unwrap();
+        let original = inspect_direct_ingest_path(&input).unwrap();
+        let tags = b"ID3\x04\0\x10\0\0\0\x00"
+            .iter()
+            .chain(b"3DI\x04\0\x10\0\0\0\0")
+            .chain(b"ID3\x03\0\0\0\0\0\x03abc")
+            .copied()
+            .collect::<Vec<_>>();
+        std::fs::write(&input, [&tags[..], &audio].concat()).unwrap();
+        let tagged = inspect_direct_ingest_path(&input).unwrap();
+        assert_eq!(
+            tagged.tracks[0].samples[0].data_offset,
+            original.tracks[0].samples[0].data_offset + tags.len() as u64
+        );
+        let mut packed =
+            b"ID3\x04\0\0\0\0\0\0PRIV\0\0\0\x35\0\0com.apple.streaming.transportStreamTimestamp\0"
+                .to_vec();
+        packed.extend_from_slice(&[0; 8]);
+        packed[9] = (packed.len() - 10) as u8;
+        packed.extend_from_slice(&audio);
+        std::fs::write(&input, packed).unwrap();
+        assert!(
+            inspect_direct_ingest_path(&input)
+                .unwrap_err()
+                .to_string()
+                .contains("HLS packed audio")
+        );
+        std::fs::remove_file(input).unwrap();
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn large_id3_metadata_is_not_treated_as_a_packed_audio_timestamp() {
+    let path = support::write_test_adts_file("id3-large", &[b"abc"]);
+    let audio = std::fs::read(&path).unwrap();
+    // 8 KiB tag with the owner name in an ordinary text frame.
+    let mut tag = b"ID3\x04\0\0\0\0\x40\0TIT2\0\0\0\x2d\0\0\x03com.apple.streaming.transportStreamTimestamp\0".to_vec();
+    tag.resize(8192 + 10, 0);
+    tag.extend_from_slice(&audio);
+    std::fs::write(&path, tag).unwrap();
+    let sync = inspect_direct_ingest_path(&path).unwrap();
+    let asynchronous = mp4forge::mux::inspect::inspect_direct_ingest_path_async(&path)
+        .await
+        .unwrap();
+    assert_eq!(sync, asynchronous);
+    assert_eq!(sync.tracks[0].samples[0].data_offset, 8192 + 10 + 7);
+    std::fs::remove_file(path).unwrap();
+}

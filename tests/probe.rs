@@ -226,6 +226,19 @@ fn report_combines_initial_samples_and_fragments_for_the_same_track() {
     movie.extend(build_fragment_moof_one(1));
     movie.extend(encode_raw_box(fourcc("mdat"), &[0; 10]));
     let report = build_report(&mut Cursor::new(&movie)).unwrap();
+    let info = probe_bytes(&movie).unwrap();
+    assert_eq!(
+        info.tracks[0]
+            .sample_duration_with_fragments(&info.segments)
+            .unwrap(),
+        6072
+    );
+    assert_eq!(
+        info.tracks[1]
+            .sample_duration_with_fragments(&info.segments)
+            .unwrap(),
+        2048
+    );
     let video = &report.tracks[0];
     // Three 5-byte samples precede two fragmented samples of 4 and 6 bytes.
     assert_eq!(video.sample_num, Some(5));
@@ -904,6 +917,20 @@ fn probe_counts_ec3_vertical_channels_in_the_first_presentation() {
     let data = build_channel_probe_file("ec-3", &encode_supported_box(&config, &[]));
     let info = probe_detailed_bytes(&data).unwrap();
     assert_eq!(info.tracks[0].channel_count, Some(9));
+}
+
+#[test]
+fn ac3_channels_follow_decoder_config_including_lfe() {
+    for (mode, lfe, expected) in [(7, 1, 6), (7, 0, 5), (1, 0, 1), (0, 0, 2)] {
+        let config = Dac3 {
+            acmod: mode,
+            lfe_on: lfe,
+            ..ac3_config()
+        };
+        let data = build_channel_probe_file("ac-3", &encode_supported_box(&config, &[]));
+        let info = probe_detailed_bytes(&data).unwrap();
+        assert_eq!(info.tracks[0].channel_count, Some(expected));
+    }
 }
 
 fn build_channel_probe_file(kind: &str, config: &[u8]) -> Vec<u8> {

@@ -135,7 +135,9 @@ Vision on HEVC, AV1, VP8, or VP9 and multiple audio tracks from MP4A-based audio
 E-AC-3, AC-4, ALAC, DTS-family entries, FLAC, IAMF, MPEG-H, or PCM, including encrypted wrappers
 that preserve those original sample-entry formats. Subtitle and text tracks remain unsupported in
 the current divide output model. Pass `-validate` when you want the same probe-driven layout
-checks without creating any output files.
+checks without creating any output files. HLS and DASH use decoder configuration for HEVC, AV1,
+VP8, VP9, and IAMF codec strings when available. For a single unit-rate edit, segment durations
+count the visible portion of each sample, including reordered video frames. Media bytes are preserved.
 
 `dump` defaults to the existing human-readable tree view. Pass `-format json` or `-format yaml` for
 deterministic structured tree export with stable `payload_fields` for supported boxes; `-full` and
@@ -163,6 +165,14 @@ entries carry `btrt`, `colr`, `pasp`, or `fiel`, the richer CLI path also emits 
 field-order hints. Pass `-detail light` for a lighter-weight probe that skips per-sample,
 per-chunk, bitrate, and IDR aggregation, or use `mp4forge::probe::ProbeOptions` from the library
 when you need the same control programmatically.
+
+For fragmented tracks, the full CLI report keeps the header's `Duration` and adds `SampleDuration`
+and `SampleDurationSeconds`. These sum flat and fragmented sample durations before edits. In the
+library, use `TrackInfo::sample_duration_with_fragments` with a full probe. The CLI reports rates above
+65,535 Hz from `srat`. The library's 16-bit `DetailedTrackInfo::sample_rate` is absent for these rates.
+
+Standalone ADTS, MP3, AC-3 and E-AC-3 inputs may start with ID3v2 tags. HLS packed audio segments
+with a private timestamp require playlist context and are unsupported as standalone inputs.
 
 > See the [`examples/`](./examples) directory for the crate's low-level and high-level API usage
 > patterns, including the feature-gated decrypt example, the feature-gated real-mux and

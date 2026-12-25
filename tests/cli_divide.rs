@@ -1099,7 +1099,7 @@ fn divide_command_derives_master_playlist_signaling_from_broader_codec_metadata(
         (
             "hevc-opus",
             build_hevc_and_opus_divide_input_file(),
-            "hvc1,Opus",
+            "hvc1.1.6.L93.90,Opus",
             2_u16,
         ),
         (
@@ -1189,10 +1189,18 @@ fn divide_command_derives_master_playlist_signaling_from_broader_codec_metadata(
 #[test]
 fn divide_command_writes_supported_broader_video_family_outputs() {
     let cases = [
-        ("hevc", build_hevc_divide_input_file(), "hvc1"),
-        ("av1", build_av1_divide_input_file(), "av01"),
-        ("vp8", build_vp8_divide_input_file(), "vp08"),
-        ("vp9", build_vp9_divide_input_file(), "vp09"),
+        ("hevc", build_hevc_divide_input_file(), "hvc1.1.6.L93.90"),
+        ("av1", build_av1_divide_input_file(), "av01.0.13H.10"),
+        (
+            "vp8",
+            build_vp8_divide_input_file(),
+            "vp08.00.10.08.01.01.01.01.00",
+        ),
+        (
+            "vp9",
+            build_vp9_divide_input_file(),
+            "vp09.02.31.10.01.09.16.09.01",
+        ),
         ("dvh1", build_dvh1_divide_input_file(), "dvh1"),
         ("dvhe", build_dvhe_divide_input_file(), "dvhe"),
     ];
@@ -1244,7 +1252,7 @@ fn divide_command_writes_supported_broader_video_family_outputs() {
         assert_eq!(init.tracks[0].summary.track_id, 1, "case={name}");
         assert_eq!(
             init.tracks[0].sample_entry_type,
-            Some(fourcc(codec)),
+            Some(fourcc(&codec[..4])),
             "case={name}"
         );
         assert!(init.segments.is_empty(), "case={name}");
@@ -2067,6 +2075,9 @@ fn build_hevc_trak(track_id: u32, width: u16, height: u16) -> Vec<u8> {
             &HEVCDecoderConfiguration {
                 configuration_version: 1,
                 general_profile_idc: 1,
+                general_level_idc: 93,
+                general_profile_compatibility: std::array::from_fn(|i| matches!(i, 1 | 2)),
+                general_constraint_indicator: [0x90, 0, 0, 0, 0, 0],
                 length_size_minus_one: 3,
                 ..HEVCDecoderConfiguration::default()
             },
@@ -3009,4 +3020,74 @@ fn mux_imports_the_selected_run_from_a_shared_legacy_fragment() {
             verify();
         }
     }
+}
+
+#[test]
+fn edited_video_counts_only_visible_parts_of_reordered_frames() {
+    use mp4forge::boxes::iso14496_12::{
+        Elst, ElstEntry, TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT,
+    };
+    let mut list = Elst::default();
+    list.entry_count = 1;
+    list.entries = vec![ElstEntry {
+        media_time_v0: 375,
+        media_rate_integer: 1,
+        ..Default::default()
+    }];
+    let edit = encode_raw_box(fourcc("edts"), &encode_supported_box(&list, &[]));
+    let trak = build_video_trak_with_profile(1, 640, 360, 100, 0, 31);
+    let edited = encode_raw_box(fourcc("trak"), &[&trak[8..], &edit].concat());
+    let mut header = Tfhd::default();
+    header.track_id = 1;
+    header.default_sample_duration = 250;
+    header.default_sample_size = 1;
+    header.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT);
+    let mut parts = encode_supported_box(&header, &[]);
+    // Presentation times 0, 750, 250, 500. The first is hidden and the third is clipped.
+    for offsets in [[0, 500], [-250, -250]] {
+        let mut run = Trun::default();
+        run.set_version(1);
+        run.set_flags(TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT);
+        run.sample_count = 2;
+        run.entries = offsets
+            .map(|offset| TrunEntry {
+                sample_composition_time_offset_v1: offset,
+                ..Default::default()
+            })
+            .to_vec();
+        parts.extend(encode_supported_box(&run, &[]));
+    }
+    let moof = encode_raw_box(fourcc("moof"), &encode_raw_box(fourcc("traf"), &parts));
+    let segment = [moof, encode_raw_box(fourcc("mdat"), b"abcd")].concat();
+    let data = build_fragmented_input_file(vec![edited], vec![segment.clone(), segment.clone()]);
+    let dir = temp_output_dir("edited-video");
+    divide::divide_reader(&mut std::io::Cursor::new(data), &dir).unwrap();
+    let durations = read_text(&dir.join("video/playlist.m3u8"));
+    assert!(durations.contains("#EXTINF:0.625000,\n0.mp4\n#EXTINF:1.000000,\n1.mp4"));
+    assert!(read_text(&dir.join("manifest.mpd")).contains("<S d=\"625000\" />"));
+    assert_eq!(fs::read(dir.join("video/0.mp4")).unwrap(), segment);
+}
+
+#[test]
+fn iamf_manifest_codec_uses_sequence_profiles_and_nested_codec() {
+    use mp4forge::boxes::iamf::Iacb;
+    let mut cfg = Iacb {
+        configuration_version: 1,
+        config_obus: b"\xf8\x06iamf\x01\x01\x00\x0b\xc8\x01Opus\xc0\x07\xff\xfc\x01".to_vec(),
+    };
+    assert_eq!(cfg.codec_string().as_deref(), Some("iamf.001.001.Opus"));
+    let entry = build_audio_trak_with_type_and_children(
+        1,
+        "iamf",
+        2,
+        48_000,
+        6,
+        &encode_supported_box(&cfg, &[]),
+    );
+    let data = build_fragmented_input_file(vec![entry], vec![build_track_segment(1, 0, 1000, 8)]);
+    let dir = temp_output_dir("iamf-codecs");
+    divide::divide_reader(&mut std::io::Cursor::new(data), &dir).unwrap();
+    assert!(read_text(&dir.join("manifest.mpd")).contains("iamf.001.001.Opus"));
+    cfg.config_obus.pop();
+    assert_eq!(cfg.codec_string(), None);
 }

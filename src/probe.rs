@@ -114,6 +114,8 @@ const S263: FourCc = FourCc::from_bytes(*b"s263");
 const DOPS: FourCc = FourCc::from_bytes(*b"dOps");
 const AC_3: FourCc = FourCc::from_bytes(*b"ac-3");
 const EC_3: FourCc = FourCc::from_bytes(*b"ec-3");
+const SRAT: FourCc = FourCc::from_bytes(*b"srat");
+const IACB: FourCc = FourCc::from_bytes(*b"iacb");
 const DAC3: FourCc = FourCc::from_bytes(*b"dac3");
 const DEC3: FourCc = FourCc::from_bytes(*b"dec3");
 const AC_4: FourCc = FourCc::from_bytes(*b"ac-4");
@@ -271,6 +273,30 @@ pub struct TrackInfo {
     pub mp4a: Option<Mp4aInfo>,
 }
 
+impl TrackInfo {
+    /// Sums expanded flat sample durations and matching fragment durations in
+    /// media ticks. This excludes edit-list effects and gaps in decode time.
+    /// Use a full probe so both flat samples and fragments are available.
+    pub fn sample_duration_with_fragments(
+        &self,
+        segments: &[SegmentInfo],
+    ) -> Result<u64, ProbeError> {
+        self.samples
+            .iter()
+            .map(|sample| u64::from(sample.time_delta))
+            .chain(
+                segments
+                    .iter()
+                    .filter(|s| s.track_id == self.track_id)
+                    .map(|s| s.duration),
+            )
+            .try_fold(0_u64, |total, ticks| total.checked_add(ticks))
+            .ok_or(ProbeError::NumericOverflow {
+                field_name: "track sample duration",
+            })
+    }
+}
+
 /// Additive detailed probe summary that extends [`ProbeInfo`] without changing its public shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetailedProbeInfo {
@@ -330,7 +356,7 @@ pub struct DetailedTrackInfo {
     pub display_height: Option<u16>,
     /// Channel count from the active decoder configuration, falling back to the audio entry.
     pub channel_count: Option<u16>,
-    /// Sample rate from the audio entry or the IAMF media clock, if representable.
+    /// Sample rate from the audio entry, sampling rate box or IAMF media clock, if representable.
     pub sample_rate: Option<u16>,
 }
 
@@ -905,7 +931,14 @@ struct TrackMediaCharacteristicRefs<'a> {
     smdm: Option<&'a SmDm>,
 }
 
+#[derive(Default)]
+pub(crate) struct AudioConfig {
+    pub sample_rate: Option<u32>,
+    pub iamf: Option<crate::boxes::iamf::Iacb>,
+}
+
 struct ParsedRichTrackInfo {
+    audio: AudioConfig,
     summary: DetailedTrackInfo,
     codec_details: TrackCodecDetails,
     media_characteristics: TrackMediaCharacteristics,
@@ -1865,6 +1898,14 @@ pub fn probe_media_characteristics_with_options<R>(
 where
     R: Read + Seek,
 {
+    probe_media_with_audio_config(reader, options, &mut BTreeMap::new())
+}
+
+pub(crate) fn probe_media_with_audio_config<R: Read + Seek>(
+    reader: &mut R,
+    options: ProbeOptions,
+    audio: &mut BTreeMap<u32, AudioConfig>,
+) -> Result<MediaCharacteristicsProbeInfo, ProbeError> {
     let paths = root_probe_box_paths(options);
     let infos = extract_boxes(reader, None, &paths)?;
 
@@ -1912,6 +1953,7 @@ where
             &info,
             options,
             &mut descriptions,
+            audio,
         )?);
     }
 
@@ -2475,11 +2517,16 @@ fn aac_channel_count(esds: &Esds, profile: &AacProfileInfo) -> Option<u16> {
     }
 }
 
+pub(crate) fn ac3_channel_count(acmod: u8, lfe: bool) -> Option<u16> {
+    let channels = [2, 1, 2, 3, 3, 4, 4, 5].get(usize::from(acmod))?;
+    Some(*channels + u16::from(lfe))
+}
+
 fn ec3_channel_count(config: &crate::boxes::etsi_ts_102_366::Dec3) -> Option<u16> {
     // Independent substreams are separate presentations. Count only the first
     // and its dependent speaker locations, including the vertical pair and center.
     let stream = config.ec3_substreams.first()?;
-    let mut count = [2, 1, 2, 3, 3, 4, 4, 5][usize::from(stream.acmod)] + u16::from(stream.lfe_on);
+    let mut count = ac3_channel_count(stream.acmod, stream.lfe_on != 0)?;
     if stream.num_dep_sub != 0 {
         for (bit, channels) in [2, 2, 1, 1, 2, 2, 2, 1, 1].into_iter().enumerate() {
             if stream.chan_loc & (1 << bit) != 0 {
@@ -3072,7 +3119,11 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         ]);
     }
 
+    for entry in [IAMF, ENCA] {
+        paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, entry, IACB]));
+    }
     for sample_entry in audio_sample_entries {
+        paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, sample_entry, SRAT]));
         paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, sample_entry, BTRT]));
     }
 
@@ -3238,11 +3289,15 @@ fn probe_trak_media_characteristics<R>(
     parent: &BoxInfo,
     options: ProbeOptions,
     descriptions: &mut DescriptionUsage,
+    audio: &mut BTreeMap<u32, AudioConfig>,
 ) -> Result<MediaCharacteristicsTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
     let track = probe_trak_rich_details(reader, parent, options, descriptions)?;
+    if track.audio.sample_rate.is_some() || track.audio.iamf.is_some() {
+        audio.insert(track.summary.summary.track_id, track.audio);
+    }
     Ok(MediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3445,6 +3500,7 @@ fn parse_trak_rich_details(
     let mut esds = None;
     let mut dops = None;
     let mut ec3_channels = None;
+    let mut audio = AudioConfig::default();
     let mut dac3 = None;
     let mut pcmc = None;
     let mut xml_subtitle_sample_entry = None;
@@ -3741,6 +3797,12 @@ fn parse_trak_rich_details(
                 track.sample_entry_type = Some(MHM2);
                 audio_sample_entry = Some(downcast_clone::<AudioSampleEntry>(&extracted)?);
             }
+            SRAT => {
+                let rate =
+                    downcast_clone::<crate::boxes::iso14496_12::Srat>(&extracted)?.sampling_rate;
+                audio.sample_rate = (rate != 0).then_some(rate);
+            }
+            IACB => audio.iamf = Some(downcast_clone(&extracted)?),
             DAC3 => {
                 dac3 = Some(downcast_clone::<Dac3>(&extracted)?);
             }
@@ -3877,11 +3939,27 @@ fn parse_trak_rich_details(
             };
         } else {
             track.channel_count = match original_format.or(track.sample_entry_type) {
+                Some(AC_3) => dac3
+                    .as_ref()
+                    .and_then(|cfg| ac3_channel_count(cfg.acmod, cfg.lfe_on != 0)),
                 Some(EC_3) => ec3_channels,
                 _ => None,
             }
             .or(Some(entry.channel_count));
-            track.sample_rate = Some(entry.sample_rate_int());
+            if entry.sample_rate_int() == 0
+                && audio.sample_rate.is_none()
+                && original_format.or(track.sample_entry_type) == Some(MP4A)
+            {
+                audio.sample_rate = esds
+                    .as_ref()
+                    .and_then(|cfg| detect_aac_effective_sample_rate(cfg).ok().flatten())
+                    .filter(|&rate| rate > u32::from(u16::MAX));
+            }
+            track.sample_rate = audio
+                .sample_rate
+                .map_or(Some(entry.sample_rate_int()), |rate| {
+                    u16::try_from(rate).ok()
+                });
         }
     }
 
@@ -4043,6 +4121,7 @@ fn parse_trak_rich_details(
     let visual_metadata = build_track_visual_metadata(&media_refs);
 
     Ok(ParsedRichTrackInfo {
+        audio,
         summary: track,
         codec_details,
         media_characteristics,

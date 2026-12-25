@@ -5,8 +5,6 @@ use std::path::Path;
 use tokio::fs::File as TokioFile;
 
 use crate::FourCc;
-use crate::boxes::AnyTypeBox;
-use crate::boxes::iso14496_12::{AudioSampleEntry, SampleEntry};
 use crate::boxes::iso14496_14::{
     DECODER_CONFIG_DESCRIPTOR_TAG, DECODER_SPECIFIC_INFO_TAG, DecoderConfigDescriptor, Descriptor,
     ES_DESCRIPTOR_TAG, EsDescriptor, Esds, SL_CONFIG_DESCRIPTOR_TAG,
@@ -32,7 +30,7 @@ pub(in crate::mux) fn scan_adts_file_sync(
 ) -> Result<ParsedAdtsTrack, MuxError> {
     let mut file = File::open(path)?;
     let file_size = file.metadata()?.len();
-    let mut offset = 0_u64;
+    let mut offset = super::id3::audio_start_sync(&mut file, file_size, spec)?;
     let mut samples = Vec::new();
     let mut expected = None::<(u8, u8, u32, u16)>;
     while offset < file_size {
@@ -275,7 +273,7 @@ pub(in crate::mux) async fn scan_adts_file_async(
 ) -> Result<ParsedAdtsTrack, MuxError> {
     let mut file = TokioFile::open(path).await?;
     let file_size = file.metadata().await?.len();
-    let mut offset = 0_u64;
+    let mut offset = super::id3::audio_start_async(&mut file, file_size, spec).await?;
     let mut samples = Vec::new();
     let mut expected = None::<(u8, u8, u32, u16)>;
     while offset < file_size {
@@ -521,16 +519,6 @@ fn build_aac_sample_entry_box(
     sample_rate: u32,
     samples: &[StagedSample],
 ) -> Result<Vec<u8>, MuxError> {
-    let mut mp4a = AudioSampleEntry::default();
-    mp4a.set_box_type(FourCc::from_bytes(*b"mp4a"));
-    mp4a.sample_entry = SampleEntry {
-        box_type: FourCc::from_bytes(*b"mp4a"),
-        data_reference_index: 1,
-    };
-    mp4a.channel_count = channel_configuration;
-    mp4a.sample_size = 16;
-    mp4a.sample_rate = sample_rate << 16;
-
     let mut esds = aac_profile_esds(
         audio_object_type,
         sampling_frequency_index,
@@ -541,7 +529,19 @@ fn build_aac_sample_entry_box(
     esds.normalize_descriptor_sizes_for_mux()
         .map_err(|_| MuxError::LayoutOverflow("AAC esds normalization"))?;
 
-    super::super::mp4::encode_typed_box(&mp4a, &super::super::mp4::encode_typed_box(&esds, &[])?)
+    // The configuration index in the ASC is not a channel count for 7.1.
+    let channels = if channel_configuration == 7 {
+        8
+    } else {
+        channel_configuration
+    };
+    super::super::import::build_generic_audio_sample_entry_box(
+        FourCc::from_bytes(*b"mp4a"),
+        sample_rate,
+        channels,
+        16,
+        &[super::super::mp4::encode_typed_box(&esds, &[])?],
+    )
 }
 
 pub(in crate::mux) fn build_aac_lc_sample_entry_box(

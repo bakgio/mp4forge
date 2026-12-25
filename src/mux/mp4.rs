@@ -4206,11 +4206,23 @@ fn canonicalize_fragmented_audio_sample_entry_box(
     let (sample_entry, child_boxes, trailing_bytes) =
         decode_audio_sample_entry_parts(sample_entry_box)?;
     let sample_entry_type = sample_entry.sample_entry.box_type;
-    let normalized_sample_rate = if sample_entry_type == FourCc::from_bytes(*b"mp4a") {
-        fragmented_mp4a_sample_entry_sample_rate(sample_entry_box)?
-    } else {
-        sample_entry.sample_rate
-    };
+    let mut extended_rate = Vec::new();
+    let mut normalized_sample_rate = sample_entry.sample_rate;
+    if sample_entry_type == FourCc::from_bytes(*b"mp4a")
+        && !child_boxes
+            .iter()
+            .any(|child| sample_entry_box_type(child).ok() == Some(FourCc::from_bytes(*b"srat")))
+    {
+        for child in &child_boxes {
+            if sample_entry_box_type(child)? == FourCc::from_bytes(*b"esds") {
+                let esds = decode_typed_box::<Esds>(child)?;
+                if let Ok(Some(rate)) = detect_aac_effective_sample_rate(&esds) {
+                    normalized_sample_rate = encode_audio_sample_rate(rate, &mut extended_rate)?;
+                    break;
+                }
+            }
+        }
+    }
     let normalized_channel_count = if sample_entry_type == FourCc::from_bytes(*b"ec-3") {
         2
     } else {
@@ -4242,22 +4254,19 @@ fn canonicalize_fragmented_audio_sample_entry_box(
     }
 
     let mut child_payload = normalized_children.concat();
+    child_payload.extend_from_slice(&extended_rate);
     child_payload.extend_from_slice(&trailing_bytes);
     encode_typed_box(&normalized_sample_entry, &child_payload)
 }
 
-fn fragmented_mp4a_sample_entry_sample_rate(sample_entry_box: &[u8]) -> Result<u32, MuxError> {
-    let (sample_entry, child_boxes, _) = decode_audio_sample_entry_parts(sample_entry_box)?;
-    for child_box in child_boxes {
-        if sample_entry_box_type(&child_box)? != FourCc::from_bytes(*b"esds") {
-            continue;
-        }
-        let esds = decode_typed_box::<Esds>(&child_box)?;
-        if let Ok(Some(sample_rate)) = detect_aac_effective_sample_rate(&esds) {
-            return Ok(sample_rate << 16);
-        }
+pub(super) fn encode_audio_sample_rate(rate: u32, children: &mut Vec<u8>) -> Result<u32, MuxError> {
+    if let Some(field) = rate.checked_mul(1 << 16) {
+        return Ok(field);
     }
-    Ok(sample_entry.sample_rate)
+    let mut srat = crate::boxes::iso14496_12::Srat::default();
+    srat.sampling_rate = rate;
+    children.extend_from_slice(&encode_typed_box(&srat, &[])?);
+    Ok(0)
 }
 
 pub(crate) fn append_audio_sample_entry_btrt(

@@ -1,5 +1,6 @@
 //! Probe command support and stable report rendering.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -9,7 +10,7 @@ use crate::probe::{
     DetailedTrackInfo, ProbeError, ProbeOptions, TrackCodec, TrackCodecDetails, TrackCodecFamily,
     TrackMediaCharacteristics, bitrate_from_totals, find_idr_frames, max_sample_bitrate,
     normalized_codec_family_name, probe_codec_detailed_with_options, probe_detailed_with_options,
-    probe_media_characteristics_with_options,
+    probe_media_with_audio_config,
 };
 
 /// Structured output format supported by the probe command.
@@ -680,7 +681,23 @@ pub fn build_media_characteristics_report_with_options<R>(
 where
     R: Read + Seek,
 {
-    let summary = probe_media_characteristics_with_options(reader, options.probe)?;
+    build_media_report(reader, options, &mut BTreeMap::new())
+}
+
+// Supplemental CLI fields keep the public report structs and raw header values intact.
+#[derive(Default)]
+struct TrackMeasurements {
+    duration: Option<u64>,
+    rate: Option<u32>,
+}
+
+fn build_media_report<R: Read + Seek>(
+    reader: &mut R,
+    options: ProbeReportOptions,
+    measurements: &mut BTreeMap<u32, TrackMeasurements>,
+) -> Result<MediaCharacteristicsProbeReport, ProbeCliError> {
+    let mut audio = BTreeMap::new();
+    let summary = probe_media_with_audio_config(reader, options.probe, &mut audio)?;
 
     let mut report = MediaCharacteristicsProbeReport {
         major_brand: summary.major_brand.to_string(),
@@ -701,6 +718,15 @@ where
         let basic = &track.summary.summary;
         let stats = track_sample_stats(basic, &summary.segments, options)?;
 
+        let duration = if options.probe.expand_samples && stats.has_fragment_samples {
+            Some(basic.sample_duration_with_fragments(&summary.segments)?)
+        } else {
+            None
+        };
+        let rate = audio.get(&basic.track_id).and_then(|cfg| cfg.sample_rate);
+        if duration.is_some() || rate.is_some() {
+            measurements.insert(basic.track_id, TrackMeasurements { duration, rate });
+        }
         let mut row = MediaCharacteristicsProbeTrackReport {
             track_id: basic.track_id,
             timescale: basic.timescale,
@@ -816,13 +842,20 @@ pub fn write_media_characteristics_report<W>(
 where
     W: Write,
 {
+    write_media_report(writer, report, format, &BTreeMap::new())
+}
+
+fn write_media_report<W: Write>(
+    writer: &mut W,
+    report: &MediaCharacteristicsProbeReport,
+    format: ProbeFormat,
+    measurements: &BTreeMap<u32, TrackMeasurements>,
+) -> Result<(), ProbeCliError> {
     match format {
-        ProbeFormat::Json => {
-            write_json_media_characteristics_report(writer, report).map_err(ProbeCliError::Io)
-        }
-        ProbeFormat::Yaml => {
-            write_yaml_media_characteristics_report(writer, report).map_err(ProbeCliError::Io)
-        }
+        ProbeFormat::Json => write_json_media_characteristics_report(writer, report, measurements)
+            .map_err(ProbeCliError::Io),
+        ProbeFormat::Yaml => write_yaml_media_characteristics_report(writer, report, measurements)
+            .map_err(ProbeCliError::Io),
     }
 }
 
@@ -877,9 +910,9 @@ where
     };
 
     let mut file = File::open(input_path)?;
-    let report =
-        build_media_characteristics_report_with_options(&mut file, detail.report_options())?;
-    write_media_characteristics_report(stdout, &report, format)
+    let mut measurements = BTreeMap::new();
+    let report = build_media_report(&mut file, detail.report_options(), &mut measurements)?;
+    write_media_report(stdout, &report, format, &measurements)
 }
 
 fn track_codec_string(details: &DetailedTrackInfo) -> String {
@@ -1406,6 +1439,7 @@ where
 fn write_json_media_characteristics_report<W>(
     writer: &mut W,
     report: &MediaCharacteristicsProbeReport,
+    measurements: &BTreeMap<u32, TrackMeasurements>,
 ) -> io::Result<()>
 where
     W: Write,
@@ -1458,7 +1492,7 @@ where
         } else {
             ","
         };
-        write_json_media_characteristics_track(writer, track)?;
+        write_json_media_characteristics_track(writer, track, measurements.get(&track.track_id))?;
         writeln!(writer, "  }}{trailing}")?;
     }
     writeln!(writer, "  ]")?;
@@ -1468,6 +1502,7 @@ where
 fn write_json_media_characteristics_track<W>(
     writer: &mut W,
     track: &MediaCharacteristicsProbeTrackReport,
+    measurement: Option<&TrackMeasurements>,
 ) -> io::Result<()>
 where
     W: Write,
@@ -1515,7 +1550,17 @@ where
     if let Some(channel_count) = track.channel_count {
         fields.push(("ChannelCount", channel_count.to_string()));
     }
-    if let Some(sample_rate) = track.sample_rate {
+    if let Some(duration) = measurement.and_then(|m| m.duration) {
+        fields.push(("SampleDuration", duration.to_string()));
+        fields.push((
+            "SampleDurationSeconds",
+            format_seconds(seconds(duration, track.timescale)),
+        ));
+    }
+    if let Some(sample_rate) = measurement
+        .and_then(|m| m.rate)
+        .or(track.sample_rate.map(u32::from))
+    {
         fields.push(("SampleRate", sample_rate.to_string()));
     }
     if let Some(sample_num) = track.sample_num {
@@ -2225,6 +2270,7 @@ where
 fn write_yaml_media_characteristics_report<W>(
     writer: &mut W,
     report: &MediaCharacteristicsProbeReport,
+    measurements: &BTreeMap<u32, TrackMeasurements>,
 ) -> io::Result<()>
 where
     W: Write,
@@ -2245,7 +2291,7 @@ where
     )?;
     writeln!(writer, "tracks:")?;
     for track in &report.tracks {
-        write_yaml_media_characteristics_track(writer, track)?;
+        write_yaml_media_characteristics_track(writer, track, measurements.get(&track.track_id))?;
     }
     Ok(())
 }
@@ -2253,6 +2299,7 @@ where
 fn write_yaml_media_characteristics_track<W>(
     writer: &mut W,
     track: &MediaCharacteristicsProbeTrackReport,
+    measurement: Option<&TrackMeasurements>,
 ) -> io::Result<()>
 where
     W: Write,
@@ -2314,7 +2361,18 @@ where
     if let Some(channel_count) = track.channel_count {
         writeln!(writer, "  channel_count: {channel_count}")?;
     }
-    if let Some(sample_rate) = track.sample_rate {
+    if let Some(duration) = measurement.and_then(|m| m.duration) {
+        writeln!(writer, "  sample_duration: {duration}")?;
+        writeln!(
+            writer,
+            "  sample_duration_seconds: {}",
+            format_seconds(seconds(duration, track.timescale))
+        )?;
+    }
+    if let Some(sample_rate) = measurement
+        .and_then(|m| m.rate)
+        .or(track.sample_rate.map(u32::from))
+    {
         writeln!(writer, "  sample_rate: {sample_rate}")?;
     }
     if let Some(sample_num) = track.sample_num {

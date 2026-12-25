@@ -3065,8 +3065,51 @@ impl CodecBox for Styp {
 }
 
 empty_hooks!(
-    Dref, Url, Urn, Mfhd, Mfro, Prft, Mehd, Mdhd, Tfdt, Tfhd, Trep, Trex, Vmhd, Stsd, Cslg
+    Srat, Dref, Url, Urn, Mfhd, Mfro, Prft, Mehd, Mdhd, Tfdt, Tfhd, Trep, Trex, Vmhd, Stsd, Cslg
 );
+
+/// Sampling rate box for audio rates outside the 16.16 sample-entry field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Srat {
+    full_box: FullBoxState,
+    pub sampling_rate: u32,
+}
+
+impl_full_box!(Srat, *b"srat");
+
+impl FieldValueRead for Srat {
+    fn field_value(&self, field_name: &'static str) -> Result<FieldValue, FieldValueError> {
+        match field_name {
+            "SamplingRate" => Ok(FieldValue::Unsigned(u64::from(self.sampling_rate))),
+            _ => Err(missing_field(field_name)),
+        }
+    }
+}
+
+impl FieldValueWrite for Srat {
+    fn set_field_value(
+        &mut self,
+        field_name: &'static str,
+        value: FieldValue,
+    ) -> Result<(), FieldValueError> {
+        match (field_name, value) {
+            ("SamplingRate", FieldValue::Unsigned(value)) => {
+                self.sampling_rate = u32_from_unsigned(field_name, value)?;
+                Ok(())
+            }
+            (field_name, value) => Err(unexpected_field(field_name, value)),
+        }
+    }
+}
+
+impl CodecBox for Srat {
+    const FIELD_TABLE: FieldTable = FieldTable::new(&[
+        codec_field!("Version", 0, with_bit_width(8), as_version_field()),
+        codec_field!("Flags", 1, with_bit_width(24), as_flags_field()),
+        codec_field!("SamplingRate", 2, with_bit_width(32)),
+    ]);
+    const SUPPORTED_VERSIONS: &'static [u8] = &[0];
+}
 
 /// Data reference box that counts child data-entry boxes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -13768,6 +13811,7 @@ pub fn register_boxes(registry: &mut BoxRegistry) {
     registry.register::<Mdat>(FourCc::from_bytes(*b"mdat"));
     registry.register::<Mdhd>(FourCc::from_bytes(*b"mdhd"));
     registry.register::<Mdia>(FourCc::from_bytes(*b"mdia"));
+    registry.register::<Srat>(FourCc::from_bytes(*b"srat"));
     registry.register::<Mehd>(FourCc::from_bytes(*b"mehd"));
     registry.register::<Meta>(FourCc::from_bytes(*b"meta"));
     registry.register::<Mfhd>(FourCc::from_bytes(*b"mfhd"));

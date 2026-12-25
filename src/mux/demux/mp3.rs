@@ -42,7 +42,7 @@ pub(in crate::mux) fn scan_mp3_file_sync(
     let mut samples = Vec::new();
     let mut expected = None::<(u32, u16, u32)>;
     while offset < file_size {
-        if let Some(next_offset) = skip_id3v2_tag_sync(&mut file, file_size, offset, spec)? {
+        if let Some(next_offset) = super::id3::skip_tag_sync(&mut file, file_size, offset, spec)? {
             offset = next_offset;
             continue;
         }
@@ -236,7 +236,9 @@ pub(in crate::mux) async fn scan_mp3_file_async(
     let mut samples = Vec::new();
     let mut expected = None::<(u32, u16, u32)>;
     while offset < file_size {
-        if let Some(next_offset) = skip_id3v2_tag_async(&mut file, file_size, offset, spec).await? {
+        if let Some(next_offset) =
+            super::id3::skip_tag_async(&mut file, file_size, offset, spec).await?
+        {
             offset = next_offset;
             continue;
         }
@@ -595,89 +597,6 @@ pub(in crate::mux) fn parse_mp3_frame_header(
         sample_duration,
         frame_length,
     })
-}
-
-fn skip_id3v2_tag(header: &[u8], spec: &str) -> Result<Option<usize>, MuxError> {
-    if header.len() < 10 {
-        return Ok(None);
-    }
-    if &header[..3] != b"ID3" {
-        return Ok(None);
-    }
-    if header[6..10].iter().any(|byte| byte & 0x80 != 0) {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: spec.to_string(),
-            message: "ID3v2 tag uses a non-synchsafe size field".to_string(),
-        });
-    }
-    let tag_size = (usize::from(header[6]) << 21)
-        | (usize::from(header[7]) << 14)
-        | (usize::from(header[8]) << 7)
-        | usize::from(header[9]);
-    let footer_size = if header[5] & 0x10 != 0 { 10 } else { 0 };
-    let total_size = 10_usize
-        .checked_add(tag_size)
-        .and_then(|size| size.checked_add(footer_size))
-        .ok_or(MuxError::LayoutOverflow("ID3 tag size"))?;
-    Ok(Some(total_size))
-}
-
-fn skip_id3v2_tag_sync(
-    file: &mut File,
-    file_size: u64,
-    offset: u64,
-    spec: &str,
-) -> Result<Option<u64>, MuxError> {
-    if file_size - offset < 10 {
-        return Ok(None);
-    }
-    let mut header = [0_u8; 10];
-    read_exact_at_sync(
-        file,
-        offset,
-        &mut header,
-        spec,
-        "truncated ID3v2 tag ahead of MPEG audio frames",
-    )?;
-    skip_id3v2_tag(&header, spec)?
-        .map(|size| {
-            offset
-                .checked_add(
-                    u64::try_from(size).map_err(|_| MuxError::LayoutOverflow("ID3 tag size"))?,
-                )
-                .ok_or(MuxError::LayoutOverflow("ID3 tag offset"))
-        })
-        .transpose()
-}
-
-#[cfg(feature = "async")]
-async fn skip_id3v2_tag_async(
-    file: &mut TokioFile,
-    file_size: u64,
-    offset: u64,
-    spec: &str,
-) -> Result<Option<u64>, MuxError> {
-    if file_size - offset < 10 {
-        return Ok(None);
-    }
-    let mut header = [0_u8; 10];
-    read_exact_at_async(
-        file,
-        offset,
-        &mut header,
-        spec,
-        "truncated ID3v2 tag ahead of MPEG audio frames",
-    )
-    .await?;
-    skip_id3v2_tag(&header, spec)?
-        .map(|size| {
-            offset
-                .checked_add(
-                    u64::try_from(size).map_err(|_| MuxError::LayoutOverflow("ID3 tag size"))?,
-                )
-                .ok_or(MuxError::LayoutOverflow("ID3 tag offset"))
-        })
-        .transpose()
 }
 
 fn skip_trailing_id3v1_tag(header: &[u8]) -> bool {

@@ -19187,3 +19187,60 @@ fn raw_iamf_counts_complete_priming_frames_once_in_fragment_indexes() {
         assert_eq!(edits[0].media_time(0), 961);
     }
 }
+
+#[test]
+fn adts_high_rate_and_eight_channels_survive_flat_and_fragmented_mux() {
+    use mp4forge::boxes::iso14496_12::Srat;
+    for (index, rate) in [(0, 96_000), (1, 88_200)] {
+        let input = write_test_adts_file("high-rate-adts", &[b"abc"]);
+        let mut frame = fs::read(&input).unwrap();
+        frame[2] = 0x41 | (index << 2);
+        frame[3] |= 0xc0;
+        fs::write(&input, frame).unwrap();
+        for fragmented in [false, true] {
+            let mut request = MuxRequest::new(vec![MuxTrackSpec::path(&input)]);
+            if fragmented {
+                request = request
+                    .with_output_layout(MuxOutputLayout::Fragmented)
+                    .with_duration_mode(MuxDurationMode::Fragment { seconds: 1.0 });
+            }
+            let output = write_temp_file("high-rate-out", &[]);
+            mux_to_path(&request, &output).unwrap();
+            let bytes = fs::read(&output).unwrap();
+            let path = ["moov", "trak", "mdia", "minf", "stbl", "stsd", "mp4a"].map(fourcc);
+            let entry = extract_boxes::<AudioSampleEntry>(&bytes, BoxPath::from(path));
+            assert_eq!(entry[0].sample_rate, 0);
+            assert_eq!(entry[0].channel_count, 8);
+            let rates = extract_boxes::<Srat>(
+                &bytes,
+                BoxPath::from(
+                    [
+                        "moov", "trak", "mdia", "minf", "stbl", "stsd", "mp4a", "srat",
+                    ]
+                    .map(fourcc),
+                ),
+            );
+            assert_eq!(rates.len(), 1);
+            assert_eq!(rates[0].sampling_rate, rate);
+            let mut stdout = Vec::new();
+            assert_eq!(
+                mp4forge::cli::probe::run(
+                    &[output.to_string_lossy().to_string()],
+                    &mut stdout,
+                    &mut Vec::new()
+                ),
+                0
+            );
+            let report: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            let track = &report["Tracks"][0];
+            assert_eq!(track["SampleRate"], rate);
+            assert_eq!(track["ChannelCount"], 8);
+            if fragmented {
+                assert_eq!(track["SampleDuration"], 1024);
+                assert!(track["SampleDurationSeconds"].as_f64().unwrap() > 0.01);
+            }
+            fs::remove_file(output).unwrap();
+        }
+        fs::remove_file(input).unwrap();
+    }
+}

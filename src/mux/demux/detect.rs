@@ -48,7 +48,12 @@ pub(in crate::mux) fn detect_id3_wrapped_audio_from_prefix(
     if looks_like_adts_prefix(prefix, id3_offset) {
         return Some(DetectedPathTrackKind::Raw(MuxRawCodec::Aac));
     }
-    None
+    let audio = prefix.get(id3_offset..)?;
+    if audio.starts_with(&[0x0b, 0x77]) {
+        detect_dolby_audio_prefix(audio)
+    } else {
+        None
+    }
 }
 
 pub(in crate::mux) fn detect_path_track_kind_from_prefix(prefix: &[u8]) -> DetectedPathTrackKind {
@@ -67,7 +72,7 @@ pub(in crate::mux) fn detect_path_track_kind_from_prefix(prefix: &[u8]) -> Detec
     if looks_like_vobsub_prefix(prefix) {
         return DetectedPathTrackKind::Container(DetectedContainerPathKind::VobSub);
     }
-    let id3_offset = id3v2_size_from_prefix(prefix).unwrap_or(0);
+    let id3_offset = super::id3::tag_size(prefix).unwrap_or(0);
     if let Some(kind) = detect_id3_wrapped_audio_from_prefix(prefix, id3_offset) {
         return kind;
     }
@@ -224,22 +229,6 @@ fn looks_like_j2k_prefix(prefix: &[u8]) -> bool {
         && prefix[1] == 0x4F
         && prefix[2] == 0xFF
         && prefix[3] == 0x51
-}
-
-pub(in crate::mux) fn id3v2_size_from_prefix(prefix: &[u8]) -> Option<usize> {
-    if prefix.len() < 10 || &prefix[..3] != b"ID3" {
-        return None;
-    }
-    let size = [prefix[6], prefix[7], prefix[8], prefix[9]];
-    if size.iter().any(|byte| byte & 0x80 != 0) {
-        return None;
-    }
-    Some(
-        10 + ((usize::from(size[0]) & 0x7F) << 21)
-            + ((usize::from(size[1]) & 0x7F) << 14)
-            + ((usize::from(size[2]) & 0x7F) << 7)
-            + (usize::from(size[3]) & 0x7F),
-    )
 }
 
 fn looks_like_mp4_prefix(prefix: &[u8]) -> bool {
