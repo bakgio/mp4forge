@@ -5,6 +5,7 @@
 //! real mux task uses, so successful reports describe the same staged sources, track metadata, and
 //! sample timing that the retained flat mux surface would consume.
 
+use crate::report_text::json_string;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -184,11 +185,11 @@ pub struct DirectIngestTrackReport {
     pub minimum_previous_decode_delta: Option<u64>,
     /// Largest decode-time delta observed between consecutive samples.
     pub maximum_previous_decode_delta: Option<u64>,
-    /// Number of times one sample started after the previous presentation end time.
+    /// Number of gaps between presentation intervals in presentation order within each track.
     pub presentation_gap_count: usize,
-    /// Number of times one sample started before the previous presentation end time.
+    /// Number of overlapping presentation intervals in presentation order within each track.
     pub presentation_overlap_count: usize,
-    /// Number of times one sample presentation time moved backward relative to the previous one.
+    /// Number of backward presentation timestamps in decode order, including normal frame reordering.
     pub presentation_regression_count: usize,
     /// Number of times adjacent samples changed decode duration.
     pub duration_change_count: usize,
@@ -346,11 +347,11 @@ pub struct DirectIngestPacketReport {
     pub minimum_previous_presentation_delta: Option<i64>,
     /// Largest presentation-time delta surfaced by the flattened packet view.
     pub maximum_previous_presentation_delta: Option<i64>,
-    /// Number of times one packet started after the previous presentation end time within a track.
+    /// Number of gaps between presentation intervals in presentation order within each track.
     pub presentation_gap_count: usize,
-    /// Number of times one packet started before the previous presentation end time within a track.
+    /// Number of overlapping presentation intervals in presentation order within each track.
     pub presentation_overlap_count: usize,
-    /// Number of times one packet presentation time moved backward within a track.
+    /// Number of backward presentation timestamps in decode order, including normal frame reordering.
     pub presentation_regression_count: usize,
     /// Number of times adjacent packets changed decode duration within a track.
     pub duration_change_count: usize,
@@ -422,9 +423,52 @@ pub async fn inspect_direct_ingest_packets_async(
     super::import::inspect_direct_ingest_packets_async(path.as_ref()).await
 }
 
+const NO_TRACKS: &str = "input has no supported tracks for flat muxing";
+const MISSING_DATA: &str =
+    " trailing sample(s) because the source ends before their declared byte ranges";
+
+pub(super) enum ImportWarning {
+    NoTracks,
+    MissingSamples { track_id: u32, count: usize },
+}
+
+impl std::fmt::Display for ImportWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoTracks => f.write_str(NO_TRACKS),
+            Self::MissingSamples { track_id, count } => {
+                write!(f, "track {track_id} omitted {count}{MISSING_DATA}")
+            }
+        }
+    }
+}
+
+impl ImportWarning {
+    // Public reports carry a single, serializable note. Only accept complete
+    // warning records here, never a descriptive note with a matching suffix.
+    fn from_note(message: &str) -> Option<Self> {
+        if message == NO_TRACKS {
+            return Some(Self::NoTracks);
+        }
+        let (track, rest) = message.strip_prefix("track ")?.split_once(" omitted ")?;
+        Some(Self::MissingSamples {
+            track_id: track.parse().ok()?,
+            count: rest.strip_suffix(MISSING_DATA)?.parse().ok()?,
+        })
+    }
+}
+
+fn import_warnings(note: Option<&str>) -> Vec<String> {
+    note.into_iter()
+        .flat_map(|text| text.split("; "))
+        .filter_map(ImportWarning::from_note)
+        .map(|warning| warning.to_string())
+        .collect()
+}
+
 /// Collects warning-grade diagnostics from one track-focused direct-ingest report.
 pub fn collect_track_report_warnings(report: &DirectIngestReport) -> Vec<String> {
-    let mut warnings = Vec::new();
+    let mut warnings = import_warnings(report.note.as_deref());
     for track in &report.tracks {
         if !track.starts_with_sync_sample {
             warnings.push(format!(
@@ -450,7 +494,9 @@ pub fn collect_track_report_warnings(report: &DirectIngestReport) -> Vec<String>
                 track.track_id, track.kind, track.presentation_overlap_count
             ));
         }
-        if track.presentation_regression_count != 0 {
+        if track.presentation_regression_count != 0
+            && (track.presentation_gap_count != 0 || track.presentation_overlap_count != 0)
+        {
             warnings.push(format!(
                 "track {} ({}) has {} presentation regression(s)",
                 track.track_id, track.kind, track.presentation_regression_count
@@ -478,7 +524,7 @@ pub fn collect_track_report_warnings(report: &DirectIngestReport) -> Vec<String>
 
 /// Collects warning-grade diagnostics from one packet-focused direct-ingest report.
 pub fn collect_packet_report_warnings(report: &DirectIngestPacketReport) -> Vec<String> {
-    let mut warnings = Vec::new();
+    let mut warnings = import_warnings(report.note.as_deref());
     if report.packet_count != 0 && !report.starts_with_sync_packet {
         warnings.push("packet view does not start with a sync packet".to_string());
     }
@@ -497,7 +543,9 @@ pub fn collect_packet_report_warnings(report: &DirectIngestPacketReport) -> Vec<
             report.presentation_overlap_count
         ));
     }
-    if report.presentation_regression_count != 0 {
+    if report.presentation_regression_count != 0
+        && (report.presentation_gap_count != 0 || report.presentation_overlap_count != 0)
+    {
         warnings.push(format!(
             "packet view has {} presentation regression(s)",
             report.presentation_regression_count
@@ -3097,29 +3145,8 @@ where
     writeln!(writer, "</nhnt>")
 }
 
-fn json_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    escaped.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => {
-                use std::fmt::Write as _;
-                let _ = write!(escaped, "\\u{:04X}", ch as u32);
-            }
-            ch => escaped.push(ch),
-        }
-    }
-    escaped.push('"');
-    escaped
-}
-
 fn yaml_string(value: &str) -> String {
-    if value.is_empty()
+    if crate::report_text::reserved_yaml_string(value)
         || value.starts_with(|ch: char| {
             ch.is_whitespace() || matches!(ch, '-' | '?' | ':' | '[' | ']' | '{' | '}' | ',')
         })
@@ -3128,20 +3155,7 @@ fn yaml_string(value: &str) -> String {
             ch.is_control() || matches!(ch, ':' | '#' | '"' | '\'' | '\n' | '\r' | '\t')
         })
     {
-        let mut escaped = String::with_capacity(value.len() + 2);
-        escaped.push('"');
-        for ch in value.chars() {
-            match ch {
-                '"' => escaped.push_str("\\\""),
-                '\\' => escaped.push_str("\\\\"),
-                '\n' => escaped.push_str("\\n"),
-                '\r' => escaped.push_str("\\r"),
-                '\t' => escaped.push_str("\\t"),
-                ch => escaped.push(ch),
-            }
-        }
-        escaped.push('"');
-        escaped
+        json_string(value)
     } else {
         value.to_string()
     }

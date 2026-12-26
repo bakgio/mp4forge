@@ -236,6 +236,8 @@ fn end_box_rejects_header_size_changes() {
     Seek::seek(&mut writer, SeekFrom::Start(u64::from(u32::MAX) + 1)).unwrap();
 
     let error = writer.end_box().unwrap_err();
+    assert_eq!(writer.get_ref().bytes_written, 8);
+    assert_eq!(writer.get_ref().position, u64::from(u32::MAX) + 1);
     assert!(matches!(
         error,
         WriterError::HeaderSizeChanged {
@@ -256,6 +258,8 @@ async fn async_end_box_rejects_header_size_changes() {
         .unwrap();
 
     let error = writer.end_box_async().await.unwrap_err();
+    assert_eq!(writer.get_ref().bytes_written, 8);
+    assert_eq!(writer.get_ref().position, u64::from(u32::MAX) + 1);
     assert!(matches!(
         error,
         WriterError::HeaderSizeChanged {
@@ -287,12 +291,14 @@ fn sample_tkhd() -> Tkhd {
 
 #[derive(Default)]
 struct SparseBuffer {
+    bytes_written: usize,
     position: u64,
     len: u64,
 }
 
 impl Write for SparseBuffer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes_written += buf.len();
         self.position = self
             .position
             .checked_add(buf.len() as u64)

@@ -346,7 +346,7 @@ fn assert_retained_fragmented_fixture_cli_decrypts(
     temp_prefix: &str,
 ) {
     let output_path = write_temp_file(temp_prefix, &[]);
-    let expected = fs::read(&fixture.clear_segment_path).unwrap();
+    let expected = fixture.expected_segment();
     let mut args = vec!["decrypt".to_string()];
     for key in &fixture.keys {
         args.push("--key".to_string());

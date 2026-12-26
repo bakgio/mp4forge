@@ -25,6 +25,7 @@ mod h263;
 mod h264;
 mod h265;
 mod iamf;
+pub(super) mod id3;
 mod ivf_common;
 mod j2k;
 mod jpeg;
@@ -85,11 +86,11 @@ pub(super) use caf_common::detect_caf_track_kind_async;
 pub(super) use caf_common::detect_caf_track_kind_sync;
 #[cfg(feature = "async")]
 pub(super) use dash::parse_dash_source_async;
-pub(super) use dash::{ParsedDashSource, parse_dash_source_sync};
+pub(super) use dash::{DashWindow, ParsedDashSource, parse_dash_source_sync};
 pub(super) use detect::{
     DetectedContainerPathKind, DetectedPathTrackKind,
     detect_container_path_kind_from_path_and_prefix, detect_id3_wrapped_audio_from_prefix,
-    detect_path_track_kind_from_prefix, id3v2_size_from_prefix,
+    detect_path_track_kind_from_prefix,
 };
 #[cfg(feature = "async")]
 pub(super) use dts::scan_dts_file_async;
@@ -153,7 +154,7 @@ pub(super) use opus::scan_ogg_opus_file_async;
 pub(super) use opus::scan_ogg_opus_file_sync;
 #[cfg(feature = "async")]
 pub(super) use pcm::scan_pcm_file_async;
-pub(super) use pcm::{PcmContainerKind, scan_pcm_file_sync};
+pub(super) use pcm::{CompandedPcmKind, PcmContainerKind, scan_pcm_file_sync};
 #[cfg(feature = "async")]
 pub(super) use png::scan_png_file_async;
 pub(super) use png::scan_png_file_sync;

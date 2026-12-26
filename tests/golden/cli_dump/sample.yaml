@@ -76,7 +76,7 @@ boxes:
       - name: Flags
         value_kind: unsigned
         value: 0
-        display_value: 0x000000
+        display_value: '0x000000'
       - name: CreationTimeV0
         value_kind: unsigned
         value: 0
@@ -92,7 +92,7 @@ boxes:
       - name: Rate
         value_kind: signed
         value: 65536
-        display_value: 1
+        display_value: '1'
       - name: Volume
         value_kind: signed
         value: 256
@@ -144,7 +144,7 @@ boxes:
         - name: Flags
           value_kind: unsigned
           value: 3
-          display_value: 0x000003
+          display_value: '0x000003'
         - name: CreationTimeV0
           value_kind: unsigned
           value: 0
@@ -182,11 +182,11 @@ boxes:
         - name: Width
           value_kind: unsigned
           value: 20971520
-          display_value: 320
+          display_value: '320'
         - name: Height
           value_kind: unsigned
           value: 11796480
-          display_value: 180
+          display_value: '180'
       payload_summary: 'Version=0 Flags=0x000003 CreationTimeV0=0 ModificationTimeV0=0 TrackID=1 DurationV0=1000 Layer=0 AlternateGroup=0 Volume=0 Matrix=[0x10000, 0x0, 0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x40000000] Width=320 Height=180'
       children: []
     - box_type: edts
@@ -210,7 +210,7 @@ boxes:
           - name: Flags
             value_kind: unsigned
             value: 0
-            display_value: 0x000000
+            display_value: '0x000000'
           - name: EntryCount
             value_kind: unsigned
             value: 1
@@ -253,7 +253,7 @@ boxes:
           - name: Flags
             value_kind: unsigned
             value: 0
-            display_value: 0x000000
+            display_value: '0x000000'
           - name: CreationTimeV0
             value_kind: unsigned
             value: 0
@@ -291,7 +291,7 @@ boxes:
           - name: Flags
             value_kind: unsigned
             value: 0
-            display_value: 0x000000
+            display_value: '0x000000'
           - name: PreDefined
             value_kind: unsigned
             value: 0
@@ -330,7 +330,7 @@ boxes:
             - name: Flags
               value_kind: unsigned
               value: 1
-              display_value: 0x000001
+              display_value: '0x000001'
             - name: Graphicsmode
               value_kind: unsigned
               value: 0
@@ -363,7 +363,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 1
@@ -382,7 +382,7 @@ boxes:
                 - name: Flags
                   value_kind: unsigned
                   value: 1
-                  display_value: 0x000001
+                  display_value: '0x000001'
               payload_summary: 'Version=0 Flags=0x000001'
               children: []
         - box_type: stbl
@@ -406,7 +406,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 1
@@ -500,27 +500,27 @@ boxes:
                   - name: ConfigurationVersion
                     value_kind: unsigned
                     value: 1
-                    display_value: 0x1
+                    display_value: '0x1'
                   - name: Profile
                     value_kind: unsigned
                     value: 100
-                    display_value: 0x64
+                    display_value: '0x64'
                   - name: ProfileCompatibility
                     value_kind: unsigned
                     value: 0
-                    display_value: 0x0
+                    display_value: '0x0'
                   - name: Level
                     value_kind: unsigned
                     value: 12
-                    display_value: 0xc
+                    display_value: '0xc'
                   - name: LengthSizeMinusOne
                     value_kind: unsigned
                     value: 3
-                    display_value: 0x3
+                    display_value: '0x3'
                   - name: NumOfSequenceParameterSets
                     value_kind: unsigned
                     value: 1
-                    display_value: 0x1
+                    display_value: '0x1'
                   - name: SequenceParameterSets
                     value_kind: bytes
                     value:
@@ -555,7 +555,7 @@ boxes:
                   - name: NumOfPictureParameterSets
                     value_kind: unsigned
                     value: 1
-                    display_value: 0x1
+                    display_value: '0x1'
                   - name: PictureParameterSets
                     value_kind: bytes
                     value:
@@ -597,7 +597,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 1
@@ -628,7 +628,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 1
@@ -651,7 +651,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 9
@@ -746,7 +746,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 2
@@ -793,7 +793,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: SampleSize
                 value_kind: unsigned
                 value: 0
@@ -828,7 +828,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 9
@@ -867,7 +867,7 @@ boxes:
         - name: Flags
           value_kind: unsigned
           value: 3
-          display_value: 0x000003
+          display_value: '0x000003'
         - name: CreationTimeV0
           value_kind: unsigned
           value: 0
@@ -905,11 +905,11 @@ boxes:
         - name: Width
           value_kind: unsigned
           value: 0
-          display_value: 0
+          display_value: '0'
         - name: Height
           value_kind: unsigned
           value: 0
-          display_value: 0
+          display_value: '0'
       payload_summary: 'Version=0 Flags=0x000003 CreationTimeV0=0 ModificationTimeV0=0 TrackID=2 DurationV0=1024 Layer=0 AlternateGroup=1 Volume=256 Matrix=[0x10000, 0x0, 0x0, 0x0, 0x10000, 0x0, 0x0, 0x0, 0x40000000] Width=0 Height=0'
       children: []
     - box_type: edts
@@ -933,7 +933,7 @@ boxes:
           - name: Flags
             value_kind: unsigned
             value: 0
-            display_value: 0x000000
+            display_value: '0x000000'
           - name: EntryCount
             value_kind: unsigned
             value: 1
@@ -976,7 +976,7 @@ boxes:
           - name: Flags
             value_kind: unsigned
             value: 0
-            display_value: 0x000000
+            display_value: '0x000000'
           - name: CreationTimeV0
             value_kind: unsigned
             value: 0
@@ -1014,7 +1014,7 @@ boxes:
           - name: Flags
             value_kind: unsigned
             value: 0
-            display_value: 0x000000
+            display_value: '0x000000'
           - name: PreDefined
             value_kind: unsigned
             value: 0
@@ -1053,11 +1053,11 @@ boxes:
             - name: Flags
               value_kind: unsigned
               value: 0
-              display_value: 0x000000
+              display_value: '0x000000'
             - name: Balance
               value_kind: signed
               value: 0
-              display_value: 0
+              display_value: '0'
           payload_summary: 'Version=0 Flags=0x000000 Balance=0'
           children: []
         - box_type: dinf
@@ -1081,7 +1081,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 1
@@ -1100,7 +1100,7 @@ boxes:
                 - name: Flags
                   value_kind: unsigned
                   value: 1
-                  display_value: 0x000001
+                  display_value: '0x000001'
               payload_summary: 'Version=0 Flags=0x000001'
               children: []
         - box_type: stbl
@@ -1124,7 +1124,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 1
@@ -1155,7 +1155,7 @@ boxes:
                 - name: SampleRate
                   value_kind: unsigned
                   value: 2890137600
-                  display_value: 44100
+                  display_value: '44100'
               payload_summary: 'DataReferenceIndex=1 EntryVersion=0 ChannelCount=2 SampleSize=16 PreDefined=0 SampleRate=44100'
               children:
               - box_type: esds
@@ -1171,7 +1171,7 @@ boxes:
                   - name: Flags
                     value_kind: unsigned
                     value: 0
-                    display_value: 0x000000
+                    display_value: '0x000000'
                   - name: Descriptors
                     value_kind: bytes
                     value:
@@ -1221,7 +1221,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 4
@@ -1276,7 +1276,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 7
@@ -1383,7 +1383,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: SampleSize
                 value_kind: unsigned
                 value: 0
@@ -1452,7 +1452,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: EntryCount
                 value_kind: unsigned
                 value: 9
@@ -1483,7 +1483,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: GroupingType
                 value_kind: bytes
                 value:
@@ -1519,7 +1519,7 @@ boxes:
               - name: Flags
                 value_kind: unsigned
                 value: 0
-                display_value: 0x000000
+                display_value: '0x000000'
               - name: GroupingType
                 value_kind: unsigned
                 value: 1919904876
@@ -1561,7 +1561,7 @@ boxes:
         - name: Flags
           value_kind: unsigned
           value: 0
-          display_value: 0x000000
+          display_value: '0x000000'
       payload_summary: 'Version=0 Flags=0x000000'
       children:
       - box_type: hdlr
@@ -1577,7 +1577,7 @@ boxes:
           - name: Flags
             value_kind: unsigned
             value: 0
-            display_value: 0x000000
+            display_value: '0x000000'
           - name: PreDefined
             value_kind: unsigned
             value: 0

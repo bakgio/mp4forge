@@ -629,7 +629,7 @@ fn probe_command_reads_a_file_and_honors_the_yaml_flag() {
             "timescale: 1000\n",
             "duration: 4096\n",
             "duration_seconds: 4.096\n",
-            "tracks:\n"
+            "tracks: []\n"
         )
     );
 }

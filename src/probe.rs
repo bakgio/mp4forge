@@ -1,5 +1,24 @@
-//! File-summary helpers built on the extraction and box layers, with byte-slice convenience entry
-//! points for in-memory probe flows.
+//! Inspect MP4 tracks, samples and fragments using [`probe`] or [`probe_bytes`].
+//!
+//! For large files, pass [`ProbeOptions::lightweight`] to [`probe_with_options`] to skip
+//! sample, chunk and fragment expansion. The CLI equivalent is `mp4forge probe -detail light`.
+//!
+//! # Timing
+//!
+//! A full probe derives unspecified (all-ones) media durations from sample timing and an
+//! unspecified movie duration from the longest track. Missing timing yields zero. The raw
+//! boxes retain their original values. For Smooth Streaming fragments without `tfdt`, the
+//! absolute timing UUID supplies the start time. A negative start crossing zero is preroll.
+//!
+//! For fragmented files, [`TrackInfo::sample_duration_with_fragments`] sums sample durations
+//! before edits. This is the CLI's `SampleDuration`. A known header `Duration` is kept separately.
+//!
+//! # Media characteristics
+//!
+//! Use [`probe_media_characteristics`] for bitrate, color, pixel aspect ratio and field order.
+//! An `nclc` entry supplies three color codes and leaves the full-range flag unspecified.
+//! The CLI reads sample rates above 65,535 Hz from `srat`. [`DetailedTrackInfo::sample_rate`]
+//! is absent when the value exceeds its 16-bit range.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -16,8 +35,10 @@ use crate::boxes::etsi_ts_102_366::Dac3;
 use crate::boxes::iso14496_12::{
     AVCDecoderConfiguration, AudioSampleEntry, Btrt, Clap, Co64, CoLL, Colr, Ctts, Elng,
     EventMessageSampleEntry, Fiel, GenericMediaSampleEntry, HEVCDecoderConfiguration, Mvhd, Pasp,
-    SmDm, Stco, Stsc, Stsz, Stts, TextSubtitleSampleEntry, Tfdt, Tfhd, Tkhd, Trun,
-    VisualSampleEntry, XMLSubtitleSampleEntry,
+    SmDm, Stco, Stsc, Stsd, Stsz, Stts, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
+    TFHD_DEFAULT_SAMPLE_SIZE_PRESENT, TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT,
+    TRUN_SAMPLE_DURATION_PRESENT, TRUN_SAMPLE_SIZE_PRESENT, TextSubtitleSampleEntry, Tfdt, Tfhd,
+    Tkhd, Trex, Trun, VisualSampleEntry, XMLSubtitleSampleEntry,
 };
 use crate::boxes::iso14496_12::{Frma, Hdlr, Schm};
 use crate::boxes::iso14496_14::Esds;
@@ -45,6 +66,8 @@ const CMVD: FourCc = FourCc::from_bytes(*b"cmvd");
 const ZLIB: FourCc = FourCc::from_bytes(*b"zlib");
 const MVHD: FourCc = FourCc::from_bytes(*b"mvhd");
 const TRAK: FourCc = FourCc::from_bytes(*b"trak");
+const MVEX: FourCc = FourCc::from_bytes(*b"mvex");
+const TREX: FourCc = FourCc::from_bytes(*b"trex");
 const MOOF: FourCc = FourCc::from_bytes(*b"moof");
 const MDAT: FourCc = FourCc::from_bytes(*b"mdat");
 const TKHD: FourCc = FourCc::from_bytes(*b"tkhd");
@@ -57,6 +80,7 @@ const MDHD: FourCc = FourCc::from_bytes(*b"mdhd");
 const MINF: FourCc = FourCc::from_bytes(*b"minf");
 const STBL: FourCc = FourCc::from_bytes(*b"stbl");
 const STSD: FourCc = FourCc::from_bytes(*b"stsd");
+const AVC3: FourCc = FourCc::from_bytes(*b"avc3");
 const AVC1: FourCc = FourCc::from_bytes(*b"avc1");
 const AVCC: FourCc = FourCc::from_bytes(*b"avcC");
 const DVHE: FourCc = FourCc::from_bytes(*b"dvhe");
@@ -109,9 +133,14 @@ const S263: FourCc = FourCc::from_bytes(*b"s263");
 const DOPS: FourCc = FourCc::from_bytes(*b"dOps");
 const AC_3: FourCc = FourCc::from_bytes(*b"ac-3");
 const EC_3: FourCc = FourCc::from_bytes(*b"ec-3");
+const SRAT: FourCc = FourCc::from_bytes(*b"srat");
+const DVCC: FourCc = FourCc::from_bytes(*b"dvcC");
+const DVVC: FourCc = FourCc::from_bytes(*b"dvvC");
+const IACB: FourCc = FourCc::from_bytes(*b"iacb");
 const DAC3: FourCc = FourCc::from_bytes(*b"dac3");
 const DEC3: FourCc = FourCc::from_bytes(*b"dec3");
 const AC_4: FourCc = FourCc::from_bytes(*b"ac-4");
+const UDTS: FourCc = FourCc::from_bytes(*b"udts");
 const DAC4: FourCc = FourCc::from_bytes(*b"dac4");
 const ALAC: FourCc = FourCc::from_bytes(*b"alac");
 const MLPA: FourCc = FourCc::from_bytes(*b"mlpa");
@@ -176,7 +205,8 @@ pub struct ProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track summaries extracted from `trak` boxes.
     pub tracks: Vec<TrackInfo>,
@@ -248,11 +278,12 @@ pub struct TrackInfo {
     pub track_id: u32,
     /// Media timescale from `mdhd`.
     pub timescale: u32,
-    /// Media duration from `mdhd`.
+    /// Media duration, falling back to known sample timing for an unspecified
+    /// media header duration. Zero if no timing was available.
     pub duration: u64,
     /// High-level codec classification derived from the sample description.
     pub codec: TrackCodec,
-    /// Whether the track uses encrypted sample entries.
+    /// Whether any active sample description uses an encrypted wrapper.
     pub encrypted: bool,
     /// Edit-list entries when `elst` is present.
     pub edit_list: Vec<EditListEntry>,
@@ -264,6 +295,30 @@ pub struct TrackInfo {
     pub avc: Option<AvcDecoderConfigInfo>,
     /// AAC configuration summary when the track is MP4A-based.
     pub mp4a: Option<Mp4aInfo>,
+}
+
+impl TrackInfo {
+    /// Sums expanded flat sample durations and matching fragment durations in
+    /// media ticks. This excludes edit-list effects and gaps in decode time.
+    /// Use a full probe so both flat samples and fragments are available.
+    pub fn sample_duration_with_fragments(
+        &self,
+        segments: &[SegmentInfo],
+    ) -> Result<u64, ProbeError> {
+        self.samples
+            .iter()
+            .map(|sample| u64::from(sample.time_delta))
+            .chain(
+                segments
+                    .iter()
+                    .filter(|s| s.track_id == self.track_id)
+                    .map(|s| s.duration),
+            )
+            .try_fold(0_u64, |total, ticks| total.checked_add(ticks))
+            .ok_or(ProbeError::NumericOverflow {
+                field_name: "track sample duration",
+            })
+    }
 }
 
 /// Additive detailed probe summary that extends [`ProbeInfo`] without changing its public shape.
@@ -279,7 +334,8 @@ pub struct DetailedProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track detailed summaries extracted from `trak` boxes.
     pub tracks: Vec<DetailedTrackInfo>,
@@ -313,7 +369,7 @@ pub struct DetailedTrackInfo {
     pub handler_type: Option<FourCc>,
     /// Language tag from `elng` when present, otherwise the ISO-639-2 code derived from `mdhd`.
     pub language: Option<String>,
-    /// Sample-entry box type found under `stsd`, including encrypted wrappers such as `encv`.
+    /// First used sample entry (flat samples first, then fragments) or the initialization default under `stsd`, including encrypted wrappers such as `encv`.
     pub sample_entry_type: Option<FourCc>,
     /// Original-format sample-entry type from `frma` when the track is protected.
     pub original_format: Option<FourCc>,
@@ -323,9 +379,9 @@ pub struct DetailedTrackInfo {
     pub display_width: Option<u16>,
     /// Display height from the visual sample entry when present.
     pub display_height: Option<u16>,
-    /// Channel count from the audio sample entry when present.
+    /// Channel count from the active decoder configuration, falling back to the audio entry.
     pub channel_count: Option<u16>,
-    /// Integer sample rate from the audio sample entry when present.
+    /// Sample rate from the audio entry, sampling rate box or IAMF media clock, if representable.
     pub sample_rate: Option<u16>,
 }
 
@@ -343,7 +399,8 @@ pub struct CodecDetailedProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track detailed summaries extracted from `trak` boxes.
     pub tracks: Vec<CodecDetailedTrackInfo>,
@@ -390,7 +447,8 @@ pub struct MediaCharacteristicsProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track detailed summaries extracted from `trak` boxes.
     pub tracks: Vec<MediaCharacteristicsTrackInfo>,
@@ -427,7 +485,8 @@ pub struct ExtendedMediaCharacteristicsProbeInfo {
     pub fast_start: bool,
     /// Movie timescale from `mvhd`.
     pub timescale: u32,
-    /// Movie duration from `mvhd`.
+    /// Movie duration in movie ticks. For an unknown header duration, uses
+    /// the longest available track duration or zero if none is known.
     pub duration: u64,
     /// Per-track detailed summaries extracted from `trak` boxes.
     pub tracks: Vec<ExtendedMediaCharacteristicsTrackInfo>,
@@ -486,7 +545,7 @@ pub struct TrackMediaCharacteristics {
     pub declared_bitrate: Option<DeclaredBitrateInfo>,
     /// Declared colorimetry data from `colr` when present.
     pub color: Option<ColorInfo>,
-    /// Declared pixel aspect ratio from `pasp` when present.
+    /// Pixel aspect ratio from the container, falling back to non-square AVC or HEVC pixels.
     pub pixel_aspect_ratio: Option<PixelAspectRatioInfo>,
     /// Declared field-order hint from `fiel` when present.
     pub field_order: Option<FieldOrderInfo>,
@@ -523,11 +582,11 @@ pub struct DeclaredBitrateInfo {
 pub struct ColorInfo {
     /// Active colour-type discriminator such as `nclx`, `rICC`, or `prof`.
     pub colour_type: FourCc,
-    /// Colour-primaries code when `ColourType` is `nclx`.
+    /// Colour-primaries code when `ColourType` is `nclx` or `nclc`.
     pub colour_primaries: Option<u16>,
-    /// Transfer-characteristics code when `ColourType` is `nclx`.
+    /// Transfer-characteristics code when `ColourType` is `nclx` or `nclc`.
     pub transfer_characteristics: Option<u16>,
-    /// Matrix-coefficients code when `ColourType` is `nclx`.
+    /// Matrix-coefficients code when `ColourType` is `nclx` or `nclc`.
     pub matrix_coefficients: Option<u16>,
     /// Full-range flag when `ColourType` is `nclx`.
     pub full_range: Option<bool>,
@@ -583,7 +642,7 @@ pub struct ContentLightLevelInfo {
     pub max_fall: u16,
 }
 
-/// Declared pixel aspect ratio parsed from `pasp`.
+/// Horizontal and vertical pixel spacing from container or codec metadata.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PixelAspectRatioInfo {
@@ -786,7 +845,7 @@ pub struct Mp4AudioCodecDetails {
     pub object_type_indication: u8,
     /// AAC audio object type derived from the decoder-specific info payload.
     pub audio_object_type: u8,
-    /// Channel count from the audio sample entry.
+    /// Effective channel count, falling back to the audio sample entry.
     pub channel_count: u16,
     /// Integer sample rate from the audio sample entry when present.
     pub sample_rate: Option<u16>,
@@ -900,7 +959,28 @@ struct TrackMediaCharacteristicRefs<'a> {
     smdm: Option<&'a SmDm>,
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct AudioSignaling {
+    pub channel_layout: Option<u8>,
+    pub joc_complexity: Option<u8>,
+    pub ac4: Option<crate::boxes::etsi_ts_103_190::Ac4Presentation>,
+    pub dts_mask: Option<u32>,
+    pub dts_channel_count: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct TrackConfig {
+    pub audio: AudioSignaling,
+    pub initial_preroll: u64,
+    pub sps_color: Option<[u16; 3]>,
+    pub frame_duration_range: Option<(u32, u32)>,
+    pub dolby_vision: Option<crate::boxes::dolby::DolbyVisionConfig>,
+    pub sample_rate: Option<u32>,
+    pub iamf: Option<crate::boxes::iamf::Iacb>,
+}
+
 struct ParsedRichTrackInfo {
+    config: TrackConfig,
     summary: DetailedTrackInfo,
     codec_details: TrackCodecDetails,
     media_characteristics: TrackMediaCharacteristics,
@@ -913,7 +993,7 @@ pub enum TrackCodec {
     /// No recognized sample entry was found.
     #[default]
     Unknown,
-    /// AVC/H.264 video carried by `avc1` or `encv`.
+    /// AVC/H.264 video, including in-band parameter sets and encrypted wrappers.
     Avc1,
     /// MPEG-4 audio carried by `mp4a` or `enca`.
     Mp4a,
@@ -988,7 +1068,7 @@ pub fn normalized_codec_family_name(
             Some(VP10) => "vp10",
             Some(DVBS) => "dvb_subtitle",
             Some(DVBT) => "dvb_teletext",
-            Some(MP4S) => "subpicture",
+            Some(MP4S) => "mpeg4_systems",
             Some(STPP) => "xml_subtitle",
             Some(SBTT) => "text_subtitle",
             Some(WVTT) => "webvtt",
@@ -1102,22 +1182,24 @@ pub struct SegmentInfo {
     pub track_id: u32,
     /// File offset of the owning `moof` box.
     pub moof_offset: u64,
-    /// Base media decode time from `tfdt`.
+    /// Base media decode time from the fragment header or its absolute timing extension, clamped at zero.
     pub base_media_decode_time: u64,
-    /// Default sample duration from `tfhd`.
+    /// Effective sample duration default from `tfhd` or `trex`.
     pub default_sample_duration: u32,
-    /// Number of samples described by `trun`.
+    /// Number of samples across all runs in this track fragment.
     pub sample_count: u32,
     /// Segment duration in the track timescale.
-    pub duration: u32,
-    /// Minimum composition-time offset observed across the run.
-    pub composition_time_offset: i32,
+    pub duration: u64,
+    /// Minimum composition-time offset observed across all runs.
+    pub composition_time_offset: i64,
     /// Total sample payload size in bytes.
-    pub size: u32,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ParsedMoofSegment {
+    description_index: u32,
+    preroll: u64,
     summary: SegmentInfo,
     zero_duration_sample_count: u32,
     sample_durations: Vec<u32>,
@@ -1276,7 +1358,8 @@ where
 
     let mut summary = CodecDetailedProbeInfo::default();
     let mut mdat_appeared = false;
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -1291,21 +1374,33 @@ where
             MVHD => {
                 let mvhd = read_payload_as::<_, Mvhd>(reader, &info)?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_codec_detailed(reader, &info, options)?);
+            TRAK => tracks.push(info),
+            TREX => {
+                let trex = read_payload_as::<_, Trex>(reader, &info)?;
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof(reader, &info)?);
+                summary.segments.extend(
+                    probe_moof(reader, &info, &descriptions.defaults)?
+                        .into_iter()
+                        .map(|parsed| descriptions.record_fragment(parsed)),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
             }
             _ => {}
         }
+    }
+    for info in tracks {
+        summary.tracks.push(probe_trak_codec_detailed(
+            reader,
+            &info,
+            options,
+            &mut descriptions,
+        )?);
     }
 
     if (summary.tracks.is_empty() || summary.timescale == 0)
@@ -1318,6 +1413,15 @@ where
         }
     }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -1428,6 +1532,18 @@ where
     else {
         return Err(ProbeError::MissingRequiredBox("cmvd"));
     };
+    // The compressed byte count alone is a poor estimate of inflate work.
+    const INLINE_LIMIT: usize = 256 * 1024;
+    if cmvd_payload.len() >= INLINE_LIMIT
+        || cmvd_payload
+            .first_chunk::<4>()
+            .is_some_and(|size| u32::from_be_bytes(*size) as usize >= INLINE_LIMIT)
+    {
+        return crate::async_io::run_cpu_job(move || {
+            decode_compressed_movie_cmvd_payload(&cmvd_payload)
+        })
+        .await?;
+    }
     decode_compressed_movie_cmvd_payload(&cmvd_payload)
 }
 
@@ -1757,7 +1873,8 @@ where
 
     let mut summary = CodecDetailedProbeInfo::default();
     let mut mdat_appeared = false;
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -1774,21 +1891,31 @@ where
             MVHD => {
                 let mvhd = read_payload_as_async::<_, Mvhd>(reader, info).await?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_codec_detailed_async(reader, info, options).await?);
+            TRAK => tracks.push(info),
+            TREX => {
+                let trex = read_payload_as_async::<_, Trex>(reader, info).await?;
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof_async(reader, info).await?);
+                summary.segments.extend(
+                    probe_moof_async(reader, info, &descriptions.defaults)
+                        .await?
+                        .into_iter()
+                        .map(|parsed| descriptions.record_fragment(parsed)),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
             }
             _ => {}
         }
+    }
+    for info in tracks {
+        summary
+            .tracks
+            .push(probe_trak_codec_detailed_async(reader, info, options, &mut descriptions).await?);
     }
 
     if (summary.tracks.is_empty() || summary.timescale == 0)
@@ -1801,6 +1928,15 @@ where
         }
     }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -1835,12 +1971,21 @@ pub fn probe_media_characteristics_with_options<R>(
 where
     R: Read + Seek,
 {
+    probe_media_with_config(reader, options, &mut BTreeMap::new())
+}
+
+pub(crate) fn probe_media_with_config<R: Read + Seek>(
+    reader: &mut R,
+    options: ProbeOptions,
+    config: &mut BTreeMap<u32, TrackConfig>,
+) -> Result<MediaCharacteristicsProbeInfo, ProbeError> {
     let paths = root_probe_box_paths(options);
     let infos = extract_boxes(reader, None, &paths)?;
 
     let mut summary = MediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -1855,15 +2000,28 @@ where
             MVHD => {
                 let mvhd = read_payload_as::<_, Mvhd>(reader, &info)?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_media_characteristics(reader, &info, options)?);
+            TRAK => tracks.push(info),
+            TREX => {
+                let trex = read_payload_as::<_, Trex>(reader, &info)?;
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof(reader, &info)?);
+                for parsed in probe_moof(reader, &info, &descriptions.defaults)? {
+                    let track = config.entry(parsed.summary.track_id).or_default();
+                    if track.frame_duration_range.is_none() {
+                        track.initial_preroll = parsed.preroll;
+                    }
+                    for &duration in &parsed.sample_durations {
+                        let range = track
+                            .frame_duration_range
+                            .get_or_insert((duration, duration));
+                        range.0 = range.0.min(duration);
+                        range.1 = range.1.max(duration);
+                    }
+                    summary.segments.push(descriptions.record_fragment(parsed));
+                }
             }
             MDAT => {
                 mdat_appeared = true;
@@ -1871,7 +2029,25 @@ where
             _ => {}
         }
     }
+    for info in tracks {
+        summary.tracks.push(probe_trak_media_characteristics(
+            reader,
+            &info,
+            options,
+            &mut descriptions,
+            config,
+        )?);
+    }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -1891,7 +2067,8 @@ where
 
     let mut summary = MediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -1908,15 +2085,20 @@ where
             MVHD => {
                 let mvhd = read_payload_as_async::<_, Mvhd>(reader, info).await?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_media_characteristics_async(reader, info, options).await?);
+            TRAK => tracks.push(info),
+            TREX => {
+                let trex = read_payload_as_async::<_, Trex>(reader, info).await?;
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof_async(reader, info).await?);
+                summary.segments.extend(
+                    probe_moof_async(reader, info, &descriptions.defaults)
+                        .await?
+                        .into_iter()
+                        .map(|parsed| descriptions.record_fragment(parsed)),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
@@ -1924,7 +2106,22 @@ where
             _ => {}
         }
     }
+    for info in tracks {
+        summary.tracks.push(
+            probe_trak_media_characteristics_async(reader, info, options, &mut descriptions)
+                .await?,
+        );
+    }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -1966,7 +2163,8 @@ where
 
     let mut summary = ExtendedMediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -1981,17 +2179,19 @@ where
             MVHD => {
                 let mvhd = read_payload_as::<_, Mvhd>(reader, &info)?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
-            TRAK => {
-                summary
-                    .tracks
-                    .push(probe_trak_extended_media_characteristics(
-                        reader, &info, options,
-                    )?);
+            TRAK => tracks.push(info),
+            TREX => {
+                let trex = read_payload_as::<_, Trex>(reader, &info)?;
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof(reader, &info)?);
+                summary.segments.extend(
+                    probe_moof(reader, &info, &descriptions.defaults)?
+                        .into_iter()
+                        .map(|parsed| descriptions.record_fragment(parsed)),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
@@ -1999,7 +2199,26 @@ where
             _ => {}
         }
     }
+    for info in tracks {
+        summary
+            .tracks
+            .push(probe_trak_extended_media_characteristics(
+                reader,
+                &info,
+                options,
+                &mut descriptions,
+            )?);
+    }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -2019,7 +2238,8 @@ where
 
     let mut summary = ExtendedMediaCharacteristicsProbeInfo::default();
     let mut mdat_appeared = false;
-
+    let mut descriptions = DescriptionUsage::default();
+    let mut tracks = Vec::new();
     for info in infos {
         match info.box_type() {
             FTYP => {
@@ -2036,15 +2256,20 @@ where
             MVHD => {
                 let mvhd = read_payload_as_async::<_, Mvhd>(reader, info).await?;
                 summary.timescale = mvhd.timescale;
-                summary.duration = mvhd.duration();
+                summary.duration = header_duration(mvhd.version(), mvhd.duration());
             }
-            TRAK => {
-                summary.tracks.push(
-                    probe_trak_extended_media_characteristics_async(reader, info, options).await?,
-                );
+            TRAK => tracks.push(info),
+            TREX => {
+                let trex = read_payload_as_async::<_, Trex>(reader, info).await?;
+                descriptions.defaults.insert(trex.track_id, trex);
             }
             MOOF if options.include_segments => {
-                summary.segments.push(probe_moof_async(reader, info).await?);
+                summary.segments.extend(
+                    probe_moof_async(reader, info, &descriptions.defaults)
+                        .await?
+                        .into_iter()
+                        .map(|parsed| descriptions.record_fragment(parsed)),
+                );
             }
             MDAT => {
                 mdat_appeared = true;
@@ -2052,7 +2277,27 @@ where
             _ => {}
         }
     }
+    for info in tracks {
+        summary.tracks.push(
+            probe_trak_extended_media_characteristics_async(
+                reader,
+                info,
+                options,
+                &mut descriptions,
+            )
+            .await?,
+        );
+    }
 
+    resolve_unknown_durations(
+        &mut summary.duration,
+        summary.timescale,
+        summary
+            .tracks
+            .iter_mut()
+            .map(|track| &mut track.summary.summary),
+        &summary.segments,
+    )?;
     Ok(summary)
 }
 
@@ -2081,40 +2326,50 @@ pub(crate) fn fragmented_track_warning_diagnostics<R>(
 where
     R: Read + Seek,
 {
-    let infos = extract_boxes(reader, None, &[BoxPath::from([MOOF])])?;
+    let infos = extract_boxes(
+        reader,
+        None,
+        &[BoxPath::from([MOOV, MVEX, TREX]), BoxPath::from([MOOF])],
+    )?;
     let mut diagnostics = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
 
     for info in infos {
-        let parsed = probe_moof_parsed(reader, &info)?;
-        let entry = diagnostics
-            .entry(parsed.summary.track_id)
-            .or_insert_with(FragmentedTrackWarningDiagnostics::default);
-        entry.zero_duration_sample_count += u64::from(parsed.zero_duration_sample_count);
+        if info.box_type() == TREX {
+            let trex = read_payload_as::<_, Trex>(reader, &info)?;
+            defaults.insert(trex.track_id, trex);
+            continue;
+        }
+        for parsed in probe_moof(reader, &info, &defaults)? {
+            let entry = diagnostics
+                .entry(parsed.summary.track_id)
+                .or_insert_with(FragmentedTrackWarningDiagnostics::default);
+            entry.zero_duration_sample_count += u64::from(parsed.zero_duration_sample_count);
 
-        for sample_duration in parsed.sample_durations {
-            if sample_duration == 0 {
-                continue;
-            }
+            for sample_duration in parsed.sample_durations {
+                if sample_duration == 0 {
+                    continue;
+                }
 
-            if let Some(previous_duration) = entry.last_non_zero_sample_duration
-                && previous_duration != sample_duration
-            {
-                entry.sample_duration_change_count += 1;
+                if let Some(previous_duration) = entry.last_non_zero_sample_duration
+                    && previous_duration != sample_duration
+                {
+                    entry.sample_duration_change_count += 1;
+                }
+                entry.last_non_zero_sample_duration = Some(sample_duration);
+                entry.min_non_zero_sample_duration = Some(
+                    entry
+                        .min_non_zero_sample_duration
+                        .map_or(sample_duration, |value| value.min(sample_duration)),
+                );
+                entry.max_non_zero_sample_duration = Some(
+                    entry
+                        .max_non_zero_sample_duration
+                        .map_or(sample_duration, |value| value.max(sample_duration)),
+                );
             }
-            entry.last_non_zero_sample_duration = Some(sample_duration);
-            entry.min_non_zero_sample_duration = Some(
-                entry
-                    .min_non_zero_sample_duration
-                    .map_or(sample_duration, |value| value.min(sample_duration)),
-            );
-            entry.max_non_zero_sample_duration = Some(
-                entry
-                    .max_non_zero_sample_duration
-                    .map_or(sample_duration, |value| value.max(sample_duration)),
-            );
         }
     }
-
     Ok(diagnostics)
 }
 
@@ -2356,6 +2611,61 @@ pub fn detect_aac_profile(esds: &Esds) -> Result<Option<AacProfileInfo>, ProbeEr
     }))
 }
 
+fn aac_channel_count(esds: &Esds, profile: &AacProfileInfo) -> Option<u16> {
+    if !matches!(profile.object_type_indication, 0x40 | 0x66..=0x68) {
+        return None;
+    }
+    let data = esds.decoder_specific_info()?;
+    let (object_type, bits) = get_audio_object_type_from_slice(data, 0)?;
+    if !matches!(object_type, 1..=6 | 17 | 19 | 20 | 23 | 29 | 39) {
+        return None;
+    }
+    let frequency = read_bits_from_slice(data, bits, 4)?;
+    let offset = bits
+        + match frequency {
+            0..=12 => 4,
+            15 => 28,
+            _ => return None,
+        };
+    match read_bits_from_slice(data, offset, 4)? {
+        1 if profile.audio_object_type == 29 => Some(2), // Parametric stereo.
+        count @ 1..=6 => Some(count as u16),
+        7 => Some(8),
+        _ => None, // A program config element or an unknown layout.
+    }
+}
+
+pub(crate) fn ac3_channel_count(acmod: u8, lfe: bool) -> Option<u16> {
+    let channels = [2, 1, 2, 3, 3, 4, 4, 5].get(usize::from(acmod))?;
+    Some(*channels + u16::from(lfe))
+}
+
+// Only advertise CICP positions when the coding mode identifies them.
+fn dolby_channel_layout(acmod: u8, lfe: bool) -> Option<u8> {
+    match (acmod, lfe) {
+        (1..=3, false) => Some(acmod),
+        (5, false) => Some(4),
+        (7, false) => Some(5),
+        (7, true) => Some(6),
+        _ => None,
+    }
+}
+
+fn ec3_channel_count(config: &crate::boxes::etsi_ts_102_366::Dec3) -> Option<u16> {
+    // Independent substreams are separate presentations. Count only the first
+    // and its dependent speaker locations, including the vertical pair and center.
+    let stream = config.ec3_substreams.first()?;
+    let mut count = ac3_channel_count(stream.acmod, stream.lfe_on != 0)?;
+    if stream.num_dep_sub != 0 {
+        for (bit, channels) in [2, 2, 1, 1, 2, 2, 2, 1, 1].into_iter().enumerate() {
+            if stream.chan_loc & (1 << bit) != 0 {
+                count += channels;
+            }
+        }
+    }
+    Some(count)
+}
+
 /// Detects the effective AAC sample rate signaled by one `esds` descriptor stream.
 pub fn detect_aac_effective_sample_rate(esds: &Esds) -> Result<Option<u32>, ProbeError> {
     let Some(decoder_config) = esds.decoder_config_descriptor() else {
@@ -2537,6 +2847,32 @@ fn read_bits_from_slice(data: &[u8], bit_offset: usize, width: usize) -> Option<
     Some(value)
 }
 
+fn invalid_nal() -> ProbeError {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid AVC NAL length or sample boundary",
+    )
+    .into()
+}
+
+fn avc_prefix_size(avc: &AvcDecoderConfigInfo) -> Result<u32, ProbeError> {
+    match avc.length_size {
+        1..=4 => Ok(u32::from(avc.length_size)),
+        _ => Err(invalid_nal()),
+    }
+}
+
+fn next_nal(header: &[u8], offset: u32, size: u32) -> Result<(u32, bool), ProbeError> {
+    let (&kind, prefix) = header.split_last().ok_or_else(invalid_nal)?;
+    let len = prefix.iter().fold(0u32, |n, &b| (n << 8) | u32::from(b));
+    let end = offset
+        .checked_add(prefix.len() as u32)
+        .and_then(|n| n.checked_add(len))
+        .filter(|&n| len != 0 && n <= size)
+        .ok_or_else(invalid_nal)?;
+    Ok((end, kind & 0x1f == 5))
+}
+
 /// Finds sample indices whose AVC payload contains an IDR NAL unit.
 pub fn find_idr_frames<R>(reader: &mut R, track: &TrackInfo) -> Result<Vec<usize>, ProbeError>
 where
@@ -2545,7 +2881,9 @@ where
     let Some(avc) = track.avc.as_ref() else {
         return Ok(Vec::new());
     };
-    let length_size = u32::from(avc.length_size);
+    let length_size = avc_prefix_size(avc)?;
+    let mut buffer = [0; 5];
+    let data = &mut buffer[..length_size as usize + 1];
 
     let mut sample_index = 0usize;
     let mut indices = Vec::new();
@@ -2556,27 +2894,27 @@ where
             let sample = &track.samples[sample_index];
             if sample.size != 0 {
                 let mut nal_offset = 0_u32;
-                while nal_offset.saturating_add(length_size).saturating_add(1) <= sample.size {
-                    reader.seek(SeekFrom::Start(data_offset + u64::from(nal_offset)))?;
-                    let mut data = vec![0_u8; length_size as usize + 1];
-                    reader.read_exact(&mut data)?;
-
-                    let mut nal_length = 0_u32;
-                    for byte in &data[..length_size as usize] {
-                        nal_length = (nal_length << 8) | u32::from(*byte);
+                while nal_offset < sample.size {
+                    if sample.size - nal_offset <= length_size {
+                        return Err(invalid_nal());
                     }
-                    if data[length_size as usize] & 0x1f == 5 {
+                    let position = data_offset
+                        .checked_add(u64::from(nal_offset))
+                        .ok_or_else(invalid_nal)?;
+                    reader.seek(SeekFrom::Start(position))?;
+                    reader.read_exact(data)?;
+                    let (end, idr) = next_nal(data, nal_offset, sample.size)?;
+                    if idr {
                         indices.push(sample_index);
                         break;
                     }
-
-                    nal_offset = nal_offset
-                        .saturating_add(length_size)
-                        .saturating_add(nal_length);
+                    nal_offset = end;
                 }
             }
 
-            data_offset = data_offset.saturating_add(u64::from(sample.size));
+            data_offset = data_offset
+                .checked_add(u64::from(sample.size))
+                .ok_or_else(invalid_nal)?;
             sample_index += 1;
         }
     }
@@ -2598,7 +2936,9 @@ where
     let Some(avc) = track.avc.as_ref() else {
         return Ok(Vec::new());
     };
-    let length_size = u32::from(avc.length_size);
+    let length_size = avc_prefix_size(avc)?;
+    let mut buffer = [0; 5];
+    let data = &mut buffer[..length_size as usize + 1];
 
     let mut sample_index = 0usize;
     let mut indices = Vec::new();
@@ -2609,29 +2949,27 @@ where
             let sample = &track.samples[sample_index];
             if sample.size != 0 {
                 let mut nal_offset = 0_u32;
-                while nal_offset.saturating_add(length_size).saturating_add(1) <= sample.size {
-                    reader
-                        .seek(SeekFrom::Start(data_offset + u64::from(nal_offset)))
-                        .await?;
-                    let mut data = vec![0_u8; length_size as usize + 1];
-                    reader.read_exact(&mut data).await?;
-
-                    let mut nal_length = 0_u32;
-                    for byte in &data[..length_size as usize] {
-                        nal_length = (nal_length << 8) | u32::from(*byte);
+                while nal_offset < sample.size {
+                    if sample.size - nal_offset <= length_size {
+                        return Err(invalid_nal());
                     }
-                    if data[length_size as usize] & 0x1f == 5 {
+                    let position = data_offset
+                        .checked_add(u64::from(nal_offset))
+                        .ok_or_else(invalid_nal)?;
+                    reader.seek(SeekFrom::Start(position)).await?;
+                    reader.read_exact(data).await?;
+                    let (end, idr) = next_nal(data, nal_offset, sample.size)?;
+                    if idr {
                         indices.push(sample_index);
                         break;
                     }
-
-                    nal_offset = nal_offset
-                        .saturating_add(length_size)
-                        .saturating_add(nal_length);
+                    nal_offset = end;
                 }
             }
 
-            data_offset = data_offset.saturating_add(u64::from(sample.size));
+            data_offset = data_offset
+                .checked_add(u64::from(sample.size))
+                .ok_or_else(invalid_nal)?;
             sample_index += 1;
         }
     }
@@ -2639,21 +2977,24 @@ where
     Ok(indices)
 }
 
-/// Returns the average bitrate implied by `samples` in the supplied timescale.
-pub fn average_sample_bitrate(samples: &[SampleInfo], timescale: u32) -> u64 {
-    let total_size = samples
-        .iter()
-        .map(|sample| u64::from(sample.size))
-        .sum::<u64>();
-    let total_duration = samples
-        .iter()
-        .map(|sample| u64::from(sample.time_delta))
-        .sum::<u64>();
-    if total_duration == 0 {
+pub(crate) fn bitrate_from_totals(size: u128, duration: u128, timescale: u32) -> u64 {
+    if duration == 0 {
         return 0;
     }
+    // The scaled bit count can exceed u64 even when the final bitrate fits.
+    let bitrate = size.saturating_mul(8 * u128::from(timescale)) / duration;
+    u64::try_from(bitrate).unwrap_or(u64::MAX)
+}
 
-    8 * total_size * u64::from(timescale) / total_duration
+/// Returns the average bitrate implied by `samples` in the supplied timescale.
+pub fn average_sample_bitrate(samples: &[SampleInfo], timescale: u32) -> u64 {
+    let mut size = 0_u128;
+    let mut duration = 0_u128;
+    for sample in samples {
+        size += u128::from(sample.size);
+        duration += u128::from(sample.time_delta);
+    }
+    bitrate_from_totals(size, duration, timescale)
 }
 
 /// Returns the maximum rolling-window bitrate implied by `samples`.
@@ -2663,32 +3004,27 @@ pub fn max_sample_bitrate(samples: &[SampleInfo], timescale: u32, window_time_de
     }
 
     let mut max_bitrate = 0_u64;
-    let mut size = 0_u64;
-    let mut duration = 0_u64;
+    let window_time_delta = u128::from(window_time_delta);
+    let mut size = 0_u128;
+    let mut duration = 0_u128;
     let mut begin = 0usize;
     let mut end = 0usize;
 
     while end < samples.len() {
         while end < samples.len() {
-            size += u64::from(samples[end].size);
-            duration += u64::from(samples[end].time_delta);
+            size += u128::from(samples[end].size);
+            duration += u128::from(samples[end].time_delta);
             end += 1;
             if duration >= window_time_delta {
                 break;
             }
         }
 
-        if let Some(bitrate) = size
-            .checked_mul(8)
-            .and_then(|bits| bits.checked_mul(u64::from(timescale)))
-            .and_then(|scaled_bits| scaled_bits.checked_div(duration))
-        {
-            max_bitrate = max_bitrate.max(bitrate);
-        }
+        max_bitrate = max_bitrate.max(bitrate_from_totals(size, duration, timescale));
 
         while duration >= window_time_delta && begin < end {
-            size -= u64::from(samples[begin].size);
-            duration -= u64::from(samples[begin].time_delta);
+            size -= u128::from(samples[begin].size);
+            duration -= u128::from(samples[begin].time_delta);
             begin += 1;
         }
     }
@@ -2698,29 +3034,27 @@ pub fn max_sample_bitrate(samples: &[SampleInfo], timescale: u32, window_time_de
 
 /// Returns the average bitrate implied by `segments` for `track_id`.
 pub fn average_segment_bitrate(segments: &[SegmentInfo], track_id: u32, timescale: u32) -> u64 {
-    let mut total_size = 0_u64;
-    let mut total_duration = 0_u64;
+    let mut total_size = 0_u128;
+    let mut total_duration = 0_u128;
     for segment in segments {
         if segment.track_id == track_id {
-            total_size += u64::from(segment.size);
-            total_duration += u64::from(segment.duration);
+            total_size += u128::from(segment.size);
+            total_duration += u128::from(segment.duration);
         }
     }
-    if total_duration == 0 {
-        return 0;
-    }
-
-    8 * total_size * u64::from(timescale) / total_duration
+    bitrate_from_totals(total_size, total_duration, timescale)
 }
 
 /// Returns the maximum per-segment bitrate implied by `segments` for `track_id`.
 pub fn max_segment_bitrate(segments: &[SegmentInfo], track_id: u32, timescale: u32) -> u64 {
     let mut max_bitrate = 0_u64;
     for segment in segments {
-        if segment.track_id == track_id && segment.duration != 0 {
-            let bitrate =
-                8 * u64::from(segment.size) * u64::from(timescale) / u64::from(segment.duration);
-            max_bitrate = max_bitrate.max(bitrate);
+        if segment.track_id == track_id {
+            max_bitrate = max_bitrate.max(bitrate_from_totals(
+                u128::from(segment.size),
+                u128::from(segment.duration),
+                timescale,
+            ));
         }
     }
     max_bitrate
@@ -2766,6 +3100,7 @@ fn root_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MOOV]),
         BoxPath::from([MOOV, MVHD]),
         BoxPath::from([MOOV, TRAK]),
+        BoxPath::from([MOOV, MVEX, TREX]),
         BoxPath::from([MDAT]),
     ];
     if options.include_segments {
@@ -2777,6 +3112,7 @@ fn root_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
 fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
     let visual_sample_entries = [
         AVC1,
+        AVC3,
         HEV1,
         HVC1,
         DVHE,
@@ -2811,6 +3147,9 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDIA, MDHD]),
         BoxPath::from([MDIA, ELNG]),
         BoxPath::from([MDIA, HDLR]),
+        BoxPath::from([MDIA, MINF, STBL, STSD]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, AVC3]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, AVC3, AVCC]),
         BoxPath::from([MDIA, MINF, STBL, STSD, AVC1]),
         BoxPath::from([MDIA, MINF, STBL, STSD, AVC1, AVCC]),
         BoxPath::from([MDIA, MINF, STBL, STSD, HEV1]),
@@ -2885,9 +3224,12 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDIA, MINF, STBL, STSD, DTSM]),
         BoxPath::from([MDIA, MINF, STBL, STSD, DTS_MINUS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, DTSX]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, DTSX, UDTS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, DTSY]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, DTSY, UDTS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, FLAC]),
         BoxPath::from([MDIA, MINF, STBL, STSD, FLAC, DFLA]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, MP4S]),
         BoxPath::from([MDIA, MINF, STBL, STSD, IAMF]),
         BoxPath::from([MDIA, MINF, STBL, STSD, MHA1]),
         BoxPath::from([MDIA, MINF, STBL, STSD, MHA1, MHAC]),
@@ -2902,6 +3244,7 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDIA, MINF, STBL, STSD, FPCM]),
         BoxPath::from([MDIA, MINF, STBL, STSD, FPCM, PCMC]),
         BoxPath::from([MDIA, MINF, STBL, STSD, ENCA]),
+        BoxPath::from([MDIA, MINF, STBL, STSD, ENCA, UDTS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, ENCA, ESDS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, ENCA, WAVE, ESDS]),
         BoxPath::from([MDIA, MINF, STBL, STSD, ENCA, DOPS]),
@@ -2924,7 +3267,12 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         BoxPath::from([MDIA, MINF, STBL, STSD, WVTT, VLAB]),
     ];
 
-    for sample_entry in visual_sample_entries {
+    let prores =
+        [*b"apco", *b"apcn", *b"apch", *b"apcs", *b"ap4x", *b"ap4h"].map(FourCc::from_bytes);
+    for entry in prores {
+        paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, entry]));
+    }
+    for sample_entry in visual_sample_entries.into_iter().chain(prores) {
         paths.extend([
             BoxPath::from([MDIA, MINF, STBL, STSD, sample_entry, BTRT]),
             BoxPath::from([MDIA, MINF, STBL, STSD, sample_entry, CLAP]),
@@ -2936,7 +3284,16 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
         ]);
     }
 
+    for entry in [DVHE, DVH1, HEV1, HVC1, AV01, ENCV] {
+        for child in [DVCC, DVVC] {
+            paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, entry, child]));
+        }
+    }
+    for entry in [IAMF, ENCA] {
+        paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, entry, IACB]));
+    }
     for sample_entry in audio_sample_entries {
+        paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, sample_entry, SRAT]));
         paths.push(BoxPath::from([MDIA, MINF, STBL, STSD, sample_entry, BTRT]));
     }
 
@@ -2959,15 +3316,121 @@ fn track_probe_box_paths(options: ProbeOptions) -> Vec<BoxPath> {
     paths
 }
 
+#[derive(Default)]
+struct DescriptionUsage {
+    defaults: BTreeMap<u32, Trex>,
+    read_fragment_headers: bool,
+    fragments: BTreeMap<u32, Vec<u32>>,
+}
+
+impl DescriptionUsage {
+    fn record_index(&mut self, id: u32, index: u32) {
+        let used = self.fragments.entry(id).or_default();
+        if used.last() != Some(&index) {
+            used.push(index);
+        }
+    }
+
+    fn record_fragment(&mut self, parsed: ParsedMoofSegment) -> SegmentInfo {
+        if parsed.summary.sample_count != 0 {
+            self.record_index(parsed.summary.track_id, parsed.description_index);
+        }
+        parsed.summary
+    }
+
+    fn record_header(&mut self, tfhd: &Tfhd) {
+        if tfhd.flags() & crate::boxes::iso14496_12::TFHD_DURATION_IS_EMPTY == 0 {
+            let index = fragment_description_index(tfhd, self.defaults.get(&tfhd.track_id));
+            self.record_index(tfhd.track_id, index);
+        }
+    }
+
+    fn select(
+        &self,
+        boxes: &mut Vec<ExtractedBox>,
+        entries: &[BoxInfo],
+    ) -> Result<(bool, Option<FourCc>), ProbeError> {
+        let header = boxes
+            .iter()
+            .find(|b| b.info.box_type() == TKHD)
+            .ok_or(ProbeError::MissingRequiredBox("tkhd"))?;
+        let id = downcast_clone::<Tkhd>(header)?.track_id;
+        let mut active = Vec::new();
+        if let Some(table) = boxes.iter().find(|b| b.info.box_type() == STSC) {
+            let chunks = table
+                .payload
+                .as_ref()
+                .as_any()
+                .downcast_ref::<Stsc>()
+                .ok_or(ProbeError::UnexpectedPayloadType { box_type: STSC })?;
+            active.extend(
+                chunks
+                    .entries
+                    .iter()
+                    .filter(|e| e.samples_per_chunk != 0)
+                    .map(|e| e.sample_description_index),
+            );
+        }
+        if let Some(indices) = self.fragments.get(&id) {
+            active.extend(indices);
+        }
+        if active.is_empty() {
+            active.push(
+                self.defaults
+                    .get(&id)
+                    .map_or(1, |t| t.default_sample_description_index.max(1)),
+            );
+        }
+
+        // Include unknown sample entries in the numbering. Only the selected entry and its
+        // children may contribute codec, dimensions, and protection metadata to the summary.
+        let mut selected = None;
+        let mut encrypted = false;
+        for index in active {
+            let entry = index
+                .checked_sub(1)
+                .and_then(|i| entries.get(i as usize))
+                .ok_or_else(|| {
+                    ProbeError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("track {id} references missing sample description {index}"),
+                    ))
+                })?;
+            encrypted |= matches!(entry.box_type(), ENCA | ENCV);
+            selected.get_or_insert(*entry);
+        }
+        if let (Some(first), Some(last), Some(entry)) = (entries.first(), entries.last(), selected)
+        {
+            let end = checked_box_end(*last, "sample descriptions")?;
+            let entry_end = checked_box_end(entry, "sample description")?;
+            boxes.retain(|b| {
+                let offset = b.info.offset();
+                offset < first.offset()
+                    || offset >= end
+                    || (entry.offset()..entry_end).contains(&offset)
+            });
+        }
+        Ok((encrypted, selected.map(|entry| entry.box_type())))
+    }
+}
+
+fn has_multiple_descriptions(boxes: &[ExtractedBox]) -> Result<bool, ProbeError> {
+    let Some(stsd) = boxes.iter().find(|b| b.info.box_type() == STSD) else {
+        return Ok(false);
+    };
+    Ok(downcast_clone::<Stsd>(stsd)?.entry_count > 1)
+}
+
 fn probe_trak_codec_detailed<R>(
     reader: &mut R,
     parent: &BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<CodecDetailedTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
-    let track = probe_trak_rich_details(reader, parent, options)?;
+    let track = probe_trak_rich_details(reader, parent, options, descriptions)?;
     Ok(CodecDetailedTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -2979,11 +3442,12 @@ async fn probe_trak_codec_detailed_async<R>(
     reader: &mut R,
     parent: BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<CodecDetailedTrackInfo, ProbeError>
 where
     R: AsyncReadSeek,
 {
-    let track = probe_trak_rich_details_async(reader, parent, options).await?;
+    let track = probe_trak_rich_details_async(reader, parent, options, descriptions).await?;
     Ok(CodecDetailedTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -2994,11 +3458,17 @@ fn probe_trak_media_characteristics<R>(
     reader: &mut R,
     parent: &BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
+    config: &mut BTreeMap<u32, TrackConfig>,
 ) -> Result<MediaCharacteristicsTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
-    let track = probe_trak_rich_details(reader, parent, options)?;
+    let mut track = probe_trak_rich_details(reader, parent, options, descriptions)?;
+    let entry = config.entry(track.summary.summary.track_id).or_default();
+    track.config.frame_duration_range = entry.frame_duration_range;
+    track.config.initial_preroll = entry.initial_preroll;
+    *entry = track.config;
     Ok(MediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3011,11 +3481,12 @@ async fn probe_trak_media_characteristics_async<R>(
     reader: &mut R,
     parent: BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<MediaCharacteristicsTrackInfo, ProbeError>
 where
     R: AsyncReadSeek,
 {
-    let track = probe_trak_rich_details_async(reader, parent, options).await?;
+    let track = probe_trak_rich_details_async(reader, parent, options, descriptions).await?;
     Ok(MediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3027,11 +3498,12 @@ fn probe_trak_extended_media_characteristics<R>(
     reader: &mut R,
     parent: &BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<ExtendedMediaCharacteristicsTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
-    let track = probe_trak_rich_details(reader, parent, options)?;
+    let track = probe_trak_rich_details(reader, parent, options, descriptions)?;
     Ok(ExtendedMediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3045,11 +3517,12 @@ async fn probe_trak_extended_media_characteristics_async<R>(
     reader: &mut R,
     parent: BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<ExtendedMediaCharacteristicsTrackInfo, ProbeError>
 where
     R: AsyncReadSeek,
 {
-    let track = probe_trak_rich_details_async(reader, parent, options).await?;
+    let track = probe_trak_rich_details_async(reader, parent, options, descriptions).await?;
     Ok(ExtendedMediaCharacteristicsTrackInfo {
         summary: track.summary,
         codec_details: track.codec_details,
@@ -3062,13 +3535,57 @@ fn probe_trak_rich_details<R>(
     reader: &mut R,
     parent: &BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<ParsedRichTrackInfo, ProbeError>
 where
     R: Read + Seek,
 {
     let paths = track_probe_box_paths(options);
-    let boxes = extract_boxes_with_payload(reader, Some(parent), &paths)?;
-    parse_trak_rich_details(boxes, options)
+    let mut boxes = extract_boxes_with_payload(reader, Some(parent), &paths)?;
+    let (encrypted, selected) = if has_multiple_descriptions(&boxes)? {
+        let entries = extract_boxes(
+            reader,
+            Some(parent),
+            &[BoxPath::from([MDIA, MINF, STBL, STSD, FourCc::ANY])],
+        )?;
+        if !options.expand_chunks {
+            boxes.extend(extract_boxes_with_payload(
+                reader,
+                Some(parent),
+                &[BoxPath::from([MDIA, MINF, STBL, STSC])],
+            )?);
+        }
+        // A lightweight probe still needs the active description, but can skip run payloads.
+        if !options.include_segments && !descriptions.read_fragment_headers {
+            for info in extract_boxes(reader, None, &[BoxPath::from([MOOF, TRAF, TFHD])])? {
+                let header = read_payload_as::<_, Tfhd>(reader, &info)?;
+                descriptions.record_header(&header);
+            }
+            descriptions.read_fragment_headers = true;
+        }
+        descriptions.select(&mut boxes, &entries)?
+    } else {
+        (false, None)
+    };
+    let compact = if options.expand_samples && !boxes.iter().any(|b| b.info.box_type() == STSZ) {
+        let path = BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"stz2")]);
+        crate::extract::extract_box_payload_bytes(reader, Some(parent), path)?
+    } else {
+        Vec::new()
+    };
+    let mut track = parse_trak_rich_details(boxes, options, &compact)?;
+    track.summary.summary.encrypted |= encrypted;
+    if track.summary.sample_entry_type.is_none() {
+        track.summary.sample_entry_type = if let Some(kind) = selected {
+            Some(kind)
+        } else {
+            let path = BoxPath::from([MDIA, MINF, STBL, STSD, FourCc::ANY]);
+            extract_boxes(reader, Some(parent), &[path])?
+                .first()
+                .map(BoxInfo::box_type)
+        };
+    }
+    Ok(track)
 }
 
 #[cfg(feature = "async")]
@@ -3076,18 +3593,89 @@ async fn probe_trak_rich_details_async<R>(
     reader: &mut R,
     parent: BoxInfo,
     options: ProbeOptions,
+    descriptions: &mut DescriptionUsage,
 ) -> Result<ParsedRichTrackInfo, ProbeError>
 where
     R: AsyncReadSeek,
 {
     let paths = track_probe_box_paths(options);
-    let boxes = extract_boxes_with_payload_async(reader, Some(&parent), &paths).await?;
-    parse_trak_rich_details(boxes, options)
+    let mut boxes = extract_boxes_with_payload_async(reader, Some(&parent), &paths).await?;
+    let (encrypted, selected) = if has_multiple_descriptions(&boxes)? {
+        let entries = extract_boxes_async(
+            reader,
+            Some(&parent),
+            &[BoxPath::from([MDIA, MINF, STBL, STSD, FourCc::ANY])],
+        )
+        .await?;
+        if !options.expand_chunks {
+            boxes.extend(
+                extract_boxes_with_payload_async(
+                    reader,
+                    Some(&parent),
+                    &[BoxPath::from([MDIA, MINF, STBL, STSC])],
+                )
+                .await?,
+            );
+        }
+        // A lightweight probe still needs the active description, but can skip run payloads.
+        if !options.include_segments && !descriptions.read_fragment_headers {
+            for info in
+                extract_boxes_async(reader, None, &[BoxPath::from([MOOF, TRAF, TFHD])]).await?
+            {
+                let header = read_payload_as_async::<_, Tfhd>(reader, info).await?;
+                descriptions.record_header(&header);
+            }
+            descriptions.read_fragment_headers = true;
+        }
+        descriptions.select(&mut boxes, &entries)?
+    } else {
+        (false, None)
+    };
+    let compact = if options.expand_samples && !boxes.iter().any(|b| b.info.box_type() == STSZ) {
+        let path = BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"stz2")]);
+        crate::extract::extract_box_payload_bytes_async(reader, Some(&parent), path).await?
+    } else {
+        Vec::new()
+    };
+    let large = options.expand_samples
+        && boxes.iter().any(|b| {
+            b.payload
+                .as_any()
+                .downcast_ref::<Stts>()
+                .is_some_and(|table| {
+                    table
+                        .entries
+                        .iter()
+                        .map(|entry| u64::from(entry.sample_count))
+                        .sum::<u64>()
+                        >= 4096
+                })
+        });
+    let mut track = if large {
+        crate::async_io::run_cpu_job(move || parse_trak_rich_details(boxes, options, &compact))
+            .await??
+    } else {
+        parse_trak_rich_details(boxes, options, &compact)?
+    };
+    track.summary.summary.encrypted |= encrypted;
+    if track.summary.sample_entry_type.is_none() {
+        track.summary.sample_entry_type = if let Some(kind) = selected {
+            Some(kind)
+        } else {
+            let path = BoxPath::from([MDIA, MINF, STBL, STSD, FourCc::ANY]);
+            extract_boxes_async(reader, Some(&parent), &[path])
+                .await?
+                .first()
+                .map(BoxInfo::box_type)
+        };
+    }
+    Ok(track)
 }
 
 fn parse_trak_rich_details(
     boxes: Vec<ExtractedBox>,
     options: ProbeOptions,
+    compact: &[Vec<u8>],
 ) -> Result<ParsedRichTrackInfo, ProbeError> {
     let mut track = DetailedTrackInfo::default();
     let mut tkhd = None;
@@ -3101,6 +3689,8 @@ fn parse_trak_rich_details(
     let mut audio_sample_entry = None;
     let mut esds = None;
     let mut dops = None;
+    let mut ec3_channels = None;
+    let mut config = TrackConfig::default();
     let mut dac3 = None;
     let mut pcmc = None;
     let mut xml_subtitle_sample_entry = None;
@@ -3112,6 +3702,7 @@ fn parse_trak_rich_details(
     let mut coll = None;
     let mut colr = None;
     let mut pasp = None;
+    let mut sps_aspect = None;
     let mut fiel = None;
     let mut smdm = None;
     let mut original_format = None;
@@ -3144,7 +3735,7 @@ fn parse_trak_rich_details(
             MDHD => {
                 let payload = downcast_clone::<crate::boxes::iso14496_12::Mdhd>(&extracted)?;
                 track.summary.timescale = payload.timescale;
-                track.summary.duration = payload.duration();
+                track.summary.duration = header_duration(payload.version(), payload.duration());
                 if elng.is_none() {
                     track.language = Some(decode_language(payload.language));
                 }
@@ -3159,17 +3750,57 @@ fn parse_trak_rich_details(
                 let payload = downcast_clone::<Hdlr>(&extracted)?;
                 track.handler_type = Some(payload.handler_type);
             }
-            AVC1 => {
+            AVC1 | AVC3 => {
                 track.summary.codec = TrackCodec::Avc1;
                 track.codec_family = TrackCodecFamily::Avc;
-                track.sample_entry_type = Some(AVC1);
+                track.sample_entry_type = Some(extracted.info.box_type());
                 visual_sample_entry = Some(downcast_clone::<VisualSampleEntry>(&extracted)?);
             }
             AVCC => {
-                avcc = Some(downcast_clone::<AVCDecoderConfiguration>(&extracted)?);
+                let parsed = downcast_clone::<AVCDecoderConfiguration>(&extracted)?;
+                if let Some(sps) = parsed
+                    .sequence_parameter_sets
+                    .iter()
+                    .find_map(|nal| crate::avc::parse_h264_sps(&nal.nal_unit, "avcC").ok())
+                {
+                    sps_aspect = sps.pixel_aspect_ratio.map(|p| PixelAspectRatioInfo {
+                        h_spacing: p.h_spacing,
+                        v_spacing: p.v_spacing,
+                    });
+                    config.sps_color = sps.color_info.map(|c| {
+                        [
+                            c.colour_primaries,
+                            c.transfer_characteristics,
+                            c.matrix_coefficients,
+                        ]
+                    });
+                }
+                avcc = Some(parsed);
             }
             HVCC => {
-                hvcc = Some(downcast_clone::<HEVCDecoderConfiguration>(&extracted)?);
+                let parsed = downcast_clone::<HEVCDecoderConfiguration>(&extracted)?;
+                if let Some(sps) = parsed
+                    .nalu_arrays
+                    .iter()
+                    .filter(|a| a.nalu_type == 33)
+                    .flat_map(|array| &array.nalus)
+                    .find_map(|nal| {
+                        crate::hevc::parse_h265_sps_configuration(&nal.nal_unit, "hvcC").ok()
+                    })
+                {
+                    sps_aspect = sps.pixel_aspect_ratio.map(|p| PixelAspectRatioInfo {
+                        h_spacing: p.h_spacing,
+                        v_spacing: p.v_spacing,
+                    });
+                    config.sps_color = sps.color_info.map(|c| {
+                        [
+                            c.colour_primaries,
+                            c.transfer_characteristics,
+                            c.matrix_coefficients,
+                        ]
+                    });
+                }
+                hvcc = Some(parsed);
             }
             HEV1 => {
                 track.codec_family = TrackCodecFamily::Hevc;
@@ -3322,9 +3953,33 @@ fn parse_trak_rich_details(
                 track.sample_entry_type = Some(AC_3);
                 audio_sample_entry = Some(downcast_clone::<AudioSampleEntry>(&extracted)?);
             }
+            DEC3 => {
+                let dec3 = downcast_clone::<crate::boxes::etsi_ts_102_366::Dec3>(&extracted)?;
+                ec3_channels = ec3_channel_count(&dec3);
+                if let [flags, complexity, ..] = dec3.reserved.as_slice()
+                    && flags & 1 != 0
+                    && *complexity != 0
+                {
+                    config.audio.joc_complexity = Some(*complexity);
+                }
+                config.audio.channel_layout = dec3
+                    .ec3_substreams
+                    .first()
+                    .filter(|s| s.num_dep_sub == 0)
+                    .and_then(|s| dolby_channel_layout(s.acmod, s.lfe_on != 0));
+            }
             EC_3 => {
                 track.sample_entry_type = Some(EC_3);
                 audio_sample_entry = Some(downcast_clone::<AudioSampleEntry>(&extracted)?);
+            }
+            UDTS => {
+                let mask = downcast_clone::<crate::boxes::dts::Udts>(&extracted)?.channel_mask;
+                config.audio.dts_mask = (mask != 0).then_some(mask);
+            }
+            DAC4 => {
+                config.audio.ac4 =
+                    downcast_clone::<crate::boxes::etsi_ts_103_190::Dac4>(&extracted)?
+                        .presentation();
             }
             AC_4 => {
                 track.sample_entry_type = Some(AC_4);
@@ -3394,8 +4049,28 @@ fn parse_trak_rich_details(
                 track.sample_entry_type = Some(MHM2);
                 audio_sample_entry = Some(downcast_clone::<AudioSampleEntry>(&extracted)?);
             }
+            SRAT => {
+                let rate =
+                    downcast_clone::<crate::boxes::iso14496_12::Srat>(&extracted)?.sampling_rate;
+                config.sample_rate = (rate != 0).then_some(rate);
+            }
+            DVCC | DVVC => {
+                let payload = extracted
+                    .payload
+                    .as_ref()
+                    .as_any()
+                    .downcast_ref::<crate::boxes::iso14496_12::OpaqueCodecSpecificData>()
+                    .ok_or(ProbeError::UnexpectedPayloadType {
+                        box_type: extracted.info.box_type(),
+                    })?;
+                config.dolby_vision = crate::boxes::dolby::DolbyVisionConfig::parse(&payload.data);
+            }
+            IACB => config.iamf = Some(downcast_clone(&extracted)?),
             DAC3 => {
-                dac3 = Some(downcast_clone::<Dac3>(&extracted)?);
+                let parsed = downcast_clone::<Dac3>(&extracted)?;
+                config.audio.channel_layout =
+                    dolby_channel_layout(parsed.acmod, parsed.lfe_on != 0);
+                dac3 = Some(parsed);
             }
             IPCM => {
                 track.codec_family = TrackCodecFamily::Pcm;
@@ -3519,8 +4194,53 @@ fn parse_trak_rich_details(
     }
 
     if let Some(entry) = audio_sample_entry.as_ref() {
-        track.channel_count = Some(entry.channel_count);
-        track.sample_rate = Some(entry.sample_rate_int());
+        if original_format.or(track.sample_entry_type) == Some(IAMF) {
+            // Zero is a placeholder for IAMF. Its media clock counts decoded samples.
+            track.channel_count = (entry.channel_count != 0).then_some(entry.channel_count);
+            track.sample_rate = match entry.sample_rate_int() {
+                0 => u16::try_from(track.summary.timescale)
+                    .ok()
+                    .filter(|rate| *rate != 0),
+                rate => Some(rate),
+            };
+        } else {
+            let format = original_format.or(track.sample_entry_type);
+            config.audio.dts_channel_count = matches!(format, Some(DTSC | DTSE | DTSH | DTSL));
+            track.channel_count = match format {
+                Some(AC_4) => config.audio.ac4.and_then(|p| p.channels()),
+                Some(AC_3) => dac3
+                    .as_ref()
+                    .and_then(|cfg| ac3_channel_count(cfg.acmod, cfg.lfe_on != 0)),
+                Some(EC_3) => ec3_channels,
+                _ => None,
+            }
+            .or(Some(entry.channel_count));
+            // mlpa stores Hz as an integer. Retain the legacy 16.16 form
+            // when the high word is itself a supported TrueHD rate.
+            if original_format.or(track.sample_entry_type) == Some(MLPA)
+                && config.sample_rate.is_none()
+                && entry.sample_rate != 0
+            {
+                config.sample_rate = Some(match entry.sample_rate_int() {
+                    hz @ (44_100 | 48_000) if entry.sample_rate & 0xffff == 0 => u32::from(hz),
+                    _ => entry.sample_rate,
+                });
+            }
+            if entry.sample_rate_int() == 0
+                && config.sample_rate.is_none()
+                && original_format.or(track.sample_entry_type) == Some(MP4A)
+            {
+                config.sample_rate = esds
+                    .as_ref()
+                    .and_then(|cfg| detect_aac_effective_sample_rate(cfg).ok().flatten())
+                    .filter(|&rate| rate > u32::from(u16::MAX));
+            }
+            track.sample_rate = config
+                .sample_rate
+                .map_or(Some(entry.sample_rate_int()), |rate| {
+                    u16::try_from(rate).ok()
+                });
+        }
     }
 
     if let Some(original_format) = original_format {
@@ -3544,6 +4264,9 @@ fn parse_trak_rich_details(
     if let (Some(entry), Some(esds)) = (audio_sample_entry.as_ref(), esds.as_ref())
         && let Some(profile) = detect_aac_profile(esds)?
     {
+        if original_format.or(track.sample_entry_type) == Some(MP4A) {
+            track.channel_count = aac_channel_count(esds, &profile).or(track.channel_count);
+        }
         track.summary.mp4a = Some(Mp4aInfo {
             object_type_indication: profile.object_type_indication,
             audio_object_type: profile.audio_object_type,
@@ -3588,6 +4311,23 @@ fn parse_trak_rich_details(
 
     if options.expand_samples {
         let stts = stts.ok_or(ProbeError::MissingRequiredBox("stts"))?;
+        let count = stts.entries.iter().try_fold(0usize, |n, entry| {
+            n.checked_add(entry.sample_count as usize)
+                .ok_or(ProbeError::NumericOverflow {
+                    field_name: "sample count",
+                })
+        })?;
+        if stsz.as_ref().is_some_and(|sizes| {
+            sizes.sample_count as usize != count
+                || (sizes.sample_size == 0 && sizes.entry_size.len() != count)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stsz and stts sample counts differ",
+            )
+            .into());
+        }
+        track.summary.samples.reserve(count.min(65_536));
         for entry in &stts.entries {
             for _ in 0..entry.sample_count {
                 track.summary.samples.push(SampleInfo {
@@ -3628,6 +4368,25 @@ fn parse_trak_rich_details(
                             })?;
                 }
             }
+        } else if let [payload] = compact {
+            let sizes = crate::sample_size::decode_compact_sizes(payload)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+            if sizes.len() != track.summary.samples.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stz2 and stts sample counts differ",
+                )
+                .into());
+            }
+            for (sample, size) in track.summary.samples.iter_mut().zip(sizes) {
+                sample.size = size;
+            }
+        } else if !compact.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "multiple stz2 sample size tables",
+            )
+            .into());
         }
     }
     let codec_details = build_track_codec_details(
@@ -3655,10 +4414,19 @@ fn parse_trak_rich_details(
         fiel: fiel.as_ref(),
         smdm: smdm.as_ref(),
     };
-    let media_characteristics = build_track_media_characteristics(&media_refs);
+    let mut media_characteristics = build_track_media_characteristics(&media_refs);
+    if media_characteristics
+        .pixel_aspect_ratio
+        .as_ref()
+        .is_none_or(|p| p.h_spacing == 0 || p.v_spacing == 0)
+        && sps_aspect.is_some()
+    {
+        media_characteristics.pixel_aspect_ratio = sps_aspect;
+    }
     let visual_metadata = build_track_visual_metadata(&media_refs);
 
     Ok(ParsedRichTrackInfo {
+        config,
         summary: track,
         codec_details,
         media_characteristics,
@@ -3668,7 +4436,7 @@ fn parse_trak_rich_details(
 
 fn codec_family_from_sample_entry(sample_entry_type: FourCc) -> TrackCodecFamily {
     match sample_entry_type {
-        AVC1 => TrackCodecFamily::Avc,
+        AVC1 | AVC3 => TrackCodecFamily::Avc,
         HEV1 | HVC1 | DVHE | DVH1 => TrackCodecFamily::Hevc,
         AV01 => TrackCodecFamily::Av1,
         VP08 => TrackCodecFamily::Vp8,
@@ -3715,7 +4483,7 @@ fn build_track_codec_details(
         return TrackCodecDetails::Mp4Audio(Mp4AudioCodecDetails {
             object_type_indication: mp4a.object_type_indication,
             audio_object_type: mp4a.audio_object_type,
-            channel_count: mp4a.channel_count,
+            channel_count: track.channel_count.unwrap_or(mp4a.channel_count),
             sample_rate: track.sample_rate,
         });
     }
@@ -3903,6 +4671,19 @@ fn track_clean_aperture_info(value: &Clap) -> CleanApertureInfo {
 }
 
 fn track_color_info(value: &Colr) -> ColorInfo {
+    // QuickTime nclc has three big-endian color codes and no range flag.
+    // Keep the original opaque bytes in the low-level box model.
+    if value.colour_type.as_bytes() == b"nclc"
+        && let [a, b, c, d, e, f] = value.unknown.as_slice()
+    {
+        return ColorInfo {
+            colour_type: value.colour_type,
+            colour_primaries: Some(u16::from_be_bytes([*a, *b])),
+            transfer_characteristics: Some(u16::from_be_bytes([*c, *d])),
+            matrix_coefficients: Some(u16::from_be_bytes([*e, *f])),
+            ..Default::default()
+        };
+    }
     let is_nclx = value.colour_type == COLR_NCLX;
     let stores_profile = matches!(value.colour_type, COLR_RICC | COLR_PROF);
     ColorInfo {
@@ -3974,152 +4755,236 @@ fn vp_codec_details(config: &VpCodecConfiguration) -> VpCodecDetails {
     }
 }
 
+pub(crate) fn media_language(language: [u8; 3]) -> [u8; 3] {
+    if language.iter().all(|value| (1..=26).contains(value)) {
+        return language.map(|value| value + b'`');
+    }
+    if language[0] != 0 {
+        return *b"und";
+    }
+    // Older media headers carry a numeric Macintosh language identifier.
+    let code = usize::from(language[1]) * 32 + usize::from(language[2]);
+    const LEGACY: &[&[u8; 3]] = &[
+        b"eng", b"fra", b"deu", b"ita", b"nld", b"swe", b"spa", b"dan", b"por", b"nor", b"heb",
+        b"jpn", b"ara", b"fin", b"ell", b"isl", b"mlt", b"tur", b"hrv", b"zho", b"urd", b"hin",
+        b"tha", b"kor", b"lit", b"pol", b"hun", b"est", b"lav", b"sme", b"fao", b"fas", b"rus",
+        b"zho", b"nld", b"gle", b"sqi", b"ron", b"ces", b"slk", b"slv", b"yid", b"srp", b"mkd",
+        b"bul", b"ukr", b"bel", b"uzb", b"kaz", b"aze", b"aze", b"hye", b"kat", b"ron", b"kir",
+        b"tgk", b"tuk", b"mon", b"mon", b"pus", b"kur", b"kas", b"snd", b"bod", b"nep", b"san",
+        b"mar", b"ben", b"asm", b"guj", b"pan", b"ori", b"mal", b"kan", b"tam", b"tel", b"sin",
+        b"mya", b"khm", b"lao", b"vie", b"ind", b"tgl", b"msa", b"msa", b"amh", b"tir", b"orm",
+        b"som", b"swa", b"kin", b"run", b"nya", b"mlg", b"epo",
+    ];
+    const EXTENDED: &[&[u8; 3]] = &[
+        b"cym", b"eus", b"cat", b"lat", b"que", b"grn", b"aym", b"tat", b"uig", b"dzo", b"jav",
+        b"sun", b"glg", b"afr", b"bre", b"iku", b"gla", b"glv", b"gle", b"ton", b"ell", b"kal",
+        b"aze",
+    ];
+    match code {
+        128.. => EXTENDED.get(code - 128),
+        _ => LEGACY.get(code),
+    }
+    .map_or(*b"und", |code| **code)
+}
+
 fn decode_language(language: [u8; 3]) -> String {
-    language
+    media_language(language)
         .into_iter()
-        .map(|value| char::from(value.saturating_add(0x60)))
+        .map(char::from)
         .collect()
 }
 
-fn probe_moof<R>(reader: &mut R, parent: &BoxInfo) -> Result<SegmentInfo, ProbeError>
-where
-    R: Read + Seek,
-{
-    Ok(probe_moof_parsed(reader, parent)?.summary)
+// Use one marker until the sample and fragment tables are available.
+fn header_duration(version: u8, duration: u64) -> u64 {
+    crate::boxes::iso14496_12::known_header_duration(version, duration).unwrap_or(u64::MAX)
+}
+
+fn resolve_unknown_durations<'a>(
+    movie: &mut u64,
+    scale: u32,
+    tracks: impl Iterator<Item = &'a mut TrackInfo>,
+    segments: &[SegmentInfo],
+) -> Result<(), ProbeError> {
+    let mut longest = 0;
+    for track in tracks {
+        if track.duration == u64::MAX {
+            track.duration = track.sample_duration_with_fragments(segments)?;
+        }
+        if *movie == u64::MAX && track.timescale != 0 {
+            let ticks = (u128::from(track.duration) * u128::from(scale))
+                .div_ceil(u128::from(track.timescale));
+            longest =
+                longest.max(
+                    u64::try_from(ticks).map_err(|_| ProbeError::NumericOverflow {
+                        field_name: "derived movie duration",
+                    })?,
+                );
+        }
+    }
+    if *movie == u64::MAX {
+        *movie = longest;
+    }
+    Ok(())
+}
+
+fn track_fragment_paths() -> [BoxPath; 3] {
+    [
+        BoxPath::from([TFHD]),
+        BoxPath::from([TFDT]),
+        BoxPath::from([TRUN]),
+    ]
+}
+
+fn probe_moof<R: Read + Seek>(
+    reader: &mut R,
+    parent: &BoxInfo,
+    defaults: &BTreeMap<u32, Trex>,
+) -> Result<Vec<ParsedMoofSegment>, ProbeError> {
+    let trafs = extract_boxes(reader, Some(parent), &[BoxPath::from([TRAF])])?;
+    let mut segments = Vec::with_capacity(trafs.len());
+    for traf in trafs {
+        let boxes = extract_boxes_with_payload(reader, Some(&traf), &track_fragment_paths())?;
+        let fallback = if boxes.iter().any(|b| b.info.box_type() == TFDT) {
+            None
+        } else {
+            crate::fragment_time::fallback(reader, &traf)?
+        };
+        let mut segment = parse_track_fragment(boxes, parent.offset(), defaults)?;
+        if let Some(time) = fallback {
+            segment.summary.base_media_decode_time = time.start;
+            segment.preroll = time.preroll;
+        }
+        segments.push(segment);
+    }
+    Ok(segments)
 }
 
 #[cfg(feature = "async")]
-async fn probe_moof_async<R>(reader: &mut R, parent: BoxInfo) -> Result<SegmentInfo, ProbeError>
-where
-    R: AsyncReadSeek,
-{
-    let boxes = extract_boxes_with_payload_async(
-        reader,
-        Some(&parent),
-        &[
-            BoxPath::from([TRAF, TFHD]),
-            BoxPath::from([TRAF, TFDT]),
-            BoxPath::from([TRAF, TRUN]),
-        ],
-    )
-    .await?;
-    Ok(parse_moof_segment(boxes, parent.offset())?.summary)
+async fn probe_moof_async<R: AsyncReadSeek>(
+    reader: &mut R,
+    parent: BoxInfo,
+    defaults: &BTreeMap<u32, Trex>,
+) -> Result<Vec<ParsedMoofSegment>, ProbeError> {
+    let trafs = extract_boxes_async(reader, Some(&parent), &[BoxPath::from([TRAF])]).await?;
+    let mut segments = Vec::with_capacity(trafs.len());
+    for traf in trafs {
+        let boxes =
+            extract_boxes_with_payload_async(reader, Some(&traf), &track_fragment_paths()).await?;
+        let fallback = if boxes.iter().any(|b| b.info.box_type() == TFDT) {
+            None
+        } else {
+            crate::fragment_time::fallback_async(reader, &traf).await?
+        };
+        let mut segment = parse_track_fragment(boxes, parent.offset(), defaults)?;
+        if let Some(time) = fallback {
+            segment.summary.base_media_decode_time = time.start;
+            segment.preroll = time.preroll;
+        }
+        segments.push(segment);
+    }
+    Ok(segments)
 }
 
-fn probe_moof_parsed<R>(reader: &mut R, parent: &BoxInfo) -> Result<ParsedMoofSegment, ProbeError>
-where
-    R: Read + Seek,
-{
-    let boxes = extract_boxes_with_payload(
-        reader,
-        Some(parent),
-        &[
-            BoxPath::from([TRAF, TFHD]),
-            BoxPath::from([TRAF, TFDT]),
-            BoxPath::from([TRAF, TRUN]),
-        ],
-    )?;
-    parse_moof_segment(boxes, parent.offset())
+fn fragment_description_index(tfhd: &Tfhd, trex: Option<&Trex>) -> u32 {
+    if tfhd.flags() & TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT != 0 {
+        tfhd.sample_description_index
+    } else {
+        trex.map_or(1, |t| t.default_sample_description_index)
+    }
 }
 
-fn parse_moof_segment(
+fn parse_track_fragment(
     boxes: Vec<ExtractedBox>,
     moof_offset: u64,
+    defaults: &BTreeMap<u32, Trex>,
 ) -> Result<ParsedMoofSegment, ProbeError> {
-    let mut tfhd = None;
-    let mut tfdt = None;
-    let mut trun = None;
-    for extracted in boxes {
-        match extracted.info.box_type() {
-            TFHD => tfhd = Some(downcast_clone::<Tfhd>(&extracted)?),
-            TFDT => tfdt = Some(downcast_clone::<Tfdt>(&extracted)?),
-            TRUN => trun = Some(downcast_clone::<Trun>(&extracted)?),
-            _ => {}
-        }
-    }
-
-    let tfhd = tfhd.ok_or(ProbeError::MissingRequiredBox("tfhd"))?;
-    let mut parsed = ParsedMoofSegment {
-        summary: SegmentInfo {
-            track_id: tfhd.track_id,
-            moof_offset,
-            default_sample_duration: tfhd.default_sample_duration,
-            ..SegmentInfo::default()
-        },
-        ..ParsedMoofSegment::default()
+    let header = boxes
+        .iter()
+        .find(|b| b.info.box_type() == TFHD)
+        .ok_or(ProbeError::MissingRequiredBox("tfhd"))?;
+    let tfhd = downcast_clone::<Tfhd>(header)?;
+    let trex = defaults.get(&tfhd.track_id);
+    let default_sample_duration = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_DURATION_PRESENT != 0 {
+        tfhd.default_sample_duration
+    } else {
+        trex.map_or(0, |t| t.default_sample_duration)
     };
-
-    if let Some(tfdt) = tfdt.as_ref() {
-        parsed.summary.base_media_decode_time = tfdt.base_media_decode_time();
-    }
-
-    if let Some(trun) = trun.as_ref() {
-        parsed.summary.sample_count = trun.sample_count;
-
-        if trun.flags() & crate::boxes::iso14496_12::TRUN_SAMPLE_DURATION_PRESENT != 0 {
-            parsed.sample_durations = trun
-                .entries
-                .iter()
-                .map(|entry| entry.sample_duration)
-                .collect();
-            parsed.summary.duration = trun
-                .entries
-                .iter()
-                .map(|entry| entry.sample_duration)
-                .sum::<u32>();
-            parsed.zero_duration_sample_count = parsed
-                .sample_durations
-                .iter()
-                .filter(|sample_duration| **sample_duration == 0)
-                .count()
-                .try_into()
-                .map_err(|_| ProbeError::NumericOverflow {
-                    field_name: "segment zero-duration sample count",
-                })?;
-        } else {
-            parsed.sample_durations =
-                vec![tfhd.default_sample_duration; parsed.summary.sample_count as usize];
-            parsed.summary.duration = tfhd
-                .default_sample_duration
-                .saturating_mul(parsed.summary.sample_count);
-            if tfhd.default_sample_duration == 0 {
-                parsed.zero_duration_sample_count = parsed.summary.sample_count;
+    let default_size = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_SIZE_PRESENT != 0 {
+        tfhd.default_sample_size
+    } else {
+        trex.map_or(0, |t| t.default_sample_size)
+    };
+    let mut parsed = ParsedMoofSegment {
+        description_index: fragment_description_index(&tfhd, trex),
+        ..Default::default()
+    };
+    let summary = &mut parsed.summary;
+    summary.moof_offset = moof_offset;
+    summary.track_id = tfhd.track_id;
+    summary.default_sample_duration = default_sample_duration;
+    let mut earliest = None::<i128>;
+    for extracted in boxes {
+        if extracted.info.box_type() == TFDT {
+            summary.base_media_decode_time =
+                downcast_clone::<Tfdt>(&extracted)?.base_media_decode_time();
+            continue;
+        }
+        if extracted.info.box_type() != TRUN {
+            continue;
+        }
+        let run = extracted
+            .payload
+            .as_ref()
+            .as_any()
+            .downcast_ref::<Trun>()
+            .ok_or(ProbeError::UnexpectedPayloadType { box_type: TRUN })?;
+        // A checked u32 total bounds the sum of any u32 sample sizes or durations to u64.
+        summary.sample_count = summary.sample_count.checked_add(run.sample_count).ok_or(
+            ProbeError::NumericOverflow {
+                field_name: "segment sample count",
+            },
+        )?;
+        // A run with no per-sample fields has a count but no decoded entries.
+        if run.entries.is_empty() && run.sample_count != 0 {
+            let start = i128::from(summary.duration);
+            earliest = Some(earliest.map_or(start, |prev| prev.min(start)));
+            summary.duration += u64::from(default_sample_duration) * u64::from(run.sample_count);
+            summary.size += u64::from(default_size) * u64::from(run.sample_count);
+            if default_sample_duration == 0 {
+                parsed.zero_duration_sample_count += run.sample_count;
+            } else if parsed.sample_durations.last() != Some(&default_sample_duration) {
+                parsed.sample_durations.push(default_sample_duration);
+            }
+            continue;
+        }
+        let has_duration = run.flags() & TRUN_SAMPLE_DURATION_PRESENT != 0;
+        let has_size = run.flags() & TRUN_SAMPLE_SIZE_PRESENT != 0;
+        for (index, entry) in run.entries.iter().enumerate() {
+            let offset = i128::from(summary.duration)
+                + i128::from(run.sample_composition_time_offset(index));
+            earliest = Some(earliest.map_or(offset, |prev| prev.min(offset)));
+            let duration = if has_duration {
+                entry.sample_duration
+            } else {
+                default_sample_duration
+            };
+            summary.duration += u64::from(duration);
+            summary.size += u64::from(if has_size {
+                entry.sample_size
+            } else {
+                default_size
+            });
+            if duration == 0 {
+                parsed.zero_duration_sample_count += 1;
+            } else if parsed.sample_durations.last() != Some(&duration) {
+                parsed.sample_durations.push(duration);
             }
         }
-
-        if trun.flags() & crate::boxes::iso14496_12::TRUN_SAMPLE_SIZE_PRESENT != 0 {
-            parsed.summary.size = trun
-                .entries
-                .iter()
-                .map(|entry| entry.sample_size)
-                .sum::<u32>();
-        } else {
-            parsed.summary.size = tfhd
-                .default_sample_size
-                .saturating_mul(parsed.summary.sample_count);
-        }
-
-        let mut duration = 0_u32;
-        let mut min_offset = None;
-        for (index, entry) in trun.entries.iter().enumerate() {
-            let offset = i64::from(duration) + trun.sample_composition_time_offset(index);
-            min_offset = Some(min_offset.map_or(offset, |current: i64| current.min(offset)));
-            duration = duration.saturating_add(
-                if trun.flags() & crate::boxes::iso14496_12::TRUN_SAMPLE_DURATION_PRESENT != 0 {
-                    entry.sample_duration
-                } else {
-                    tfhd.default_sample_duration
-                },
-            );
-        }
-        if let Some(offset) = min_offset {
-            parsed.summary.composition_time_offset =
-                offset.try_into().map_err(|_| ProbeError::NumericOverflow {
-                    field_name: "segment composition time offset",
-                })?;
-        }
     }
-
+    summary.composition_time_offset =
+        i64::try_from(earliest.unwrap_or_default()).map_err(|_| ProbeError::NumericOverflow {
+            field_name: "segment composition time offset",
+        })?;
     Ok(parsed)
 }
 

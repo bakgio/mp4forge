@@ -1,28 +1,19 @@
 //! Box-edit command support.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use crate::FourCc;
-use crate::boxes::iso14496_12::{Ftyp, Tfdt};
-use crate::boxes::metadata::Keys;
-use crate::boxes::{BoxLookupContext, BoxRegistry, default_registry};
-use crate::codec::{
-    CodecError, DynCodecBox, ImmutableBox, marshal_dyn, unmarshal, unmarshal_any_with_context,
-};
+use crate::boxes::iso14496_12::Tfdt;
+use crate::codec::{CodecError, ImmutableBox};
 use crate::extract::{ExtractError, extract_boxes_as};
-use crate::header::{BoxInfo, HeaderError, SMALL_HEADER_SIZE};
-use crate::rewrite::{RewriteError, rewrite_boxes_as};
-use crate::walk::{BoxPath, WalkError};
-use crate::writer::{Writer, WriterError};
-
-const FTYP: FourCc = FourCc::from_bytes(*b"ftyp");
-const KEYS: FourCc = FourCc::from_bytes(*b"keys");
-const MDAT: FourCc = FourCc::from_bytes(*b"mdat");
-const QT_BRAND: FourCc = FourCc::from_bytes(*b"qt  ");
+use crate::header::{BoxInfo, HeaderError};
+use crate::sidx::relocation::{self, Edit};
+use crate::walk::{BoxPath, WalkControl, WalkError, walk_structure};
+use crate::writer::WriterError;
 
 /// Mutation controls for the edit command.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -87,30 +78,29 @@ where
     if options.is_noop() {
         let mut writer = writer;
         io::copy(reader, &mut writer)?;
+        writer.flush()?;
         return Ok(());
     }
 
-    let registry = default_registry();
-    let mut writer = Writer::new(writer);
-    rewrite_sequence(
-        reader,
-        &mut writer,
-        &registry,
-        options,
-        RewriteFrame::root(),
-    )?;
-    Ok(())
+    edit_selected(reader, writer, options, &[])
 }
 
 fn run_inner(args: &[String]) -> Result<(), EditCliError> {
     let parsed = parse_args(args)?;
     let mut input = File::open(parsed.input_path)?;
-    let output = File::create(parsed.output_path)?;
+    let (pending, mut output) = crate::pending_output::PendingOutput::create(
+        parsed.output_path.as_ref(),
+        &[parsed.input_path.as_ref()],
+    )?;
     if parsed.paths.is_empty() {
-        return edit_reader(&mut input, output, &parsed.options).map_err(EditCliError::Edit);
+        edit_reader(&mut input, &mut output, &parsed.options).map_err(EditCliError::Edit)?;
+    } else {
+        edit_reader_scoped_paths(&mut input, &mut output, &parsed.options, &parsed.paths)?;
     }
-
-    edit_reader_scoped_paths(&mut input, output, &parsed.options, &parsed.paths)
+    output.flush()?;
+    drop(output);
+    pending.finish()?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -228,30 +218,7 @@ where
         }));
     }
 
-    reader.seek(SeekFrom::Start(0))?;
-    let mut scoped_output = Cursor::new(Vec::new());
-    rewrite_boxes_as::<_, _, Tfdt, _>(reader, &mut scoped_output, paths, |tfdt| {
-        if tfdt.version() == 0 {
-            tfdt.base_media_decode_time_v0 = base_media_decode_time as u32;
-        } else {
-            tfdt.base_media_decode_time_v1 = base_media_decode_time;
-        }
-    })
-    .map_err(map_scoped_rewrite_error)?;
-
-    let scoped_bytes = scoped_output.into_inner();
-    let follow_up_options = EditOptions {
-        base_media_decode_time: None,
-        drop_boxes: options.drop_boxes.clone(),
-    };
-    if follow_up_options.is_noop() {
-        let mut writer = writer;
-        writer.write_all(&scoped_bytes)?;
-        return Ok(());
-    }
-
-    let mut scoped_reader = Cursor::new(scoped_bytes);
-    edit_reader(&mut scoped_reader, writer, &follow_up_options).map_err(EditCliError::Edit)
+    edit_selected(reader, writer, options, paths).map_err(EditCliError::Edit)
 }
 
 fn map_scoped_extract_error(error: ExtractError) -> EditCliError {
@@ -272,39 +239,6 @@ fn map_scoped_extract_error(error: ExtractError) -> EditCliError {
         } => EditCliError::InvalidArgument(format!(
             "path-based -base_media_decode_time rewrites require tfdt boxes: matched {path} (type={box_type}, offset={offset})"
         )),
-    }
-}
-
-fn map_scoped_rewrite_error(error: RewriteError) -> EditCliError {
-    match error {
-        RewriteError::Io(error) => EditCliError::Edit(EditError::Io(error)),
-        RewriteError::Header(error) => EditCliError::Edit(EditError::Header(error)),
-        RewriteError::Codec(error) => EditCliError::Edit(EditError::Codec(error)),
-        RewriteError::Writer(error) => EditCliError::Edit(EditError::Writer(error)),
-        RewriteError::EmptyPath => {
-            EditCliError::InvalidArgument("box path must not be empty".to_string())
-        }
-        RewriteError::PayloadDecode { source, .. } | RewriteError::PayloadEncode { source, .. } => {
-            EditCliError::Edit(EditError::Codec(source))
-        }
-        RewriteError::UnexpectedPayloadType {
-            path,
-            box_type,
-            offset,
-            ..
-        } => EditCliError::InvalidArgument(format!(
-            "path-based -base_media_decode_time rewrites require tfdt boxes: matched {path} (type={box_type}, offset={offset})"
-        )),
-        RewriteError::TooLargeBoxSize {
-            box_type,
-            size,
-            available_size,
-        } => EditCliError::Edit(EditError::TooLargeBoxSize {
-            box_type,
-            size,
-            available_size,
-        }),
-        RewriteError::UnexpectedEof => EditCliError::Edit(EditError::UnexpectedEof),
     }
 }
 
@@ -358,252 +292,166 @@ impl From<io::Error> for EditCliError {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RewriteFrame {
-    remaining_size: u64,
-    is_root: bool,
-    depth: usize,
-    sibling_context: BoxLookupContext,
-}
-
-impl RewriteFrame {
-    const fn root() -> Self {
-        Self {
-            remaining_size: 0,
-            is_root: true,
-            depth: 0,
-            sibling_context: BoxLookupContext::new(),
-        }
-    }
-
-    const fn child(remaining_size: u64, depth: usize, sibling_context: BoxLookupContext) -> Self {
-        Self {
-            remaining_size,
-            is_root: false,
-            depth,
-            sibling_context,
-        }
-    }
-}
-
-fn rewrite_sequence<R, W>(
+// Only change the selected fields, sizes and affected offsets. Re-encoding
+// unrelated descriptors can shorten their length prefixes and move later media.
+fn edit_selected<R: Read + Seek, W: Write>(
     reader: &mut R,
-    writer: &mut Writer<W>,
-    registry: &BoxRegistry,
+    mut writer: W,
     options: &EditOptions,
-    mut frame: RewriteFrame,
-) -> Result<(), EditError>
-where
-    R: Read + Seek,
-    W: Write + Seek,
-{
-    loop {
-        if !frame.is_root && frame.remaining_size < SMALL_HEADER_SIZE {
-            break;
-        }
+    paths: &[BoxPath],
+) -> Result<(), EditError> {
+    let end = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut edits = Vec::new();
+    let mut removed = Vec::new();
+    let mut parents = Vec::<BoxInfo>::new();
+    let mut reduced = BTreeMap::<u64, (BoxInfo, u64)>::new();
+    let mut offsets = Vec::new();
+    let mut footers = Vec::new();
+    let mut times = Vec::new();
 
-        let start = reader.stream_position()?;
-        let mut info = match BoxInfo::read(reader) {
-            Ok(info) => info,
-            Err(HeaderError::Io(error))
-                if frame.is_root && clean_root_eof(reader, start, &error)? =>
-            {
-                return Ok(());
+    walk_structure(reader, |handle| {
+        let info = *handle.info();
+        let kind = info.box_type();
+        let path = handle.path();
+        parents.truncate(path.len() - 1);
+        if options.drop_boxes.contains(&kind) {
+            for ancestor in &parents {
+                reduced.entry(ancestor.offset()).or_insert((*ancestor, 0)).1 += info.size();
             }
-            Err(error) => return Err(error.into()),
-        };
+            removed.push(info);
+            return Ok(WalkControl::Continue);
+        }
+        if !options.drop_boxes.is_empty() {
+            match kind.as_bytes() {
+                b"moof" | b"moov" | b"tfhd" | b"trun" | b"trex" | b"tfra" | b"stco" | b"co64"
+                | b"saio" | b"sidx" => offsets.push(info),
+                b"mfro" => {
+                    if let Some(parent) = parents.last() {
+                        footers.push((parent.offset(), info));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let selected = kind.as_bytes() == b"tfdt"
+            && options.base_media_decode_time.is_some()
+            && (paths.is_empty()
+                || paths
+                    .iter()
+                    .any(|pattern| path.compare_with(pattern).exact_match));
+        // Leave opaque payloads untouched. Offset tables are decoded in the relocation pass only.
+        if !handle.is_supported_type()
+            || matches!(
+                kind.as_bytes(),
+                b"mdat"
+                    | b"free"
+                    | b"skip"
+                    | b"senc"
+                    | b"uuid"
+                    | b"stco"
+                    | b"co64"
+                    | b"saio"
+                    | b"tfra"
+                    | b"trun"
+                    | b"tfhd"
+                    | b"trex"
+                    | b"sidx"
+                    | b"stsz"
+                    | b"stts"
+                    | b"stsc"
+                    | b"stss"
+                    | b"ctts"
+            )
+        {
+            return Ok(WalkControl::Continue);
+        }
+        if !selected
+            && options.drop_boxes.is_empty()
+            && !paths.is_empty()
+            && !paths
+                .iter()
+                .any(|pattern| path.compare_with(pattern).forward_match)
+        {
+            return Ok(WalkControl::Continue);
+        }
+        match handle.read_payload() {
+            Ok((payload, _)) => {
+                if selected {
+                    times.push((info, payload.version()));
+                    return Ok(WalkControl::Continue);
+                }
+                parents.push(info);
+                Ok(WalkControl::Descend)
+            }
+            Err(WalkError::Codec(CodecError::UnsupportedVersion { .. })) => {
+                Ok(WalkControl::Continue)
+            }
+            Err(error) => Err(error),
+        }
+    })
+    .map_err(map_walk_error)?;
 
-        if !frame.is_root && info.size() > frame.remaining_size {
-            return Err(EditError::TooLargeBoxSize {
-                box_type: info.box_type(),
-                size: info.size(),
-                available_size: frame.remaining_size,
+    if let Some(time) = options.base_media_decode_time {
+        for (info, version) in times {
+            let bytes = if version == 0 {
+                u32::try_from(time)
+                    .map_err(|_| EditError::NumericOverflow {
+                        field_name: "base media decode time",
+                    })?
+                    .to_be_bytes()
+                    .to_vec()
+            } else {
+                time.to_be_bytes().to_vec()
+            };
+            let offset = info.offset() + info.header_size() + 4;
+            edits.push(Edit {
+                offset,
+                end: offset + bytes.len() as u64,
+                bytes,
             });
         }
-        if !frame.is_root {
-            frame.remaining_size -= info.size();
-        }
-
-        info.set_lookup_context(frame.sibling_context);
-        inspect_context_carriers(reader, &mut info, frame.depth)?;
-        process_box(reader, writer, registry, options, &info, frame.depth)?;
-
-        if info.lookup_context().is_quicktime_compatible() {
-            frame.sibling_context = frame.sibling_context.with_quicktime_compatible(true);
-        }
-        if info.box_type() == KEYS {
-            frame.sibling_context = frame
-                .sibling_context
-                .with_metadata_keys_entry_count(info.lookup_context().metadata_keys_entry_count());
-        }
     }
-
-    if !frame.is_root
-        && frame.remaining_size != 0
-        && !frame.sibling_context.is_quicktime_compatible()
-    {
-        return Err(EditError::UnexpectedEof);
-    }
-
-    Ok(())
-}
-
-fn process_box<R, W>(
-    reader: &mut R,
-    writer: &mut Writer<W>,
-    registry: &BoxRegistry,
-    options: &EditOptions,
-    info: &BoxInfo,
-    depth: usize,
-) -> Result<(), EditError>
-where
-    R: Read + Seek,
-    W: Write + Seek,
-{
-    if options.drop_boxes.contains(&info.box_type()) {
-        info.seek_to_end(reader)?;
-        return Ok(());
-    }
-
-    if !registry.is_registered_with_context(info.box_type(), info.lookup_context())
-        || info.box_type() == MDAT
-    {
-        copy_raw_box(reader, writer, info)?;
-        return Ok(());
-    }
-
-    info.seek_to_payload(reader)?;
-    let payload_size = info.payload_size()?;
-    let decode_result = unmarshal_any_with_context(
-        reader,
-        payload_size,
-        info.box_type(),
-        registry,
-        info.lookup_context(),
-        None,
-    );
-
-    let (mut payload, payload_read) = match decode_result {
-        Ok(value) => value,
-        Err(CodecError::UnsupportedVersion { .. }) => {
-            copy_raw_box(reader, writer, info)?;
-            return Ok(());
+    if !removed.is_empty() {
+        edits
+            .extend(relocation::for_removals(reader, offsets, &removed).map_err(io::Error::other)?);
+        for info in removed {
+            edits.push(Edit {
+                offset: info.offset(),
+                end: info.offset() + info.size(),
+                bytes: Vec::new(),
+            });
         }
-        Err(error) => return Err(error.into()),
-    };
-
-    mutate_payload(payload.as_mut(), options)?;
-
-    let placeholder = BoxInfo::new(info.box_type(), info.header_size())
-        .with_header_size(info.header_size())
-        .with_lookup_context(info.lookup_context())
-        .with_extend_to_eof(info.extend_to_eof());
-    writer.start_box(placeholder)?;
-    marshal_dyn(&mut *writer, payload.as_ref(), None)?;
-
-    let children_offset = info.offset() + info.header_size() + payload_read;
-    let children_size = info
-        .offset()
-        .saturating_add(info.size())
-        .saturating_sub(children_offset);
-    reader.seek(SeekFrom::Start(children_offset))?;
-    rewrite_sequence(
-        reader,
-        writer,
-        registry,
-        options,
-        RewriteFrame::child(
-            children_size,
-            depth + 1,
-            info.lookup_context().enter(info.box_type()),
-        ),
-    )?;
-    info.seek_to_end(reader)?;
-    writer.end_box()?;
-    Ok(())
-}
-
-fn mutate_payload(payload: &mut dyn DynCodecBox, options: &EditOptions) -> Result<(), EditError> {
-    if let Some(base_media_decode_time) = options.base_media_decode_time
-        && let Some(tfdt) = payload.as_any_mut().downcast_mut::<Tfdt>()
-    {
-        if tfdt.version() == 0 {
-            tfdt.base_media_decode_time_v0 =
-                u32::try_from(base_media_decode_time).map_err(|_| EditError::NumericOverflow {
-                    field_name: "base media decode time",
+        for (&offset, (info, reduction)) in &reduced {
+            let bytes = BoxInfo::new(info.box_type(), info.size() - reduction)
+                .with_header_size(info.header_size())
+                .with_extend_to_eof(info.extend_to_eof())
+                .encode();
+            edits.push(Edit {
+                offset,
+                end: offset + info.header_size(),
+                bytes,
+            });
+        }
+        for (parent, footer) in footers {
+            if let Some((info, reduction)) = reduced.get(&parent) {
+                let size = u32::try_from(info.size() - reduction).map_err(|_| {
+                    EditError::NumericOverflow {
+                        field_name: "mfra size",
+                    }
                 })?;
-        } else {
-            tfdt.base_media_decode_time_v1 = base_media_decode_time;
+                let offset = footer.offset() + footer.header_size() + 4;
+                edits.push(Edit {
+                    offset,
+                    end: offset + 4,
+                    bytes: size.to_be_bytes().to_vec(),
+                });
+            }
         }
     }
-
+    relocation::apply(reader, &mut writer, edits, end).map_err(io::Error::other)?;
+    writer.flush()?;
     Ok(())
-}
-
-fn copy_raw_box<R, W>(
-    reader: &mut R,
-    writer: &mut Writer<W>,
-    info: &BoxInfo,
-) -> Result<(), EditError>
-where
-    R: Read + Seek,
-    W: Write + Seek,
-{
-    writer.write_all(&info.encode())?;
-    info.seek_to_payload(reader)?;
-    let mut limited = reader.take(info.payload_size()?);
-    io::copy(&mut limited, writer)?;
-    Ok(())
-}
-
-fn inspect_context_carriers<R>(
-    reader: &mut R,
-    info: &mut BoxInfo,
-    depth: usize,
-) -> Result<(), EditError>
-where
-    R: Read + Seek,
-{
-    if depth == 0 && info.box_type() == FTYP {
-        let ftyp = decode_box::<_, Ftyp>(reader, info)?;
-        if ftyp.has_compatible_brand(QT_BRAND) {
-            info.set_lookup_context(info.lookup_context().with_quicktime_compatible(true));
-        }
-    }
-
-    if info.box_type() == KEYS {
-        let keys = decode_box::<_, Keys>(reader, info)?;
-        info.set_lookup_context(
-            info.lookup_context()
-                .with_metadata_keys_entry_count(keys.entry_count as usize),
-        );
-    }
-
-    Ok(())
-}
-
-fn decode_box<R, B>(reader: &mut R, info: &BoxInfo) -> Result<B, EditError>
-where
-    R: Read + Seek,
-    B: Default + crate::codec::CodecBox,
-{
-    info.seek_to_payload(reader)?;
-    let mut decoded = B::default();
-    unmarshal(reader, info.payload_size()?, &mut decoded, None)?;
-    info.seek_to_payload(reader)?;
-    Ok(decoded)
-}
-
-fn clean_root_eof<R>(reader: &mut R, start: u64, error: &io::Error) -> Result<bool, io::Error>
-where
-    R: Seek,
-{
-    if error.kind() != io::ErrorKind::UnexpectedEof {
-        return Ok(false);
-    }
-
-    let end = reader.seek(SeekFrom::End(0))?;
-    Ok(start == end)
 }
 
 /// Errors raised while parsing edit arguments or rewriting files.

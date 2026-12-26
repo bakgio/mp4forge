@@ -334,7 +334,7 @@ fn encode_uuid_fragment_absolute_timing(
     Ok(payload)
 }
 
-fn decode_uuid_fragment_absolute_timing(
+pub(crate) fn decode_uuid_fragment_absolute_timing(
     field_name: &'static str,
     payload: &[u8],
 ) -> Result<UuidFragmentAbsoluteTiming, FieldValueError> {
@@ -1881,8 +1881,8 @@ fn render_hevc_nalu_arrays(arrays: &[HEVCNaluArray]) -> String {
     }))
 }
 
-fn avc_profile_supports_extensions(profile: u8) -> bool {
-    matches!(profile, 100 | 110 | 122 | 144)
+pub(crate) const fn avc_profile_supports_extensions(profile: u8) -> bool {
+    matches!(profile, 100 | 110 | 122 | 144 | 244)
 }
 
 fn require_count(
@@ -2855,6 +2855,11 @@ impl Default for Ftyp {
 }
 
 impl Ftyp {
+    /// Returns whether the brand is the major brand or a listed compatible brand.
+    pub fn has_brand(&self, brand: FourCc) -> bool {
+        self.major_brand == brand || self.compatible_brands.contains(&brand)
+    }
+
     /// Adds `brand` if it is not already listed as compatible.
     pub fn add_compatible_brand(&mut self, brand: FourCc) {
         if !self.has_compatible_brand(brand) {
@@ -2962,6 +2967,13 @@ pub struct Styp {
     pub compatible_brands: Vec<FourCc>,
 }
 
+impl Styp {
+    /// Returns whether the brand is the major brand or a listed compatible brand.
+    pub fn has_brand(&self, brand: FourCc) -> bool {
+        self.major_brand == brand || self.compatible_brands.contains(&brand)
+    }
+}
+
 impl Default for Styp {
     fn default() -> Self {
         Self {
@@ -3053,8 +3065,51 @@ impl CodecBox for Styp {
 }
 
 empty_hooks!(
-    Dref, Url, Urn, Mfhd, Mfro, Prft, Mehd, Mdhd, Tfdt, Tfhd, Trep, Trex, Vmhd, Stsd, Cslg
+    Srat, Dref, Url, Urn, Mfhd, Mfro, Prft, Mehd, Mdhd, Tfdt, Tfhd, Trep, Trex, Vmhd, Stsd, Cslg
 );
+
+/// Sampling rate box for audio rates outside the 16.16 sample-entry field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Srat {
+    full_box: FullBoxState,
+    pub sampling_rate: u32,
+}
+
+impl_full_box!(Srat, *b"srat");
+
+impl FieldValueRead for Srat {
+    fn field_value(&self, field_name: &'static str) -> Result<FieldValue, FieldValueError> {
+        match field_name {
+            "SamplingRate" => Ok(FieldValue::Unsigned(u64::from(self.sampling_rate))),
+            _ => Err(missing_field(field_name)),
+        }
+    }
+}
+
+impl FieldValueWrite for Srat {
+    fn set_field_value(
+        &mut self,
+        field_name: &'static str,
+        value: FieldValue,
+    ) -> Result<(), FieldValueError> {
+        match (field_name, value) {
+            ("SamplingRate", FieldValue::Unsigned(value)) => {
+                self.sampling_rate = u32_from_unsigned(field_name, value)?;
+                Ok(())
+            }
+            (field_name, value) => Err(unexpected_field(field_name, value)),
+        }
+    }
+}
+
+impl CodecBox for Srat {
+    const FIELD_TABLE: FieldTable = FieldTable::new(&[
+        codec_field!("Version", 0, with_bit_width(8), as_version_field()),
+        codec_field!("Flags", 1, with_bit_width(24), as_flags_field()),
+        codec_field!("SamplingRate", 2, with_bit_width(32)),
+    ]);
+    const SUPPORTED_VERSIONS: &'static [u8] = &[0];
+}
 
 /// Data reference box that counts child data-entry boxes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3497,6 +3552,17 @@ pub struct Mdhd {
 }
 
 impl_full_box!(Mdhd, *b"mdhd");
+
+// Both movie and media headers encode an unknown duration as all ones.
+// Keep the original value in the decoded boxes for lossless round trips.
+pub(crate) fn known_header_duration(version: u8, ticks: u64) -> Option<u64> {
+    let unknown = if version == 0 {
+        u64::from(u32::MAX)
+    } else {
+        u64::MAX
+    };
+    (ticks != unknown).then_some(ticks)
+}
 
 impl Mdhd {
     /// Returns the active media creation time for the current box version.
@@ -9091,6 +9157,16 @@ fn format_ssix_subsegments(subsegments: &[SsixSubsegment]) -> String {
     }))
 }
 
+fn check_ssix_range_count(field_name: &'static str, count: u32) -> Result<(), FieldValueError> {
+    if count < 2 {
+        return Err(invalid_value(
+            field_name,
+            "a subsegment requires at least two ranges",
+        ));
+    }
+    Ok(())
+}
+
 fn encode_ssix_subsegments(
     field_name: &'static str,
     subsegments: &[SsixSubsegment],
@@ -9098,6 +9174,7 @@ fn encode_ssix_subsegments(
     let mut bytes = Vec::new();
     for subsegment in subsegments {
         require_count(field_name, subsegment.range_count, subsegment.ranges.len())?;
+        check_ssix_range_count(field_name, subsegment.range_count)?;
         bytes.extend_from_slice(&subsegment.range_count.to_be_bytes());
         for range in &subsegment.ranges {
             if range.range_size > 0x00ff_ffff {
@@ -9129,15 +9206,15 @@ fn parse_ssix_subsegments(
         }
 
         let range_count = read_u32(bytes, offset);
+        check_ssix_range_count(field_name, range_count)?;
         offset += 4;
+        if range_count as usize > (bytes.len() - offset) / 4 {
+            return Err(invalid_value(field_name, "range payload is truncated"));
+        }
         let mut ranges = Vec::with_capacity(untrusted_prealloc_hint(
             usize::try_from(range_count).unwrap_or(0),
         ));
         for _ in 0..range_count {
-            if bytes.len().saturating_sub(offset) < 4 {
-                return Err(invalid_value(field_name, "range payload is truncated"));
-            }
-
             ranges.push(SsixRange {
                 level: bytes[offset],
                 range_size: read_uint(bytes, offset + 1, 3) as u32,
@@ -12064,9 +12141,9 @@ impl CodecBox for WaveAudioData {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct OpaqueCodecSpecificData {
+pub(crate) struct OpaqueCodecSpecificData {
     box_type: FourCc,
-    data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
 }
 
 impl Default for OpaqueCodecSpecificData {
@@ -13745,6 +13822,7 @@ pub fn register_boxes(registry: &mut BoxRegistry) {
     registry.register::<Mdat>(FourCc::from_bytes(*b"mdat"));
     registry.register::<Mdhd>(FourCc::from_bytes(*b"mdhd"));
     registry.register::<Mdia>(FourCc::from_bytes(*b"mdia"));
+    registry.register::<Srat>(FourCc::from_bytes(*b"srat"));
     registry.register::<Mehd>(FourCc::from_bytes(*b"mehd"));
     registry.register::<Meta>(FourCc::from_bytes(*b"meta"));
     registry.register::<Mfhd>(FourCc::from_bytes(*b"mfhd"));

@@ -27,6 +27,7 @@ use mp4forge::cli::divide;
 use mp4forge::codec::MutableBox;
 use mp4forge::mux::{MuxRequest, MuxTrackSpec, mux_to_path};
 use mp4forge::probe::{TrackCodec, probe, probe_detailed};
+use mp4forge::walk::BoxPath;
 
 use support::{
     encode_raw_box, encode_supported_box, fixture_path, fourcc, read_golden, read_text,
@@ -62,7 +63,7 @@ fn divide_command_writes_playlists_and_segments() {
         master_playlist,
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=704,AVERAGE-BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080,FRAME-RATE=1.000\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -138,7 +139,7 @@ fn divide_command_writes_hls_with_base_url_event_type_and_start_offset() {
         read_text(&output_dir.join("playlist.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=704,AVERAGE-BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080,FRAME-RATE=1.000\n",
             "https://cdn.example.invalid/hls/video/playlist.m3u8\n"
         )
     );
@@ -217,7 +218,7 @@ fn divide_command_writes_manifest_name_overrides() {
         read_text(&output_dir.join("master.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=704,AVERAGE-BANDWIDTH=704,CODECS=\"avc1.64001f\",RESOLUTION=1920x1080,FRAME-RATE=1.000\n",
             "video/media.m3u8\n"
         )
     );
@@ -365,7 +366,8 @@ fn divide_command_saves_and_reloads_dash_session_state() {
     assert!(manifest.contains("<Period start=\"PT2S\">"));
     assert!(manifest.contains("<BaseURL>https://cdn.example.invalid/root/</BaseURL>"));
     assert!(manifest.contains("<BaseURL>https://cdn-backup.example.invalid/root/</BaseURL>"));
-    assert!(manifest.contains("<SegmentList>"));
+    assert!(manifest.contains("<SegmentList timescale=\"1000000\">"));
+    assert!(manifest.contains("<SegmentTimeline>"));
     assert!(manifest.contains("<SegmentURL media=\"video/2.mp4\" />"));
     assert!(manifest.contains("<SegmentURL media=\"video/3.mp4\" />"));
     assert!(second_output_dir.join("video").join("2.mp4").is_file());
@@ -435,7 +437,8 @@ fn divide_command_session_reload_still_allows_manifest_override_with_continuity(
         fs::read_to_string(second_output_dir.join("video").join("playlist.m3u8")).unwrap();
     assert!(manifest.contains("type=\"dynamic\""));
     assert!(manifest.contains("<Period start=\"PT2S\">"));
-    assert!(manifest.contains("<SegmentList>"));
+    assert!(manifest.contains("<SegmentList timescale=\"1000000\">"));
+    assert!(manifest.contains("<SegmentTimeline>"));
     assert!(manifest.contains("<SegmentURL media=\"video/2.mp4\" />"));
     assert!(manifest.contains("<SegmentURL media=\"video/3.mp4\" />"));
     assert!(video_playlist.contains("#EXT-X-MEDIA-SEQUENCE:2"));
@@ -463,7 +466,8 @@ fn divide_command_writes_dash_segment_list_when_requested() {
     assert_eq!(exit_code, 0, "{}", String::from_utf8_lossy(&stderr));
     assert_eq!(String::from_utf8(stderr).unwrap(), "");
     let manifest = fs::read_to_string(output_dir.join("manifest.mpd")).unwrap();
-    assert!(manifest.contains("<SegmentList>"));
+    assert!(manifest.contains("<SegmentList timescale=\"1000000\">"));
+    assert!(manifest.contains("<SegmentTimeline>"));
     assert!(manifest.contains("<Initialization sourceURL=\"video/init.mp4\" />"));
     assert!(manifest.contains("<SegmentURL media=\"video/0.mp4\" />"));
     assert!(!manifest.contains("<SegmentTemplate"));
@@ -489,6 +493,7 @@ fn divide_command_validates_argument_shape() {
             "  -hls-playlist-type <vod|event|live>  HLS playlist style (default: vod)\n",
             "  -hls-start-time-offset <seconds>  Add EXT-X-START with a signed seconds offset\n",
             "  -hls-program-date-time  Add EXT-X-PROGRAM-DATE-TIME to HLS media playlists\n",
+            "  -hls-audio-only-master  Write a root HLS playlist for audio-only inputs\n",
             "  -hls-master-playlist-name <name.m3u8>  Override the root HLS master playlist file name\n",
             "  -hls-media-playlist-name <name.m3u8>  Override per-track HLS media playlist file names\n",
             "  -dash-mode <static|dynamic>  DASH manifest mode (default: static)\n",
@@ -677,8 +682,8 @@ fn divide_command_derives_master_playlist_signaling_from_probe_metadata() {
         read_text(&output_dir.join("playlist.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"6\"\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.4d401f,mp4a.40.5\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"6\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.5\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -712,8 +717,8 @@ fn divide_command_writes_multi_audio_group_outputs() {
         concat!(
             "#EXTM3U\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"2\"\n",
-            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=NO,CHANNELS=\"6\"\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=NO,DEFAULT=NO,CHANNELS=\"6\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
@@ -773,19 +778,19 @@ fn divide_command_prefers_default_language_for_hls_and_dash() {
         read_text(&output_dir.join("playlist.m3u8")),
         concat!(
             "#EXTM3U\n",
-            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=NO,LANGUAGE=\"eng\",CHANNELS=\"2\"\n",
-            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=YES,LANGUAGE=\"fra\",CHANNELS=\"6\"\n",
-            "#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,AUDIO=\"audio\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_2/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-2\",AUTOSELECT=YES,DEFAULT=NO,LANGUAGE=\"en\",CHANNELS=\"2\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio_3/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio-3\",AUTOSELECT=YES,DEFAULT=YES,LANGUAGE=\"fr\",CHANNELS=\"6\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"avc1.4d401f,mp4a.40.2,ac-3\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\n",
             "video/playlist.m3u8\n"
         )
     );
     let manifest = read_text(&output_dir.join("manifest.mpd"));
     assert!(!manifest.contains(concat!(
-        "<AdaptationSet id=\"2\" contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"eng\">\n",
+        "<AdaptationSet id=\"2\" contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"en\">\n",
         "      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"main\" />\n"
     )));
     assert!(manifest.contains(concat!(
-        "<AdaptationSet id=\"3\" contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"fra\">\n",
+        "<AdaptationSet id=\"3\" contentType=\"audio\" mimeType=\"audio/mp4\" lang=\"fr\">\n",
         "      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"main\" />\n"
     )));
 }
@@ -833,6 +838,17 @@ fn divide_command_matches_shared_fragmented_fixture_outputs() {
         read_text(&output_dir.join("playlist.m3u8")),
         read_golden("cli_divide/sample_fragmented/master.m3u8")
     );
+    for (folder, id) in [("video", 1), ("audio", 2)] {
+        let init = fs::read(output_dir.join(folder).join("init.mp4")).unwrap();
+        let defaults =
+            mp4forge::extract::extract_box_as_bytes::<mp4forge::boxes::iso14496_12::Trex>(
+                &init,
+                BoxPath::parse("moov/mvex/trex").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].track_id, id);
+    }
     assert_eq!(
         read_text(&output_dir.join("video").join("playlist.m3u8")),
         read_golden("cli_divide/sample_fragmented/video.m3u8")
@@ -1087,7 +1103,7 @@ fn divide_command_derives_master_playlist_signaling_from_broader_codec_metadata(
         (
             "hevc-opus",
             build_hevc_and_opus_divide_input_file(),
-            "hvc1,Opus",
+            "hvc1.1.6.L93.90,Opus",
             2_u16,
         ),
         (
@@ -1167,7 +1183,7 @@ fn divide_command_derives_master_playlist_signaling_from_broader_codec_metadata(
         assert_eq!(
             read_text(&output_dir.join("playlist.m3u8")),
             format!(
-                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,CHANNELS=\"{channels}\"\n#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"{codecs}\",RESOLUTION=640x360,AUDIO=\"audio\"\nvideo/playlist.m3u8\n"
+                "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/playlist.m3u8\",GROUP-ID=\"audio\",NAME=\"audio\",AUTOSELECT=YES,DEFAULT=YES,CHANNELS=\"{channels}\"\n#EXT-X-STREAM-INF:BANDWIDTH=1392,AVERAGE-BANDWIDTH=1392,CODECS=\"{codecs}\",RESOLUTION=640x360,FRAME-RATE=1.000,AUDIO=\"audio\"\nvideo/playlist.m3u8\n"
             ),
             "case={name}"
         );
@@ -1177,10 +1193,18 @@ fn divide_command_derives_master_playlist_signaling_from_broader_codec_metadata(
 #[test]
 fn divide_command_writes_supported_broader_video_family_outputs() {
     let cases = [
-        ("hevc", build_hevc_divide_input_file(), "hvc1"),
-        ("av1", build_av1_divide_input_file(), "av01"),
-        ("vp8", build_vp8_divide_input_file(), "vp08"),
-        ("vp9", build_vp9_divide_input_file(), "vp09"),
+        ("hevc", build_hevc_divide_input_file(), "hvc1.1.6.L93.90"),
+        ("av1", build_av1_divide_input_file(), "av01.0.13H.10"),
+        (
+            "vp8",
+            build_vp8_divide_input_file(),
+            "vp08.00.10.08.01.01.01.01.00",
+        ),
+        (
+            "vp9",
+            build_vp9_divide_input_file(),
+            "vp09.02.31.10.01.09.16.09.01",
+        ),
         ("dvh1", build_dvh1_divide_input_file(), "dvh1"),
         ("dvhe", build_dvhe_divide_input_file(), "dvhe"),
     ];
@@ -1208,7 +1232,12 @@ fn divide_command_writes_supported_broader_video_family_outputs() {
         assert_eq!(
             read_text(&output_dir.join("playlist.m3u8")),
             format!(
-                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128,CODECS=\"{codec}\",RESOLUTION=640x360\nvideo/playlist.m3u8\n"
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=704,AVERAGE-BANDWIDTH=704,CODECS=\"{codec}\",RESOLUTION=640x360,FRAME-RATE=1.000{}\nvideo/playlist.m3u8\n",
+                match name {
+                    "vp8" => ",VIDEO-RANGE=SDR",
+                    "vp9" => ",VIDEO-RANGE=PQ",
+                    _ => "",
+                }
             ),
             "case={name}"
         );
@@ -1232,7 +1261,7 @@ fn divide_command_writes_supported_broader_video_family_outputs() {
         assert_eq!(init.tracks[0].summary.track_id, 1, "case={name}");
         assert_eq!(
             init.tracks[0].sample_entry_type,
-            Some(fourcc(codec)),
+            Some(fourcc(&codec[..4])),
             "case={name}"
         );
         assert!(init.segments.is_empty(), "case={name}");
@@ -1406,6 +1435,16 @@ fn divide_command_warning_mode_reports_fragmented_decode_gap_and_duration_shift(
     let exit_code = divide::run(&args, &mut stderr);
 
     assert_eq!(exit_code, 0, "{}", String::from_utf8_lossy(&stderr));
+    let dash = read_text(&output_dir.join("manifest.mpd"));
+    assert!(dash.contains("<S t=\"3000000\" d=\"500000\" />"), "{dash}");
+    assert!(dash.contains("mediaPresentationDuration=\"PT3.5S\""));
+    assert!(!dash.contains("frameRate="));
+    let playlist = read_text(&output_dir.join("video/playlist.m3u8"));
+    assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY").count(), 1);
+    let master = read_text(&output_dir.join("playlist.m3u8"));
+    assert!(master.contains("FRAME-RATE=2.000"));
+    let bytes = fs::metadata(output_dir.join("video/1.mp4")).unwrap().len();
+    assert!(master.contains(&format!("AVERAGE-BANDWIDTH={},", (bytes * 32).div_ceil(3))));
     assert_eq!(
         String::from_utf8(stderr).unwrap(),
         concat!(
@@ -2055,6 +2094,9 @@ fn build_hevc_trak(track_id: u32, width: u16, height: u16) -> Vec<u8> {
             &HEVCDecoderConfiguration {
                 configuration_version: 1,
                 general_profile_idc: 1,
+                general_level_idc: 93,
+                general_profile_compatibility: std::array::from_fn(|i| matches!(i, 1 | 2)),
+                general_constraint_indicator: [0x90, 0, 0, 0, 0, 0],
                 length_size_minus_one: 3,
                 ..HEVCDecoderConfiguration::default()
             },
@@ -2737,4 +2779,955 @@ fn assert_segment_matches(expected: &mp4forge::probe::SegmentInfo, path: &Path) 
         expected.composition_time_offset
     );
     assert_eq!(actual.size, expected.size);
+}
+
+#[test]
+fn divide_and_probe_keep_avc3_signaling() {
+    let mut input = build_divide_input_file();
+    let entry = input.windows(4).position(|code| code == b"avc1").unwrap();
+    input[entry..entry + 4].copy_from_slice(b"avc3");
+    let report = divide::validate_divide_reader(&mut std::io::Cursor::new(&input)).unwrap();
+    assert_eq!(report.tracks[0].sample_entry_type, Some(fourcc("avc3")));
+    let probe = mp4forge::cli::probe::build_report(&mut std::io::Cursor::new(&input)).unwrap();
+    assert_eq!(probe.tracks[0].codec, "avc3.64001F");
+    assert_eq!(probe.tracks[0].width, Some(1920));
+}
+
+fn split_traf(track_id: u32, length: u32, offset: Option<i32>, absolute: Option<u64>) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{TFHD_BASE_DATA_OFFSET_PRESENT, TRUN_DATA_OFFSET_PRESENT};
+    let mut header = Tfhd::default();
+    header.track_id = track_id;
+    header.default_sample_duration = 1000;
+    header.default_sample_size = length;
+    header.set_flags(
+        TFHD_DEFAULT_SAMPLE_DURATION_PRESENT
+            | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT
+            | if absolute.is_some() {
+                TFHD_BASE_DATA_OFFSET_PRESENT
+            } else {
+                0
+            },
+    );
+    header.base_data_offset = absolute.unwrap_or_default();
+    let mut run = Trun::default();
+    run.sample_count = 1;
+    if let Some(value) = offset {
+        run.set_flags(TRUN_DATA_OFFSET_PRESENT);
+        run.data_offset = value;
+    }
+    encode_raw_box(
+        fourcc("traf"),
+        &[
+            encode_supported_box(&header, &[]),
+            encode_supported_box(&Tfdt::default(), &[]),
+            encode_supported_box(&run, &[]),
+        ]
+        .concat(),
+    )
+}
+
+#[test]
+fn divide_splits_shared_media_and_rebases_inherited_offsets() {
+    use mp4forge::extract::extract_box_as_bytes;
+    let build = |offset| {
+        encode_raw_box(
+            fourcc("moof"),
+            &[
+                split_traf(1, 3, Some(offset), None),
+                split_traf(2, 5, None, None),
+            ]
+            .concat(),
+        )
+    };
+    let moof = build((build(0).len() + 8) as i32);
+    let input = build_fragmented_input_file(
+        vec![
+            build_video_trak_with_profile(1, 640, 360, 100, 0, 31),
+            build_audio_trak(2, 2, 0x40, &[0x11, 0x90]),
+        ],
+        vec![moof, encode_raw_box(fourcc("mdat"), b"vidsound")],
+    );
+    let output = temp_output_dir("divide-shared");
+    let mut reader = std::io::Cursor::new(input);
+    divide::divide_reader(&mut reader, &output).unwrap();
+    for (id, folder, expected) in [
+        (1, "video", b"vid".as_slice()),
+        (2, "audio", b"sound".as_slice()),
+    ] {
+        let data = fs::read(output.join(folder).join("0.mp4")).unwrap();
+        let headers =
+            extract_box_as_bytes::<Tfhd>(&data, BoxPath::parse("moof/traf/tfhd").unwrap()).unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].track_id, id);
+        let runs =
+            extract_box_as_bytes::<Trun>(&data, BoxPath::parse("moof/traf/trun").unwrap()).unwrap();
+        assert_eq!(&data[runs[0].data_offset as usize..], expected);
+        assert!(read_text(&output.join(folder).join("playlist.m3u8")).contains("0.mp4"));
+    }
+}
+
+#[test]
+fn divide_rebases_absolute_media_and_rejects_stray_payload_before_writing() {
+    let tracks = vec![build_video_trak_with_profile(1, 640, 360, 100, 0, 31)];
+    let build = |base| encode_raw_box(fourcc("moof"), &split_traf(1, 4, Some(0), Some(base)));
+    let init = build_fragmented_input_file(tracks, vec![]);
+    let start = (init.len() + build(0).len() + 8) as u64;
+    let mdat = encode_raw_box(fourcc("mdat"), b"data");
+    let data = [init.clone(), build(start), mdat.clone()].concat();
+    let output = temp_output_dir("divide-absolute");
+    divide::divide_reader(&mut std::io::Cursor::new(data), &output).unwrap();
+    let video = fs::read(output.join("video/0.mp4")).unwrap();
+    let runs = mp4forge::extract::extract_box_as_bytes::<Trun>(
+        &video,
+        BoxPath::parse("moof/traf/trun").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(&video[runs[0].data_offset as usize..], b"data");
+    for invalid in [
+        [init.clone(), mdat.clone(), build(start), mdat.clone()].concat(),
+        [init.clone(), build(start + 1), mdat].concat(),
+        [init, build(start)].concat(),
+    ] {
+        let mut reader = std::io::Cursor::new(invalid);
+        let path = output.join("invalid");
+        assert!(divide::validate_divide_reader(&mut reader).is_err());
+        assert!(divide::divide_reader(&mut reader, &path).is_err());
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn divide_recognizes_contiguous_legacy_offsets_only_when_inheritance_cannot_fit() {
+    let build = |first, second| {
+        encode_raw_box(
+            fourcc("moof"),
+            &[
+                split_traf(1, 3, Some(first), None),
+                split_traf(2, 5, Some(second), None),
+            ]
+            .concat(),
+        )
+    };
+    let start = (build(0, 0).len() + 8) as i32;
+    let input = |offset, media: &[u8]| {
+        build_fragmented_input_file(
+            vec![
+                build_video_trak_with_profile(1, 640, 360, 100, 0, 31),
+                build_audio_trak(2, 2, 0x40, &[0x11, 0x90]),
+            ],
+            vec![build(start, offset), encode_raw_box(fourcc("mdat"), media)],
+        )
+    };
+    let output = temp_output_dir("divide-legacy");
+    let mut reader = std::io::Cursor::new(input(start + 3, b"vidsound"));
+    divide::divide_reader(&mut reader, &output).unwrap();
+    assert!(
+        fs::read(output.join("audio/0.mp4"))
+            .unwrap()
+            .ends_with(b"sound")
+    );
+    for offset in [start + 2, start + 4] {
+        let data = input(offset, b"vidsound!");
+        assert!(divide::validate_divide_reader(&mut std::io::Cursor::new(data)).is_err());
+    }
+    // A valid inherited offset always wins, even when the alternate also fits.
+    let mut media = b"vidwrong".to_vec();
+    media.resize(start as usize + 6, 0);
+    media.extend(b"right");
+    let normal = output.join("normal");
+    let mut reader = std::io::Cursor::new(input(start + 3, &media));
+    divide::divide_reader(&mut reader, &normal).unwrap();
+    assert!(
+        fs::read(normal.join("audio/0.mp4"))
+            .unwrap()
+            .ends_with(b"right")
+    );
+}
+
+#[test]
+fn divide_accounts_for_audio_priming_and_counts_only_the_largest_audio_rendition() {
+    use mp4forge::boxes::iso14496_12::{Elst, ElstEntry};
+    let mut list = Elst::default();
+    list.entry_count = 1;
+    list.entries = vec![ElstEntry {
+        media_time_v0: 250,
+        media_rate_integer: 1,
+        ..Default::default()
+    }];
+    let edit = encode_raw_box(fourcc("edts"), &encode_supported_box(&list, &[]));
+    let trak = build_audio_trak(3, 2, 0x40, &[0x11, 0xb0]);
+    let edited = encode_raw_box(fourcc("trak"), &[&trak[8..], &edit].concat());
+    let data = build_fragmented_input_file(
+        vec![
+            build_video_trak_with_profile(1, 640, 360, 100, 0, 31),
+            build_audio_trak(2, 2, 0x40, &[0x11, 0x90]),
+            edited,
+        ],
+        vec![
+            build_track_segment(1, 0, 1000, 8),
+            build_track_segment(2, 0, 1000, 6),
+            build_track_segment(3, 0, 1000, 7),
+            build_track_segment(3, 1000, 1000, 7),
+        ],
+    );
+    let dir = temp_output_dir("edited-divide");
+    divide::divide_reader(&mut std::io::Cursor::new(data), &dir).unwrap();
+    let durations = read_text(&dir.join("audio_3/playlist.m3u8"));
+    assert!(durations.contains("#EXTINF:0.750000,\n0.mp4\n#EXTINF:1.000000,\n1.mp4"));
+    let video = fs::metadata(dir.join("video/0.mp4")).unwrap().len() * 8;
+    let audio = (fs::metadata(dir.join("audio_3/0.mp4")).unwrap().len() * 8 * 4).div_ceil(3);
+    let master = read_text(&dir.join("playlist.m3u8"));
+    assert!(master.contains(&format!("BANDWIDTH={},", video + audio)));
+    assert!(master.contains("CHANNELS=\"6\""));
+    let dash = read_text(&dir.join("manifest.mpd"));
+    assert!(dash.contains("<S d=\"750000\" />"));
+    assert!(dash.contains(&format!("bandwidth=\"{audio}\"")));
+}
+
+#[test]
+fn mux_imports_the_selected_run_from_a_shared_legacy_fragment() {
+    use mp4forge::mux::MuxMp4TrackSelector;
+    let build = |first| {
+        encode_raw_box(
+            fourcc("moof"),
+            &[
+                split_traf(1, 3, Some(first), None),
+                split_traf(2, 5, Some(first + 3), None),
+            ]
+            .concat(),
+        )
+    };
+    let start = (build(0).len() + 8) as i32;
+    let mut init = fs::read(fixture_path("sample_fragmented.mp4")).unwrap();
+    init.truncate(init.windows(4).position(|w| w == b"moof").unwrap() - 4);
+    let mut padded = b"vidwrong".to_vec();
+    padded.resize(start as usize + 6, 0);
+    padded.extend(b"right");
+    for (media, expected) in [(b"vidsound".as_slice(), b"sound"), (&padded, b"right")] {
+        let input = write_temp_file(
+            "mux-shared",
+            &[
+                init.clone(),
+                build(start),
+                encode_raw_box(fourcc("mdat"), media),
+            ]
+            .concat(),
+        );
+        let request = MuxRequest::new(vec![MuxTrackSpec::mp4(
+            &input,
+            MuxMp4TrackSelector::Audio { occurrence: 1 },
+        )]);
+        let output = write_temp_file("mux-flat", &[]);
+        let verify = || {
+            let payloads = mp4forge::extract::extract_box_payload_bytes(
+                &mut fs::File::open(&output).unwrap(),
+                None,
+                BoxPath::parse("mdat").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(payloads, [expected.to_vec()]);
+        };
+        mux_to_path(&request, &output).unwrap();
+        verify();
+        #[cfg(feature = "async")]
+        {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(mp4forge::mux::mux_to_path_async(&request, &output))
+                .unwrap();
+            verify();
+        }
+    }
+}
+
+#[test]
+fn edited_video_counts_only_visible_parts_of_reordered_frames() {
+    use mp4forge::boxes::iso14496_12::{
+        Elst, ElstEntry, TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT,
+    };
+    let mut list = Elst::default();
+    list.entry_count = 1;
+    list.entries = vec![ElstEntry {
+        media_time_v0: 375,
+        media_rate_integer: 1,
+        ..Default::default()
+    }];
+    let edit = encode_raw_box(fourcc("edts"), &encode_supported_box(&list, &[]));
+    let trak = build_video_trak_with_profile(1, 640, 360, 100, 0, 31);
+    let edited = encode_raw_box(fourcc("trak"), &[&trak[8..], &edit].concat());
+    let mut header = Tfhd::default();
+    header.track_id = 1;
+    header.default_sample_duration = 250;
+    header.default_sample_size = 1;
+    header.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT);
+    let mut parts = encode_supported_box(&header, &[]);
+    // Presentation times 0, 750, 250, 500. The first is hidden and the third is clipped.
+    for offsets in [[0, 500], [-250, -250]] {
+        let mut run = Trun::default();
+        run.set_version(1);
+        run.set_flags(TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT);
+        run.sample_count = 2;
+        run.entries = offsets
+            .map(|offset| TrunEntry {
+                sample_composition_time_offset_v1: offset,
+                ..Default::default()
+            })
+            .to_vec();
+        parts.extend(encode_supported_box(&run, &[]));
+    }
+    let moof = encode_raw_box(fourcc("moof"), &encode_raw_box(fourcc("traf"), &parts));
+    let segment = [moof, encode_raw_box(fourcc("mdat"), b"abcd")].concat();
+    let data = build_fragmented_input_file(vec![edited], vec![segment.clone(), segment.clone()]);
+    let dir = temp_output_dir("edited-video");
+    divide::divide_reader(&mut std::io::Cursor::new(data), &dir).unwrap();
+    let durations = read_text(&dir.join("video/playlist.m3u8"));
+    assert!(durations.contains("#EXTINF:0.625000,\n0.mp4\n#EXTINF:1.000000,\n1.mp4"));
+    assert!(read_text(&dir.join("manifest.mpd")).contains("<S d=\"625000\" />"));
+    assert_eq!(fs::read(dir.join("video/0.mp4")).unwrap(), segment);
+}
+
+#[test]
+fn iamf_manifest_codec_uses_sequence_profiles_and_nested_codec() {
+    use mp4forge::boxes::iamf::Iacb;
+    let mut cfg = Iacb {
+        configuration_version: 1,
+        config_obus: b"\xf8\x06iamf\x01\x01\x00\x0b\xc8\x01Opus\xc0\x07\xff\xfc\x01".to_vec(),
+    };
+    assert_eq!(cfg.codec_string().as_deref(), Some("iamf.001.001.Opus"));
+    let entry = build_audio_trak_with_type_and_children(
+        1,
+        "iamf",
+        2,
+        48_000,
+        6,
+        &encode_supported_box(&cfg, &[]),
+    );
+    let data = build_fragmented_input_file(vec![entry], vec![build_track_segment(1, 0, 1000, 8)]);
+    let dir = temp_output_dir("iamf-codecs");
+    divide::divide_reader(&mut std::io::Cursor::new(data), &dir).unwrap();
+    assert!(read_text(&dir.join("manifest.mpd")).contains("iamf.001.001.Opus"));
+    cfg.config_obus.pop();
+    assert_eq!(cfg.codec_string(), None);
+}
+
+#[test]
+fn divide_uses_pixel_spacing_for_display_but_keeps_coded_dash_dimensions() {
+    for (spacing, expected) in [(9_u32, 640), (0, 720)] {
+        let pasp = encode_raw_box(
+            fourcc("pasp"),
+            &[8_u32.to_be_bytes(), spacing.to_be_bytes()].concat(),
+        );
+        let trak = build_video_trak_with_type_and_children(
+            1,
+            720,
+            360,
+            "av01",
+            &[encode_supported_box(&av1_config(), &[]), pasp].concat(),
+        );
+        let input =
+            build_fragmented_input_file(vec![trak], vec![build_track_segment(1, 0, 1000, 8)]);
+        let dir = tempfile::tempdir().unwrap();
+        divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+        let master = read_text(&dir.path().join("playlist.m3u8"));
+        assert!(master.contains(&format!("RESOLUTION={expected}x360")));
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        assert!(dash.contains("width=\"720\" height=\"360\""));
+        assert_eq!(dash.contains("sar=\"8:9\""), spacing != 0);
+        assert_eq!(dash.contains("par=\"16:9\""), spacing != 0);
+        assert!(!dash.contains("8:0"));
+    }
+}
+
+#[test]
+fn divide_preserves_base_codecs_and_only_signals_valid_dolby_configuration() {
+    for (entry, child, header, codec, brand) in [
+        ("dvh1", "dvcC", [1, 0, 10, 13, 0], "dvh1.05.01", ""),
+        ("dvhe", "dvcC", [1, 0, 10, 13, 0], "dvhe.05.01", ""),
+        ("hvc1", "dvvC", [1, 0, 16, 13, 32], "dvh1.08.01", "db2g"),
+        ("av01", "dvvC", [1, 0, 20, 13, 16], "dav1.10.01", "db1p"),
+        ("dvh1", "dvcC", [2, 0, 10, 13, 0], "dvh1", ""),
+    ] {
+        let base = if entry == "av01" {
+            encode_supported_box(&av1_config(), &[])
+        } else {
+            encode_supported_box(
+                &HEVCDecoderConfiguration {
+                    configuration_version: 1,
+                    general_profile_idc: 2,
+                    general_level_idc: 90,
+                    length_size_minus_one: 3,
+                    ..Default::default()
+                },
+                &[],
+            )
+        };
+        let trak = build_video_trak_with_type_and_children(
+            1,
+            640,
+            360,
+            entry,
+            &[base, encode_raw_box(fourcc(child), &header)].concat(),
+        );
+        let input =
+            build_fragmented_input_file(vec![trak], vec![build_track_segment(1, 0, 1000, 8)]);
+        let dir = tempfile::tempdir().unwrap();
+        divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+        let master = read_text(&dir.path().join("playlist.m3u8"));
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        assert_eq!(
+            master.contains("VIDEO-RANGE=PQ"),
+            header[0] == 1 && brand != "db2g"
+        );
+        assert_eq!(master.contains("VIDEO-RANGE=SDR"), brand == "db2g");
+        assert_eq!(dash.contains("xmlns:scte214="), !brand.is_empty());
+        if brand.is_empty() {
+            assert!(master.contains(&format!("CODECS=\"{codec}\"")));
+            assert!(dash.contains(&format!("codecs=\"{codec}\"")));
+            assert!(!master.contains("SUPPLEMENTAL-CODECS"));
+        } else {
+            assert!(master.contains(&format!("CODECS=\"{entry}.")));
+            assert!(master.contains(&format!("SUPPLEMENTAL-CODECS=\"{codec}/{brand}\"")));
+            assert!(dash.contains(&format!("scte214:supplementalCodecs=\"{codec}\"")));
+            assert!(dash.contains(&format!("scte214:supplementalProfiles=\"{brand}\"")));
+        }
+    }
+}
+
+#[test]
+fn audio_only_master_is_opt_in_and_respects_custom_names_and_base_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.mp4");
+    fs::write(&input, build_opus_divide_input_file()).unwrap();
+    for (opts, filename) in [
+        (vec![], None),
+        (vec!["--hls-audio-only-master"], Some("playlist.m3u8")),
+        (
+            vec![
+                "--hls-master-playlist-name",
+                "master.m3u8",
+                "--hls-audio-only-master",
+            ],
+            Some("master.m3u8"),
+        ),
+    ] {
+        let output = dir
+            .path()
+            .join(filename.unwrap_or("default").replace('.', "_"));
+        let mut args: Vec<_> = opts.into_iter().map(str::to_string).collect();
+        args.extend([
+            "--hls-base-url".to_string(),
+            "https://example.test/".to_string(),
+            input.display().to_string(),
+            output.display().to_string(),
+        ]);
+        let mut stderr = Vec::new();
+        assert_eq!(
+            divide::run(&args, &mut stderr),
+            0,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        if let Some(name) = filename {
+            let master = read_text(&output.join(name));
+            assert!(master.contains("#EXT-X-STREAM-INF:BANDWIDTH="));
+            assert!(master.contains(
+                "CODECS=\"Opus\",AUDIO=\"audio\"\nhttps://example.test/audio/playlist.m3u8"
+            ));
+            assert!(master.contains("#EXT-X-MEDIA:TYPE=AUDIO"));
+            assert!(master.contains("CHANNELS=\"2\""));
+            assert!(!master.contains("RESOLUTION"));
+        } else {
+            assert!(!output.join("playlist.m3u8").exists());
+        }
+        let dash = read_text(&output.join("manifest.mpd"));
+        assert!(dash.contains("<AudioChannelConfiguration schemeIdUri=\"urn:mpeg:dash:23003:3:audio_channel_configuration:2011\" value=\"2\""));
+    }
+}
+
+#[test]
+fn divide_dash_timeline_rounds_boundaries_for_both_layouts() {
+    let mut track = build_opus_trak(1, 2);
+    let pos = track.windows(4).position(|b| b == b"mdhd").unwrap() + 16;
+    track[pos..pos + 4].copy_from_slice(&44_100u32.to_be_bytes());
+    let data = build_fragmented_input_file(
+        vec![track],
+        (0..3).map(|i| build_track_segment(1, i, 1, 6)).collect(),
+    );
+    for layout in [
+        divide::DashManifestLayout::Template,
+        divide::DashManifestLayout::List,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = divide::DivideOutputOptions::default();
+        options.dash_manifest_layout = layout;
+        divide::divide_reader_with_options(&mut std::io::Cursor::new(&data), dir.path(), options)
+            .unwrap();
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        let ticks: Vec<u64> = dash
+            .split("<S d=\"")
+            .skip(1)
+            .map(|part| part.split('"').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(ticks, [23, 22, 23]);
+        assert!(
+            dash.contains("mediaPresentationDuration=\"PT0.000068S\""),
+            "{dash}"
+        );
+    }
+}
+
+#[test]
+fn divide_normalizes_nonzero_decode_origin_and_distinguishes_explicit_resets() {
+    let data = build_fragmented_input_file(
+        vec![build_video_trak_with_profile(1, 640, 360, 0x64, 0, 31)],
+        vec![
+            build_track_segment(1, 500, 500, 8),
+            build_track_segment(1, 1000, 500, 8),
+            build_track_segment(1, 0, 500, 8),
+        ],
+    );
+    for layout in [
+        divide::DashManifestLayout::Template,
+        divide::DashManifestLayout::List,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = divide::DivideOutputOptions::default();
+        options.dash_manifest_layout = layout;
+        divide::divide_reader_with_options(&mut std::io::Cursor::new(&data), dir.path(), options)
+            .unwrap();
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        assert!(dash.contains("presentationTimeOffset=\"500000\""), "{dash}");
+        assert!(dash.contains("<S t=\"500000\" d=\"500000\" />"));
+        assert!(dash.contains("mediaPresentationDuration=\"PT1.5S\""));
+        assert!(dash.contains("frameRate=\"2/1\""));
+        let playlist = read_text(&dir.path().join("video/playlist.m3u8"));
+        assert_eq!(playlist.matches("#EXT-X-DISCONTINUITY").count(), 1);
+    }
+}
+
+fn audio_manifests(format: &str, channels: u16, child: &str, data: &[u8]) -> (String, String) {
+    let trak = build_audio_trak_with_type_and_children(
+        2,
+        format,
+        channels,
+        48_000,
+        6,
+        &encode_raw_box(fourcc(child), data),
+    );
+    let input = build_video_and_custom_audio_divide_input_file(trak);
+    let dir = tempfile::tempdir().unwrap();
+    divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+    (
+        read_text(&dir.path().join("playlist.m3u8")),
+        read_text(&dir.path().join("manifest.mpd")),
+    )
+}
+
+#[test]
+fn divide_signals_joc_separately_from_the_ec3_channel_layout() {
+    for (extension, joc) in [
+        (&[1, 16][..], true),
+        (&[0, 16], false),
+        (&[1], false),
+        (&[1, 0], false),
+    ] {
+        let config = [&[0x18, 0, 0x20, 0x0f, 0][..], extension].concat();
+        let (master, dash) = audio_manifests("ec-3", 6, "dec3", &config);
+        assert!(
+            dash.contains("cicp:ChannelConfiguration\" value=\"6\""),
+            "{dash}"
+        );
+        assert_eq!(master.contains("CHANNELS=\"16/JOC\""), joc);
+        assert_eq!(master.contains("CHANNELS=\"6\""), !joc);
+        assert_eq!(dash.contains("EC3_ExtensionType:2018\" value=\"JOC\""), joc);
+        assert_eq!(
+            dash.contains("EC3_ExtensionComplexityIndex:2018\" value=\"16\""),
+            joc
+        );
+    }
+}
+
+#[test]
+fn divide_describes_ac4_presentations_and_handles_incomplete_configuration() {
+    for (version, extra, codec) in [(2, true, "ac-4.02.02.00"), (1, false, "ac-4.02.01.03")] {
+        let mut dsi = vec![
+            0x20,
+            0xba,
+            if extra { 2 } else { 1 },
+            0x40,
+            0,
+            0x7d,
+            0,
+            0x1f,
+            255,
+            255,
+            255,
+            0xe0,
+            version,
+            18,
+        ];
+        let body = [
+            if extra { 0xf8 } else { 0xfb },
+            0x80,
+            0,
+            0,
+            0x42,
+            0,
+            0,
+            2,
+            0x50,
+            0x10,
+            0,
+            0,
+            3,
+            0x10,
+            0x99,
+            0x5b,
+            0x80,
+            0xc0,
+        ];
+        dsi.extend(body);
+        if extra {
+            dsi.extend([1, 18]);
+            dsi.extend(body);
+        }
+        let (master, dash) = audio_manifests("ac-4", 2, "dac4", &dsi);
+        assert!(
+            master.contains(codec) && dash.contains(codec),
+            "{master} {dash}"
+        );
+        assert_eq!(master.contains("CHANNELS=\"2/IMSA\""), extra);
+        assert_eq!(
+            dash.contains("virtualized_content:2016\" value=\"1\""),
+            extra
+        );
+        dsi.pop();
+        let (master, dash) = audio_manifests("ac-4", 2, "dac4", &dsi);
+        assert!(!master.contains("IMSA") && !dash.contains("ac-4."));
+    }
+}
+
+#[test]
+fn divide_uses_dts_uhd_mask_when_present() {
+    for mask in [63, 0] {
+        let (_, dash) = audio_manifests("dtsx", 6, "udts", &[1, 32, 0, 0, 0, mask, 0x80, 0]);
+        assert_eq!(
+            dash.contains("tag:dts.com,2018:uhd:audio_channel_configuration\" value=\"0000003F\""),
+            mask == 63,
+            "{dash}"
+        );
+        assert_eq!(
+            dash.contains("audio_channel_configuration:2011\" value=\"6\""),
+            mask == 0
+        );
+    }
+}
+
+#[test]
+fn divide_signals_color_and_uses_the_base_layer_transfer_for_video_range() {
+    for (transfer, range, dv) in [
+        (16, "PQ", false),
+        (18, "HLG", false),
+        (1, "SDR", false),
+        (14, "HLG", true),
+        (18, "HLG", true),
+        (2, "", false),
+    ] {
+        let mut children = encode_supported_box(&av1_config(), &[]);
+        children.extend(encode_raw_box(
+            fourcc("colr"),
+            &[b'n', b'c', b'l', b'x', 0, 9, 0, transfer, 0, 9, 0],
+        ));
+        if dv {
+            children.extend(encode_raw_box(fourcc("dvvC"), &[1, 0, 20, 13, 64]));
+        }
+        let trak = build_video_trak_with_type_and_children(1, 640, 360, "av01", &children);
+        let input =
+            build_fragmented_input_file(vec![trak], vec![build_track_segment(1, 0, 1000, 8)]);
+        let dir = tempfile::tempdir().unwrap();
+        divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+        let master = read_text(&dir.path().join("playlist.m3u8"));
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        assert!(
+            dash.contains("cicp:ColourPrimaries\" value=\"9\"")
+                && dash.contains("cicp:MatrixCoefficients\" value=\"9\"")
+        );
+        if range.is_empty() {
+            assert!(
+                !master.contains("VIDEO-RANGE=") && !dash.contains("cicp:TransferCharacteristics")
+            );
+        } else {
+            assert!(master.contains(&format!("VIDEO-RANGE={range}")), "{master}");
+            assert!(dash.contains(&format!(
+                "cicp:TransferCharacteristics\" value=\"{transfer}\""
+            )));
+        }
+        if dv {
+            assert!(master.contains(if transfer == 14 { "/db4g" } else { "/db4h" }));
+        }
+    }
+}
+
+#[test]
+fn divide_uses_avc_vui_when_container_display_metadata_is_absent() {
+    // Baseline SPS: 720x360 cropped, 8:9 extended SAR, BT.2020 with PQ.
+    let sps = [
+        103, 66, 0, 31, 244, 5, 161, 127, 203, 255, 128, 4, 0, 4, 181, 9, 16, 9, 2,
+    ];
+    let mut avcc = vec![1, 66, 0, 31, 255, 225, 0, sps.len() as u8];
+    avcc.extend(sps);
+    avcc.push(0);
+    for explicit in [false, true] {
+        let mut children = encode_raw_box(fourcc("avcC"), &avcc);
+        if explicit {
+            children.extend(encode_raw_box(fourcc("pasp"), &[0, 0, 0, 1, 0, 0, 0, 1]));
+            children.extend(encode_raw_box(fourcc("colr"), b"nclx\0\x01\0\x01\0\x01\0"));
+        }
+        let track = build_video_trak_with_type_and_children(1, 720, 360, "avc1", &children);
+        let input =
+            build_fragmented_input_file(vec![track], vec![build_track_segment(1, 0, 1000, 8)]);
+        let dir = tempfile::tempdir().unwrap();
+        divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+        let master = read_text(&dir.path().join("playlist.m3u8"));
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        let (display, transfer) = if explicit { (720, "SDR") } else { (640, "PQ") };
+        assert!(
+            master.contains(&format!("RESOLUTION={display}x360")),
+            "{master}"
+        );
+        assert!(
+            master.contains(&format!("VIDEO-RANGE={transfer}")),
+            "{master}"
+        );
+        assert_eq!(dash.contains("sar=\"8:9\""), !explicit, "{dash}");
+        assert_eq!(
+            dash.contains("cicp:TransferCharacteristics\" value=\"16\""),
+            !explicit
+        );
+    }
+}
+
+#[test]
+fn divide_signals_ac4_layout_and_immersive_speaker_groups_from_dsi() {
+    // One v1 presentation, with an explicit ID for stereo. The sample entry
+    // deliberately declares two channels even for the multichannel cases.
+    for (body, channels, layout) in [
+        (
+            &[0xf8, 0x80, 0, 0, 0x42, 0, 0, 2, 0][..],
+            "2",
+            "ChannelConfiguration\" value=\"2\"",
+        ),
+        (
+            &[0xf8, 0, 0, 0x09, 0, 0, 0x11, 0xc0][..],
+            "6",
+            "ChannelConfiguration\" value=\"6\"",
+        ),
+        (
+            &[0xf8, 0, 0, 0x0b, 0x08, 0, 0x06, 0x38][..],
+            "8/IMSA",
+            "audio_channel_configuration:2015\" value=\"0000C7\"",
+        ),
+    ] {
+        let mut dsi = vec![
+            0x20,
+            0xa6,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            body.len() as u8,
+        ];
+        dsi.extend_from_slice(body);
+        let (master, dash) = audio_manifests("ac-4", 2, "dac4", &dsi);
+        assert!(
+            master.contains(&format!("CHANNELS=\"{channels}\"")),
+            "{master}"
+        );
+        assert!(dash.contains(layout), "{dash}");
+    }
+}
+
+#[test]
+fn divide_signals_dts_channel_counts_separately_from_uhd_masks() {
+    for entry in ["dtsc", "dtse", "dtsh", "dtsl"] {
+        let (_, dash) = audio_manifests(entry, 6, "free", &[]);
+        assert!(
+            dash.contains("tag:dts.com,2014:dash:audio_channel_configuration:2012\" value=\"6\""),
+            "{entry} {dash}"
+        );
+    }
+}
+
+#[test]
+fn divide_normalizes_aliases_before_selecting_default_audio() {
+    for (first, second, preferred, expected, alias) in [
+        (*b"eng", *b"por", "pt-BR", "pt", false),
+        (*b"fre", *b"fra", "fr", "fr", true),
+    ] {
+        let input = build_avc_with_aac_and_ac3_divide_input_file_with_languages(first, second);
+        let path = write_temp_file("divide-alias", &input);
+        let dir = tempfile::tempdir().unwrap();
+        let args = [
+            "-default-language".to_string(),
+            preferred.to_string(),
+            path.to_string_lossy().into_owned(),
+            dir.path().to_string_lossy().into_owned(),
+        ];
+        let mut stderr = Vec::new();
+        assert_eq!(
+            divide::run(&args, &mut stderr),
+            0,
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let master = read_text(&dir.path().join("playlist.m3u8"));
+        assert_eq!(master.matches("DEFAULT=YES").count(), 1);
+        assert!(
+            master.contains(&format!(
+                "AUTOSELECT=YES,DEFAULT=YES,LANGUAGE=\"{expected}\""
+            )),
+            "{master}"
+        );
+        assert_eq!(
+            master.contains("AUTOSELECT=NO,DEFAULT=NO"),
+            alias,
+            "{master}"
+        );
+        let dash = read_text(&dir.path().join("manifest.mpd"));
+        assert!(dash.contains(&format!("lang=\"{expected}\"")));
+    }
+}
+
+#[test]
+fn resumed_static_manifest_includes_time_before_current_period() {
+    let source = write_temp_file("static-session", &build_divide_input_file());
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("first.session");
+    for (name, option) in [
+        ("first", "--dash-session-save"),
+        ("second", "--dash-session-load"),
+    ] {
+        let out = root.path().join(name);
+        let mut errors = Vec::new();
+        let args = [
+            option.to_owned(),
+            state.to_string_lossy().to_string(),
+            source.to_string_lossy().to_string(),
+            out.to_string_lossy().to_string(),
+        ];
+        assert_eq!(
+            divide::run(&args, &mut errors),
+            0,
+            "{}",
+            String::from_utf8_lossy(&errors)
+        );
+    }
+    let mpd = read_text(&root.path().join("second/manifest.mpd"));
+    assert!(mpd.contains("mediaPresentationDuration=\"PT4S\""), "{mpd}");
+    assert!(mpd.contains("start=\"PT2S\" duration=\"PT2S\""));
+}
+
+#[test]
+fn peak_rate_uses_contiguous_windows_and_excludes_short_tail_spikes() {
+    for short_pair in [true, false] {
+        let mut segments = vec![build_track_segment(1, 0, 2000, 200)];
+        segments.push(build_track_segment(1, 2000, 300, 1000));
+        if short_pair {
+            segments.push(build_track_segment(1, 2300, 700, 50));
+        }
+        let bytes: Vec<_> = segments.iter().map(|s| s.len() as u64).collect();
+        let input = build_fragmented_input_file(
+            vec![build_video_trak_with_profile(1, 640, 360, 100, 0, 31)],
+            segments,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+        let playlist = read_text(&dir.path().join("playlist.m3u8"));
+        let peak = if short_pair {
+            (bytes[1] + bytes[2]) * 8
+        } else {
+            ((bytes[0] + bytes[1]) * 80).div_ceil(23)
+        };
+        let average = (bytes.iter().sum::<u64>() * 80).div_ceil(if short_pair { 30 } else { 23 });
+        assert!(
+            playlist.contains(&format!(":BANDWIDTH={peak},AVERAGE-BANDWIDTH={average},")),
+            "{playlist}"
+        );
+        assert!(
+            read_text(&dir.path().join("manifest.mpd")).contains(&format!("bandwidth=\"{peak}\""))
+        );
+    }
+}
+
+fn absolute_audio_segment(start: i64, data: &[u8]) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{TRUN_DATA_OFFSET_PRESENT, UUID_FRAGMENT_ABSOLUTE_TIMING};
+    let mut tfhd = Tfhd::default();
+    tfhd.track_id = 1;
+    tfhd.default_sample_duration = 1000;
+    tfhd.default_sample_size = data.len() as u32;
+    tfhd.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT);
+    let mut stamp = UUID_FRAGMENT_ABSOLUTE_TIMING.to_vec();
+    stamp.extend([1, 0, 0, 0]);
+    stamp.extend(start.to_be_bytes());
+    stamp.extend(1000u64.to_be_bytes());
+    let make_moof = |offset| {
+        let mut trun = Trun::default();
+        trun.sample_count = 1;
+        trun.set_flags(TRUN_DATA_OFFSET_PRESENT);
+        trun.data_offset = offset;
+        let traf = encode_raw_box(
+            fourcc("traf"),
+            &[
+                encode_supported_box(&tfhd, &[]),
+                encode_supported_box(&trun, &[]),
+                encode_raw_box(fourcc("uuid"), &stamp),
+            ]
+            .concat(),
+        );
+        encode_raw_box(fourcc("moof"), &traf)
+    };
+    let offset = make_moof(0).len() as i32 + 8;
+    [make_moof(offset), encode_raw_box(fourcc("mdat"), data)].concat()
+}
+
+#[test]
+fn absolute_fragments_gain_continuous_decode_times_and_a_single_preroll_edit() {
+    use mp4forge::boxes::iso14496_12::Elst;
+    use mp4forge::extract::extract_box_as_bytes;
+    let input = build_fragmented_input_file(
+        vec![build_audio_trak(1, 2, 0x40, &[0x11, 0x90])],
+        vec![
+            absolute_audio_segment(-25, b"lead"),
+            absolute_audio_segment(975, b"rest"),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    divide::divide_reader(&mut std::io::Cursor::new(input), dir.path()).unwrap();
+    let audio = dir.path().join("audio");
+    let init = fs::read(audio.join("init.mp4")).unwrap();
+    let edits = extract_box_as_bytes::<Elst>(&init, BoxPath::parse("moov/trak/edts/elst").unwrap())
+        .unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].media_time(0), 25);
+    for (i, payload) in [b"lead", b"rest"].into_iter().enumerate() {
+        let data = fs::read(audio.join(format!("{i}.mp4"))).unwrap();
+        let tfdt =
+            extract_box_as_bytes::<Tfdt>(&data, BoxPath::parse("moof/traf/tfdt").unwrap()).unwrap();
+        assert_eq!(tfdt.len(), 1);
+        assert_eq!(tfdt[0].base_media_decode_time(), i as u64 * 1000);
+        let trun =
+            extract_box_as_bytes::<Trun>(&data, BoxPath::parse("moof/traf/trun").unwrap()).unwrap();
+        assert_eq!(&data[trun[0].data_offset as usize..], payload);
+    }
+    let hls = read_text(&audio.join("playlist.m3u8"));
+    assert!(hls.contains("#EXTINF:0.975000,"));
+    assert!(!hls.contains("DISCONTINUITY"));
 }

@@ -294,7 +294,8 @@ where
         &mut self,
         bytes: &mut Vec<u8>,
     ) -> Result<Option<SampleMetadata>, SampleReaderError> {
-        let Some(event) = next_sample_event(&mut self.cursor) else {
+        let mut cursor = self.cursor.clone();
+        let Some(event) = next_sample_event(&mut cursor) else {
             return Ok(None);
         };
         let staged = event.planned_item().staged();
@@ -313,6 +314,7 @@ where
             u64::from(staged.data_size()),
             bytes,
         )?;
+        self.cursor = cursor;
         Ok(Some(metadata_from_sample_event(
             event,
             &self.track_metadata,
@@ -330,6 +332,8 @@ pub struct ProgressiveSampleReader<'a, R> {
     track_metadata: BTreeMap<u32, SampleTrackMetadata>,
     source_offsets: Vec<u64>,
     advance_buffer: Vec<u8>,
+    pending: Vec<u8>,
+    filled: usize,
 }
 
 impl<'a, R> ProgressiveSampleReader<'a, R>
@@ -344,6 +348,8 @@ where
             cursor: plan.event_graph().cursor(),
             track_metadata: BTreeMap::new(),
             advance_buffer: vec![0_u8; 16 * 1024],
+            pending: Vec::new(),
+            filled: 0,
         }
     }
 
@@ -359,6 +365,8 @@ where
             cursor: plan.event_graph().cursor(),
             track_metadata: build_track_metadata(track_configs),
             advance_buffer: vec![0_u8; 16 * 1024],
+            pending: Vec::new(),
+            filled: 0,
         }
     }
 
@@ -375,11 +383,13 @@ where
     ///
     /// The buffer is cleared and resized to the next sample payload size, allowing forward-only
     /// consumers to reuse storage while the reader advances each source monotonically.
+    /// On a read error the partial payload stays with this reader for a retry.
     pub fn next_sample_into(
         &mut self,
         bytes: &mut Vec<u8>,
     ) -> Result<Option<SampleMetadata>, SampleReaderError> {
-        let Some(event) = next_sample_event(&mut self.cursor) else {
+        let mut cursor = self.cursor.clone();
+        let Some(event) = next_sample_event(&mut cursor) else {
             return Ok(None);
         };
         let staged = event.planned_item().staged();
@@ -392,20 +402,38 @@ where
         };
 
         let source_offset = self.source_offsets.get_mut(staged.source_index()).unwrap();
-        advance_progressive_source(
-            source,
-            staged.source_index(),
-            source_offset,
-            staged.data_offset(),
-            &mut self.advance_buffer,
-        )?;
-        read_progressive_sample_into(
-            source,
-            staged.source_index(),
-            source_offset,
-            u64::from(staged.data_size()),
-            bytes,
-        )?;
+        let size = u64::from(staged.data_size());
+        if self.filled == 0 {
+            advance_progressive_source(
+                source,
+                staged.source_index(),
+                source_offset,
+                staged.data_offset(),
+                &mut self.advance_buffer,
+            )?;
+            // Keep the allocation and consumed bytes on the reader after a partial read error.
+            if bytes.capacity() > self.pending.capacity() {
+                std::mem::swap(bytes, &mut self.pending);
+            }
+            self.pending.resize(staged.data_size() as usize, 0);
+        }
+        while self.filled < self.pending.len() {
+            let read = source.read(&mut self.pending[self.filled..])?;
+            if read == 0 {
+                return Err(SampleReaderError::IncompleteSample {
+                    source_index: staged.source_index(),
+                    expected_size: size,
+                    actual_size: self.filled as u64,
+                });
+            }
+            self.filled += read;
+            *source_offset = source_offset
+                .checked_add(read as u64)
+                .ok_or(SampleReaderError::SampleSizeOverflow { size })?;
+        }
+        *bytes = std::mem::take(&mut self.pending);
+        self.filled = 0;
+        self.cursor = cursor;
         Ok(Some(metadata_from_sample_event(
             event,
             &self.track_metadata,
@@ -449,7 +477,7 @@ where
         }
     }
 
-    /// Reads the next sample in planned order.
+    /// Reads the next sample in planned order. Cancelling leaves the same sample pending.
     pub async fn next_sample(&mut self) -> Result<Option<SamplePacket>, SampleReaderError> {
         let mut bytes = Vec::new();
         let Some(metadata) = self.next_sample_into(&mut bytes).await? else {
@@ -459,6 +487,7 @@ where
     }
 
     /// Reads the next sample in planned order into a caller-owned byte buffer.
+    /// A cancelled read can be retried, including with a different buffer.
     ///
     /// The buffer is cleared and resized to the next sample payload size, allowing async callers
     /// that process samples one at a time to reuse its allocation across awaits.
@@ -466,7 +495,8 @@ where
         &mut self,
         bytes: &mut Vec<u8>,
     ) -> Result<Option<SampleMetadata>, SampleReaderError> {
-        let Some(event) = next_sample_event(&mut self.cursor) else {
+        let mut cursor = self.cursor.clone();
+        let Some(event) = next_sample_event(&mut cursor) else {
             return Ok(None);
         };
         let staged = event.planned_item().staged();
@@ -486,6 +516,7 @@ where
             bytes,
         )
         .await?;
+        self.cursor = cursor;
         Ok(Some(metadata_from_sample_event(
             event,
             &self.track_metadata,
@@ -502,6 +533,8 @@ pub struct AsyncProgressiveSampleReader<'a, R> {
     track_metadata: BTreeMap<u32, SampleTrackMetadata>,
     source_offsets: Vec<u64>,
     advance_buffer: Vec<u8>,
+    pending: Vec<u8>,
+    filled: usize,
 }
 
 #[cfg(feature = "async")]
@@ -517,6 +550,8 @@ where
             cursor: plan.event_graph().cursor(),
             track_metadata: BTreeMap::new(),
             advance_buffer: vec![0_u8; 16 * 1024],
+            pending: Vec::new(),
+            filled: 0,
         }
     }
 
@@ -532,10 +567,12 @@ where
             cursor: plan.event_graph().cursor(),
             track_metadata: build_track_metadata(track_configs),
             advance_buffer: vec![0_u8; 16 * 1024],
+            pending: Vec::new(),
+            filled: 0,
         }
     }
 
-    /// Reads the next sample in planned order.
+    /// Reads the next sample in planned order. Cancelling leaves the same sample pending.
     pub async fn next_sample(&mut self) -> Result<Option<SamplePacket>, SampleReaderError> {
         let mut bytes = Vec::new();
         let Some(metadata) = self.next_sample_into(&mut bytes).await? else {
@@ -545,6 +582,7 @@ where
     }
 
     /// Reads the next sample in planned order into a caller-owned byte buffer.
+    /// A cancelled read can be retried, including with a different buffer.
     ///
     /// The buffer is cleared and resized to the next sample payload size, allowing forward-only
     /// async consumers to reuse storage while each source advances monotonically.
@@ -552,7 +590,8 @@ where
         &mut self,
         bytes: &mut Vec<u8>,
     ) -> Result<Option<SampleMetadata>, SampleReaderError> {
-        let Some(event) = next_sample_event(&mut self.cursor) else {
+        let mut cursor = self.cursor.clone();
+        let Some(event) = next_sample_event(&mut cursor) else {
             return Ok(None);
         };
         let staged = event.planned_item().staged();
@@ -565,22 +604,39 @@ where
         };
 
         let source_offset = self.source_offsets.get_mut(staged.source_index()).unwrap();
-        advance_progressive_source_async(
-            source,
-            staged.source_index(),
-            source_offset,
-            staged.data_offset(),
-            &mut self.advance_buffer,
-        )
-        .await?;
-        read_progressive_sample_into_async(
-            source,
-            staged.source_index(),
-            source_offset,
-            u64::from(staged.data_size()),
-            bytes,
-        )
-        .await?;
+        let size = u64::from(staged.data_size());
+        if self.filled == 0 {
+            advance_progressive_source_async(
+                source,
+                staged.source_index(),
+                source_offset,
+                staged.data_offset(),
+                &mut self.advance_buffer,
+            )
+            .await?;
+            // Keep the allocation and consumed bytes on the reader across cancellation.
+            if bytes.capacity() > self.pending.capacity() {
+                std::mem::swap(bytes, &mut self.pending);
+            }
+            self.pending.resize(staged.data_size() as usize, 0);
+        }
+        while self.filled < self.pending.len() {
+            let read = source.read(&mut self.pending[self.filled..]).await?;
+            if read == 0 {
+                return Err(SampleReaderError::IncompleteSample {
+                    source_index: staged.source_index(),
+                    expected_size: size,
+                    actual_size: self.filled as u64,
+                });
+            }
+            self.filled += read;
+            *source_offset = source_offset
+                .checked_add(read as u64)
+                .ok_or(SampleReaderError::SampleSizeOverflow { size })?;
+        }
+        *bytes = std::mem::take(&mut self.pending);
+        self.filled = 0;
+        self.cursor = cursor;
         Ok(Some(metadata_from_sample_event(
             event,
             &self.track_metadata,
@@ -695,44 +751,6 @@ where
     Ok(())
 }
 
-fn read_progressive_sample_into<R>(
-    source: &mut R,
-    source_index: usize,
-    current_offset: &mut u64,
-    size: u64,
-    bytes: &mut Vec<u8>,
-) -> Result<(), SampleReaderError>
-where
-    R: Read,
-{
-    let len = usize::try_from(size).map_err(|_| SampleReaderError::SampleSizeOverflow { size })?;
-    bytes.clear();
-    bytes.resize(len, 0);
-    let mut copied = 0_usize;
-    while copied < len {
-        let read = match source.read(&mut bytes[copied..]) {
-            Ok(read) => read,
-            Err(error) => {
-                bytes.truncate(copied);
-                return Err(SampleReaderError::Io(error));
-            }
-        };
-        if read == 0 {
-            bytes.truncate(copied);
-            return Err(SampleReaderError::IncompleteSample {
-                source_index,
-                expected_size: size,
-                actual_size: copied as u64,
-            });
-        }
-        copied += read;
-    }
-    *current_offset = current_offset
-        .checked_add(size)
-        .ok_or(SampleReaderError::SampleSizeOverflow { size })?;
-    Ok(())
-}
-
 #[cfg(feature = "async")]
 async fn read_sample_bytes_into_async<R>(
     source: &mut R,
@@ -801,44 +819,5 @@ where
         *current_offset += read as u64;
         remaining -= read as u64;
     }
-    Ok(())
-}
-
-#[cfg(feature = "async")]
-async fn read_progressive_sample_into_async<R>(
-    source: &mut R,
-    source_index: usize,
-    current_offset: &mut u64,
-    size: u64,
-    bytes: &mut Vec<u8>,
-) -> Result<(), SampleReaderError>
-where
-    R: AsyncReadForward,
-{
-    let len = usize::try_from(size).map_err(|_| SampleReaderError::SampleSizeOverflow { size })?;
-    bytes.clear();
-    bytes.resize(len, 0);
-    let mut copied = 0_usize;
-    while copied < len {
-        let read = match source.read(&mut bytes[copied..]).await {
-            Ok(read) => read,
-            Err(error) => {
-                bytes.truncate(copied);
-                return Err(SampleReaderError::Io(error));
-            }
-        };
-        if read == 0 {
-            bytes.truncate(copied);
-            return Err(SampleReaderError::IncompleteSample {
-                source_index,
-                expected_size: size,
-                actual_size: copied as u64,
-            });
-        }
-        copied += read;
-    }
-    *current_offset = current_offset
-        .checked_add(size)
-        .ok_or(SampleReaderError::SampleSizeOverflow { size })?;
     Ok(())
 }

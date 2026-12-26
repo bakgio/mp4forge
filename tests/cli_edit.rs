@@ -354,3 +354,138 @@ fn build_edit_scoped_input_file() -> Vec<u8> {
 
     [ftyp, moof, meta, mdat].concat()
 }
+
+#[test]
+fn edit_rejects_input_alias_and_preserves_output_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mp4");
+    let output = dir.path().join("output.mp4");
+    let bytes = build_edit_input_file();
+    fs::write(&input, &bytes).unwrap();
+    fs::write(&output, b"keep me").unwrap();
+    let alias = vec![
+        input.display().to_string(),
+        dir.path().join("./input.mp4").display().to_string(),
+    ];
+    assert_ne!(edit::run(&alias, &mut Vec::new()), 0);
+    let args = vec![
+        "-path".to_owned(),
+        "moof/traf/tfhd".to_owned(),
+        "-base_media_decode_time".to_owned(),
+        "12345".to_owned(),
+        input.display().to_string(),
+        output.display().to_string(),
+    ];
+    assert_ne!(edit::run(&args, &mut Vec::new()), 0);
+    assert_eq!(fs::read(input).unwrap(), bytes);
+    assert_eq!(fs::read(output).unwrap(), b"keep me");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn edit_keeps_every_unselected_byte_in_an_indexed_movie() {
+    let source = fs::read(fixture_path("sample_fragmented.mp4")).unwrap();
+    let mut reader = Cursor::new(&source);
+    let times = extract_box(&mut reader, None, BoxPath::parse("moof/traf/tfdt").unwrap()).unwrap();
+    assert!(!times.is_empty());
+    let mut expected = source.clone();
+    for info in times {
+        let start = (info.offset() + info.header_size()) as usize;
+        let width = if source[start] == 0 { 4 } else { 8 };
+        expected[start + 4..start + 4 + width]
+            .copy_from_slice(&123456u64.to_be_bytes()[8 - width..]);
+    }
+    let mut output = Cursor::new(Vec::new());
+    let options = edit::EditOptions {
+        base_media_decode_time: Some(123456),
+        ..Default::default()
+    };
+    edit::edit_reader(&mut reader, &mut output, &options).unwrap();
+    assert!(output.into_inner() == expected);
+}
+
+#[test]
+fn edit_relocates_chunk_offsets_when_dropping_nested_padding() {
+    let movie = |offset: u32, free: bool| {
+        let mut table = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        table.extend(offset.to_be_bytes());
+        let mut children = Vec::new();
+        if free {
+            children.extend(encode_raw_box(fourcc("free"), b"padding"));
+        }
+        children.extend(encode_raw_box(fourcc("stco"), &table));
+        let mut bytes = encode_raw_box(fourcc("moov"), &encode_raw_box(fourcc("trak"), &children));
+        bytes.extend(encode_raw_box(fourcc("mdat"), b"data"));
+        bytes
+    };
+    let input = movie((movie(0, true).len() - 4) as u32, true);
+    let mut output = Cursor::new(Vec::new());
+    let options = edit::EditOptions {
+        drop_boxes: [fourcc("free")].into(),
+        ..Default::default()
+    };
+    edit::edit_reader(&mut Cursor::new(input), &mut output, &options).unwrap();
+    assert_eq!(
+        output.into_inner(),
+        movie((movie(0, false).len() - 4) as u32, false)
+    );
+}
+
+#[test]
+fn edit_keeps_index_boundaries_and_relative_run_targets_aligned() {
+    // Drop padding both before the first referenced byte and inside the range.
+    let movie = |padded: bool| {
+        let padding = if padded {
+            encode_raw_box(fourcc("free"), b"xx")
+        } else {
+            Vec::new()
+        };
+        let mut header = Tfhd::default();
+        header.track_id = 1;
+        let moof = |delta: i32| {
+            let mut run = mp4forge::boxes::iso14496_12::Trun::default();
+            run.set_flags(mp4forge::boxes::iso14496_12::TRUN_DATA_OFFSET_PRESENT);
+            run.data_offset = delta;
+            run.sample_count = 1;
+            let traf = encode_supported_box(
+                &Traf,
+                &[
+                    encode_supported_box(&header, &[]),
+                    padding.clone(),
+                    encode_supported_box(&run, &[]),
+                ]
+                .concat(),
+            );
+            encode_supported_box(&Moof, &traf)
+        };
+        let fragment = moof((moof(0).len() + padding.len() + 8) as i32);
+        let media = encode_raw_box(fourcc("mdat"), b"sample");
+        let length = (fragment.len() + padding.len() + media.len()) as u32;
+        let words = [
+            0u32,
+            1,
+            1_000,
+            0,
+            padding.len() as u32,
+            1,
+            length,
+            1_000,
+            0x9000_0000,
+        ];
+        let index = encode_raw_box(
+            fourcc("sidx"),
+            &words
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>(),
+        );
+        [index, padding.clone(), fragment, padding, media].concat()
+    };
+    let mut output = Cursor::new(Vec::new());
+    let options = edit::EditOptions {
+        drop_boxes: [fourcc("free")].into(),
+        ..Default::default()
+    };
+    edit::edit_reader(&mut Cursor::new(movie(true)), &mut output, &options).unwrap();
+    assert_eq!(output.into_inner(), movie(false));
+}

@@ -12,6 +12,7 @@ use crate::bitio::BitReader;
 use crate::boxes::AnyTypeBox;
 use crate::boxes::iso14496_12::{
     AVCDecoderConfiguration, AVCParameterSet, Colr, Pasp, SampleEntry, VisualSampleEntry,
+    avc_profile_supports_extensions,
 };
 
 use super::super::MuxError;
@@ -21,12 +22,14 @@ use super::super::import::{
 };
 use super::annexb_common::{
     AnnexBNal, AnnexBNalScanner, IndexedAnnexBTrack, nal_to_rbsp, push_unique_nal,
-    read_bit_labeled, read_bits_u8_labeled, read_bits_u16_labeled, read_bits_u32_labeled,
-    read_se_labeled, read_ue_labeled,
 };
 #[cfg(feature = "async")]
 use super::container_common::read_segmented_bytes_async;
 use super::container_common::read_segmented_bytes_sync;
+use crate::avc::{
+    H264PixelAspectRatio, H264SpsInfo, parse_h264_sps, read_bit, read_bits_u8, read_bits_u16,
+    read_bits_u32, read_se, read_ue,
+};
 
 const DEFAULT_RAW_H264_TIMESCALE: u32 = 25_000;
 const DEFAULT_RAW_H264_SAMPLE_DURATION: u32 = 1_000;
@@ -85,7 +88,7 @@ pub(in crate::mux) fn build_h264_sample_entry_from_avc_config_with_box_type_and_
         .collect::<Vec<_>>();
     let sps_info = parse_h264_sps(&sequence_parameter_sets[0], spec)?;
     let mut authored_avcc = avcc.clone();
-    if h264_profile_supports_config_extensions(authored_avcc.profile)
+    if avc_profile_supports_extensions(authored_avcc.profile)
         && !authored_avcc.high_profile_fields_enabled
     {
         authored_avcc.high_profile_fields_enabled = true;
@@ -547,7 +550,7 @@ impl H264StageState {
             ))?;
         self.segments.push(SegmentedMuxSourceSegment {
             logical_offset: self.logical_size,
-            data: SegmentedMuxSourceSegmentData::Bytes(bytes),
+            data: SegmentedMuxSourceSegmentData::Bytes(bytes.into()),
         });
         self.current_sample_size = self
             .current_sample_size
@@ -1076,58 +1079,11 @@ where
     Ok(max_presentation_end.max(decode_time))
 }
 
-const fn h264_profile_supports_config_extensions(profile: u8) -> bool {
-    matches!(profile, 100 | 110 | 122 | 144)
-}
-
-struct H264SpsInfo {
-    seq_parameter_set_id: u32,
-    width: u16,
-    height: u16,
-    profile: u8,
-    profile_compatibility: u8,
-    level: u8,
-    high_profile_fields_enabled: bool,
-    separate_colour_plane_flag: bool,
-    frame_mbs_only_flag: bool,
-    log2_max_frame_num: u8,
-    pic_order_cnt_type: u8,
-    log2_max_pic_order_cnt_lsb: Option<u8>,
-    chroma_format: u8,
-    bit_depth_luma_minus8: u8,
-    bit_depth_chroma_minus8: u8,
-    timing_time_scale: Option<u32>,
-    timing_num_units_in_tick: Option<u32>,
-    vui_pic_struct_present_flag: bool,
-    pixel_aspect_ratio: Option<H264PixelAspectRatio>,
-    color_info: Option<H264ColorInfo>,
-}
-
 struct H264PpsInfo {
     pic_parameter_set_id: u32,
     seq_parameter_set_id: u32,
     bottom_field_pic_order_in_frame_present_flag: bool,
 }
-
-struct H264PixelAspectRatio {
-    h_spacing: u32,
-    v_spacing: u32,
-}
-
-struct H264ColorInfo {
-    colour_primaries: u16,
-    transfer_characteristics: u16,
-    matrix_coefficients: u16,
-    full_range_flag: bool,
-}
-
-type H264VuiInfo = (
-    Option<u32>,
-    Option<u32>,
-    bool,
-    Option<H264PixelAspectRatio>,
-    Option<H264ColorInfo>,
-);
 
 #[derive(Clone, Copy)]
 struct ParsedH264Poc {
@@ -1150,215 +1106,6 @@ struct ParsedH264AccessUnitInfo {
     pic_order_cnt_lsb: Option<u32>,
     delta_pic_order_cnt_bottom: i32,
     poc: Option<ParsedH264Poc>,
-}
-
-fn parse_h264_sps(nal: &[u8], spec: &str) -> Result<H264SpsInfo, MuxError> {
-    if nal.len() < 4 {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: spec.to_string(),
-            message: "H.264 SPS NAL is too short".to_string(),
-        });
-    }
-    let profile = nal[1];
-    let rbsp = nal_to_rbsp(&nal[1..]);
-    let mut reader = BitReader::new(Cursor::new(rbsp));
-    let profile_idc = read_bits_u8(&mut reader, 8, spec)?;
-    let profile_compatibility_bits = read_bits_u8(&mut reader, 8, spec)?;
-    let level_idc = read_bits_u8(&mut reader, 8, spec)?;
-    let seq_parameter_set_id = read_ue(&mut reader, spec)?;
-
-    let mut chroma_format_idc = 1_u8;
-    let mut bit_depth_luma_minus8 = 0_u8;
-    let mut bit_depth_chroma_minus8 = 0_u8;
-    let mut high_profile_fields_enabled = false;
-    let mut separate_colour_plane_flag = false;
-    if matches!(
-        profile_idc,
-        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
-    ) {
-        high_profile_fields_enabled = true;
-        chroma_format_idc = u8::try_from(read_ue(&mut reader, spec)?).map_err(|_| {
-            MuxError::UnsupportedTrackImport {
-                spec: spec.to_string(),
-                message: "H.264 chroma format does not fit in u8".to_string(),
-            }
-        })?;
-        if chroma_format_idc == 3 {
-            separate_colour_plane_flag = read_bit(&mut reader, spec)?;
-        }
-        bit_depth_luma_minus8 = u8::try_from(read_ue(&mut reader, spec)?).map_err(|_| {
-            MuxError::UnsupportedTrackImport {
-                spec: spec.to_string(),
-                message: "H.264 luma bit depth does not fit in u8".to_string(),
-            }
-        })?;
-        bit_depth_chroma_minus8 = u8::try_from(read_ue(&mut reader, spec)?).map_err(|_| {
-            MuxError::UnsupportedTrackImport {
-                spec: spec.to_string(),
-                message: "H.264 chroma bit depth does not fit in u8".to_string(),
-            }
-        })?;
-        let _qpprime_y_zero_transform_bypass_flag = read_bit(&mut reader, spec)?;
-        let seq_scaling_matrix_present_flag = read_bit(&mut reader, spec)?;
-        if seq_scaling_matrix_present_flag {
-            let count = if chroma_format_idc != 3 { 8 } else { 12 };
-            for index in 0..count {
-                if read_bit(&mut reader, spec)? {
-                    skip_scaling_list(&mut reader, if index < 6 { 16 } else { 64 }, spec)?;
-                }
-            }
-        }
-    }
-
-    let log2_max_frame_num = u8::try_from(
-        read_ue(&mut reader, spec)?
-            .checked_add(4)
-            .ok_or(MuxError::LayoutOverflow("H.264 frame-num width"))?,
-    )
-    .map_err(|_| MuxError::UnsupportedTrackImport {
-        spec: spec.to_string(),
-        message: "H.264 frame-num width does not fit in u8".to_string(),
-    })?;
-    let pic_order_cnt_type = read_ue(&mut reader, spec)?;
-    let mut log2_max_pic_order_cnt_lsb = None;
-    if pic_order_cnt_type == 0 {
-        log2_max_pic_order_cnt_lsb = Some(
-            u8::try_from(
-                read_ue(&mut reader, spec)?
-                    .checked_add(4)
-                    .ok_or(MuxError::LayoutOverflow("H.264 POC-LSB width"))?,
-            )
-            .map_err(|_| MuxError::UnsupportedTrackImport {
-                spec: spec.to_string(),
-                message: "H.264 POC-LSB width does not fit in u8".to_string(),
-            })?,
-        );
-    } else if pic_order_cnt_type == 1 {
-        let _delta_pic_order_always_zero_flag = read_bit(&mut reader, spec)?;
-        let _offset_for_non_ref_pic = read_se(&mut reader, spec)?;
-        let _offset_for_top_to_bottom_field = read_se(&mut reader, spec)?;
-        let cycle = read_ue(&mut reader, spec)?;
-        for _ in 0..cycle {
-            let _ = read_se(&mut reader, spec)?;
-        }
-    }
-    let _max_num_ref_frames = read_ue(&mut reader, spec)?;
-    let _gaps_in_frame_num_value_allowed_flag = read_bit(&mut reader, spec)?;
-    let pic_width_in_mbs_minus1 = read_ue(&mut reader, spec)?;
-    let pic_height_in_map_units_minus1 = read_ue(&mut reader, spec)?;
-    let frame_mbs_only_flag = read_bit(&mut reader, spec)?;
-    if !frame_mbs_only_flag {
-        let _mb_adaptive_frame_field_flag = read_bit(&mut reader, spec)?;
-    }
-    let _direct_8x8_inference_flag = read_bit(&mut reader, spec)?;
-    let frame_cropping_flag = read_bit(&mut reader, spec)?;
-    let (
-        frame_crop_left_offset,
-        frame_crop_right_offset,
-        frame_crop_top_offset,
-        frame_crop_bottom_offset,
-    ) = if frame_cropping_flag {
-        (
-            read_ue(&mut reader, spec)?,
-            read_ue(&mut reader, spec)?,
-            read_ue(&mut reader, spec)?,
-            read_ue(&mut reader, spec)?,
-        )
-    } else {
-        (0, 0, 0, 0)
-    };
-
-    let vui_parameters_present_flag = read_bit(&mut reader, spec)?;
-    let (
-        timing_num_units_in_tick,
-        timing_time_scale,
-        vui_pic_struct_present_flag,
-        pixel_aspect_ratio,
-        color_info,
-    ) = if vui_parameters_present_flag {
-        parse_vui_timing(&mut reader, spec)?
-    } else {
-        (None, None, false, None, None)
-    };
-
-    let sub_width_c = match chroma_format_idc {
-        0 | 3 => 1_u32,
-        _ => 2_u32,
-    };
-    let sub_height_c = match chroma_format_idc {
-        0 => {
-            if frame_mbs_only_flag {
-                1
-            } else {
-                2
-            }
-        }
-        1 => {
-            if frame_mbs_only_flag {
-                2
-            } else {
-                4
-            }
-        }
-        2 | 3 => {
-            if frame_mbs_only_flag {
-                1
-            } else {
-                2
-            }
-        }
-        _ => 1,
-    };
-    let crop_unit_x = if chroma_format_idc == 0 {
-        1
-    } else {
-        sub_width_c
-    };
-    let crop_unit_y = if chroma_format_idc == 0 {
-        if frame_mbs_only_flag { 2 } else { 4 }
-    } else {
-        sub_height_c
-    };
-
-    let width = ((pic_width_in_mbs_minus1 + 1) * 16)
-        .saturating_sub((frame_crop_left_offset + frame_crop_right_offset) * crop_unit_x);
-    let height =
-        ((pic_height_in_map_units_minus1 + 1) * 16 * if frame_mbs_only_flag { 1 } else { 2 })
-            .saturating_sub((frame_crop_top_offset + frame_crop_bottom_offset) * crop_unit_y);
-
-    Ok(H264SpsInfo {
-        seq_parameter_set_id,
-        width: u16::try_from(width).map_err(|_| MuxError::UnsupportedTrackImport {
-            spec: spec.to_string(),
-            message: "H.264 SPS width does not fit in u16".to_string(),
-        })?,
-        height: u16::try_from(height).map_err(|_| MuxError::UnsupportedTrackImport {
-            spec: spec.to_string(),
-            message: "H.264 SPS height does not fit in u16".to_string(),
-        })?,
-        profile,
-        profile_compatibility: profile_compatibility_bits,
-        level: level_idc,
-        high_profile_fields_enabled,
-        separate_colour_plane_flag,
-        frame_mbs_only_flag,
-        log2_max_frame_num,
-        pic_order_cnt_type: u8::try_from(pic_order_cnt_type).map_err(|_| {
-            MuxError::UnsupportedTrackImport {
-                spec: spec.to_string(),
-                message: "H.264 pic_order_cnt_type does not fit in u8".to_string(),
-            }
-        })?,
-        log2_max_pic_order_cnt_lsb,
-        chroma_format: chroma_format_idc,
-        bit_depth_luma_minus8,
-        bit_depth_chroma_minus8,
-        timing_time_scale,
-        timing_num_units_in_tick,
-        vui_pic_struct_present_flag,
-        pixel_aspect_ratio,
-        color_info,
-    })
 }
 
 fn parse_h264_pps(nal: &[u8], spec: &str) -> Result<H264PpsInfo, MuxError> {
@@ -1760,254 +1507,6 @@ fn display_track_width(width: u16, pixel_aspect_ratio: Option<&H264PixelAspectRa
     u16::try_from(display_width).unwrap_or(width)
 }
 
-fn parse_vui_timing<R>(reader: &mut BitReader<R>, spec: &str) -> Result<H264VuiInfo, MuxError>
-where
-    R: Read,
-{
-    let mut pixel_aspect_ratio = None;
-    if read_bit(reader, spec)? {
-        let aspect_ratio_idc = read_bits_u8(reader, 8, spec)?;
-        if aspect_ratio_idc == 255 {
-            let sar_width = read_bits_u16(reader, 16, spec)?;
-            let sar_height = read_bits_u16(reader, 16, spec)?;
-            if sar_width != 0 && sar_height != 0 && sar_width != sar_height {
-                pixel_aspect_ratio = Some(H264PixelAspectRatio {
-                    h_spacing: u32::from(sar_width),
-                    v_spacing: u32::from(sar_height),
-                });
-            }
-        } else {
-            pixel_aspect_ratio = h264_pixel_aspect_ratio_from_idc(aspect_ratio_idc);
-        }
-    }
-    if read_bit(reader, spec)? {
-        let _overscan_appropriate_flag = read_bit(reader, spec)?;
-    }
-    let mut color_info = None;
-    if read_bit(reader, spec)? {
-        let _video_format = read_bits_u8(reader, 3, spec)?;
-        let video_full_range_flag = read_bit(reader, spec)?;
-        if read_bit(reader, spec)? {
-            color_info = Some(H264ColorInfo {
-                colour_primaries: u16::from(read_bits_u8(reader, 8, spec)?),
-                transfer_characteristics: u16::from(read_bits_u8(reader, 8, spec)?),
-                matrix_coefficients: u16::from(read_bits_u8(reader, 8, spec)?),
-                full_range_flag: video_full_range_flag,
-            });
-        }
-    }
-    if read_bit(reader, spec)? {
-        let _chroma_sample_loc_type_top_field = read_ue(reader, spec)?;
-        let _chroma_sample_loc_type_bottom_field = read_ue(reader, spec)?;
-    }
-    let timing_info_present_flag = read_bit(reader, spec)?;
-    let mut num_units_in_tick = None;
-    let mut time_scale = None;
-    if timing_info_present_flag {
-        num_units_in_tick = Some(read_bits_u32(reader, 32, spec)?);
-        time_scale = Some(read_bits_u32(reader, 32, spec)?);
-        let _fixed_frame_rate_flag = read_bit(reader, spec)?;
-    }
-    let nal_hrd_parameters_present_flag = read_bit(reader, spec)?;
-    if nal_hrd_parameters_present_flag {
-        skip_hrd_parameters(reader, spec)?;
-    }
-    let vcl_hrd_parameters_present_flag = read_bit(reader, spec)?;
-    if vcl_hrd_parameters_present_flag {
-        skip_hrd_parameters(reader, spec)?;
-    }
-    if nal_hrd_parameters_present_flag || vcl_hrd_parameters_present_flag {
-        let _low_delay_hrd_flag = read_bit(reader, spec)?;
-    }
-    let pic_struct_present_flag = read_bit(reader, spec)?;
-    if read_bit(reader, spec)? {
-        skip_bitstream_restrictions(reader, spec)?;
-    }
-    Ok((
-        num_units_in_tick,
-        time_scale,
-        pic_struct_present_flag,
-        pixel_aspect_ratio,
-        color_info,
-    ))
-}
-
-fn skip_hrd_parameters<R>(reader: &mut BitReader<R>, spec: &str) -> Result<(), MuxError>
-where
-    R: Read,
-{
-    let cpb_cnt_minus1 = read_ue(reader, spec)?;
-    let _bit_rate_scale = read_bits_u8(reader, 4, spec)?;
-    let _cpb_size_scale = read_bits_u8(reader, 4, spec)?;
-    for _ in 0..=cpb_cnt_minus1 {
-        let _bit_rate_value_minus1 = read_ue(reader, spec)?;
-        let _cpb_size_value_minus1 = read_ue(reader, spec)?;
-        let _cbr_flag = read_bit(reader, spec)?;
-    }
-    let _initial_cpb_removal_delay_length_minus1 = read_bits_u8(reader, 5, spec)?;
-    let _cpb_removal_delay_length_minus1 = read_bits_u8(reader, 5, spec)?;
-    let _dpb_output_delay_length_minus1 = read_bits_u8(reader, 5, spec)?;
-    let _time_offset_length = read_bits_u8(reader, 5, spec)?;
-    Ok(())
-}
-
-fn skip_bitstream_restrictions<R>(reader: &mut BitReader<R>, spec: &str) -> Result<(), MuxError>
-where
-    R: Read,
-{
-    let _motion_vectors_over_pic_boundaries_flag = read_bit(reader, spec)?;
-    let _max_bytes_per_pic_denom = read_ue(reader, spec)?;
-    let _max_bits_per_mb_denom = read_ue(reader, spec)?;
-    let _log2_max_mv_length_horizontal = read_ue(reader, spec)?;
-    let _log2_max_mv_length_vertical = read_ue(reader, spec)?;
-    let _max_num_reorder_frames = read_ue(reader, spec)?;
-    let _max_dec_frame_buffering = read_ue(reader, spec)?;
-    Ok(())
-}
-
-fn h264_pixel_aspect_ratio_from_idc(aspect_ratio_idc: u8) -> Option<H264PixelAspectRatio> {
-    let (h_spacing, v_spacing) = match aspect_ratio_idc {
-        1 => (1, 1),
-        2 => (12, 11),
-        3 => (10, 11),
-        4 => (16, 11),
-        5 => (40, 33),
-        6 => (24, 11),
-        7 => (20, 11),
-        8 => (32, 11),
-        9 => (80, 33),
-        10 => (18, 11),
-        11 => (15, 11),
-        12 => (64, 33),
-        13 => (160, 99),
-        14 => (4, 3),
-        15 => (3, 2),
-        16 => (2, 1),
-        _ => return None,
-    };
-    (h_spacing != v_spacing).then_some(H264PixelAspectRatio {
-        h_spacing,
-        v_spacing,
-    })
-}
-
-fn skip_scaling_list<R>(reader: &mut BitReader<R>, size: usize, spec: &str) -> Result<(), MuxError>
-where
-    R: Read,
-{
-    let mut last_scale = 8_i32;
-    let mut next_scale = 8_i32;
-    for _ in 0..size {
-        if next_scale != 0 {
-            let delta_scale = read_se(reader, spec)?;
-            next_scale = (last_scale + delta_scale + 256) % 256;
-        }
-        last_scale = if next_scale == 0 {
-            last_scale
-        } else {
-            next_scale
-        };
-    }
-    Ok(())
-}
-
-fn read_bit<R>(reader: &mut BitReader<R>, spec: &str) -> Result<bool, MuxError>
-where
-    R: Read,
-{
-    read_bit_labeled(reader, spec, "H.264")
-}
-
-fn read_bits_u8<R>(reader: &mut BitReader<R>, width: usize, spec: &str) -> Result<u8, MuxError>
-where
-    R: Read,
-{
-    read_bits_u8_labeled(reader, width, spec, "H.264")
-}
-
-fn read_bits_u16<R>(reader: &mut BitReader<R>, width: usize, spec: &str) -> Result<u16, MuxError>
-where
-    R: Read,
-{
-    read_bits_u16_labeled(reader, width, spec, "H.264")
-}
-
-fn read_bits_u32<R>(reader: &mut BitReader<R>, width: usize, spec: &str) -> Result<u32, MuxError>
-where
-    R: Read,
-{
-    read_bits_u32_labeled(reader, width, spec, "H.264")
-}
-
-fn read_ue<R>(reader: &mut BitReader<R>, spec: &str) -> Result<u32, MuxError>
-where
-    R: Read,
-{
-    read_ue_labeled(reader, spec, "H.264")
-}
-
-fn read_se<R>(reader: &mut BitReader<R>, spec: &str) -> Result<i32, MuxError>
-where
-    R: Read,
-{
-    read_se_labeled(reader, spec, "H.264")
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::mux::mp4::visual_sample_entry_immediate_children;
-
-    fn decode_hex(bytes: &str) -> Vec<u8> {
-        assert_eq!(bytes.len() % 2, 0);
-        bytes
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|chunk| {
-                let text = std::str::from_utf8(chunk).unwrap();
-                u8::from_str_radix(text, 16).unwrap()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn build_h264_sample_entry_from_avc_config_includes_default_colr_when_requested() {
-        let avcc = AVCDecoderConfiguration {
-            configuration_version: 1,
-            profile: 100,
-            profile_compatibility: 0,
-            level: 13,
-            length_size_minus_one: 3,
-            num_of_sequence_parameter_sets: 1,
-            sequence_parameter_sets: vec![AVCParameterSet {
-                length: 24,
-                nal_unit: decode_hex("6764000DAC34E505067E7840000019000005DAA3C50A4580"),
-            }],
-            num_of_picture_parameter_sets: 1,
-            picture_parameter_sets: vec![AVCParameterSet {
-                length: 5,
-                nal_unit: decode_hex("68EEB2C8B0"),
-            }],
-            high_profile_fields_enabled: true,
-            chroma_format: 1,
-            bit_depth_luma_minus8: 0,
-            bit_depth_chroma_minus8: 0,
-            num_of_sequence_parameter_set_ext: 0,
-            sequence_parameter_sets_ext: Vec::new(),
-        };
-
-        let (sample_entry_box, _, _) =
-            build_h264_sample_entry_from_avc_config_with_options(&avcc, "test", true).unwrap();
-        let child_boxes = visual_sample_entry_immediate_children(&sample_entry_box).unwrap();
-        assert!(
-            child_boxes
-                .iter()
-                .any(|child_box| child_box.get(4..8) == Some(&b"colr"[..]))
-        );
-    }
-
-    #[test]
-    fn default_raw_h264_sample_timing_uses_25_fps_cadence() {
-        assert_eq!(default_raw_h264_sample_timing(), (25_000, 1_000));
-    }
-}
+#[path = "../../../tests/unit/mux/demux/h264.rs"]
+mod tests;

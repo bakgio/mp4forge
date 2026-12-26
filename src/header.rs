@@ -17,6 +17,14 @@ pub const SMALL_HEADER_SIZE: u64 = 8;
 /// Byte width of an MP4 box header that carries a 64-bit size.
 pub const LARGE_HEADER_SIZE: u64 = 16;
 
+pub(crate) fn box_header_size_for_payload(payload_size: u64) -> u64 {
+    if payload_size > u64::from(u32::MAX) - SMALL_HEADER_SIZE {
+        LARGE_HEADER_SIZE
+    } else {
+        SMALL_HEADER_SIZE
+    }
+}
+
 /// Physical header layout used by a serialized box header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderForm {
@@ -162,31 +170,22 @@ impl BoxInfo {
         }
     }
 
+    fn normalized(&self) -> Result<Self, HeaderError> {
+        let header_size = self.header_form().header_size();
+        let normalized = self.with_header_size(header_size);
+        normalized.payload_size()?;
+        Ok(normalized)
+    }
+
     /// Writes the header and returns normalized metadata that reflects the written form.
     pub fn write<W>(&self, writer: &mut W) -> Result<Self, HeaderError>
     where
         W: Write + Seek,
     {
-        let offset = writer.stream_position()?;
-        let encoded = self.encode();
-        writer.write_all(&encoded)?;
-
-        let prior_payload =
-            self.size
-                .checked_sub(self.header_size)
-                .ok_or(HeaderError::SizeUnderflow {
-                    size: self.size,
-                    header_size: self.header_size,
-                })?;
-
-        Ok(Self {
-            offset,
-            size: prior_payload + encoded.len() as u64,
-            header_size: encoded.len() as u64,
-            box_type: self.box_type,
-            extend_to_eof: self.extend_to_eof,
-            lookup_context: self.lookup_context,
-        })
+        let mut info = self.normalized()?;
+        info.offset = writer.stream_position()?;
+        writer.write_all(&info.encode())?;
+        Ok(info)
     }
 
     /// Writes the header through the additive Tokio-based async library surface and returns
@@ -197,26 +196,10 @@ impl BoxInfo {
     where
         W: AsyncWriteSeek,
     {
-        let offset = writer.stream_position().await?;
-        let encoded = self.encode();
-        writer.write_all(&encoded).await?;
-
-        let prior_payload =
-            self.size
-                .checked_sub(self.header_size)
-                .ok_or(HeaderError::SizeUnderflow {
-                    size: self.size,
-                    header_size: self.header_size,
-                })?;
-
-        Ok(Self {
-            offset,
-            size: prior_payload + encoded.len() as u64,
-            header_size: encoded.len() as u64,
-            box_type: self.box_type,
-            extend_to_eof: self.extend_to_eof,
-            lookup_context: self.lookup_context,
-        })
+        let mut info = self.normalized()?;
+        info.offset = writer.stream_position().await?;
+        writer.write_all(&info.encode()).await?;
+        Ok(info)
     }
 
     /// Reads a header from the current stream position.

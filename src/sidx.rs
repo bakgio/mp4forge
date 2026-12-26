@@ -1,8 +1,11 @@
 //! Top-level `sidx` helpers for fragmented MP4 files.
 //!
-//! These helpers keep `mp4forge`'s existing box extraction and rewrite surfaces unchanged while
-//! exposing the file-level defaults needed to analyze fragmented files, build typed update plans,
-//! and apply those plans without disturbing unrelated bytes.
+//! Use [`analyze_top_level_sidx_update`] to inspect timing before refreshing the index.
+//! A unit-rate media edit counts the visible portion of each sample, including reordered
+//! video frames. A leading empty edit shifts the earliest presentation and access times
+//! without increasing segment duration or changing decode timestamps.
+
+pub(crate) mod relocation;
 
 use std::error::Error;
 use std::fmt;
@@ -12,9 +15,10 @@ use crate::FourCc;
 #[cfg(feature = "async")]
 use crate::async_io::{AsyncReadSeek, AsyncWriteSeek};
 use crate::boxes::iso14496_12::{
-    Mdhd, Sidx, SidxReference, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
-    TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT, TRUN_SAMPLE_DURATION_PRESENT, Tfdt, Tfhd, Tkhd,
-    Trex, Trun,
+    Elst, Mdhd, Mvhd, Sidx, SidxReference, Styp, TFHD_DEFAULT_SAMPLE_DURATION_PRESENT,
+    TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT, TRUN_FIRST_SAMPLE_FLAGS_PRESENT,
+    TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT, TRUN_SAMPLE_DURATION_PRESENT,
+    TRUN_SAMPLE_FLAGS_PRESENT, Tfdt, Tfhd, Tkhd, Trex, Trun,
 };
 #[cfg(feature = "async")]
 use crate::codec::unmarshal_async;
@@ -22,7 +26,8 @@ use crate::codec::{CodecBox, CodecError, ImmutableBox, MutableBox, marshal, unma
 use crate::extract::{ExtractError, extract_box_as, extract_boxes};
 #[cfg(feature = "async")]
 use crate::extract::{extract_box_as_async, extract_boxes_async};
-use crate::header::{BoxInfo, HeaderError, LARGE_HEADER_SIZE, SMALL_HEADER_SIZE};
+use crate::fragment_time::PresentationEdit;
+use crate::header::{BoxInfo, HeaderError, box_header_size_for_payload};
 use crate::walk::BoxPath;
 #[cfg(feature = "async")]
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -49,12 +54,14 @@ const SOUN: FourCc = FourCc::from_bytes(*b"soun");
 
 #[derive(Clone)]
 struct InitTrackInfo {
+    trak: BoxInfo,
     track_id: u32,
     handler_type: Option<FourCc>,
     timescale: u32,
 }
 
 struct InitAnalysis {
+    edit: PresentationEdit,
     timing_track: SidxTimingTrackInfo,
     trex: Trex,
 }
@@ -70,6 +77,7 @@ struct SegmentAccumulator {
 #[derive(Clone)]
 struct ExistingTopLevelSidxInternal {
     public: ExistingTopLevelSidx,
+    decoded: Sidx,
 }
 
 /// File-level analysis data needed to derive the default inputs for a top-level `sidx` refresh.
@@ -105,14 +113,66 @@ pub struct SidxMediaSegment {
     pub moof_count: usize,
     /// Number of covered fragments that contributed timing from the selected track.
     pub timing_fragment_count: usize,
-    /// Presentation time for the grouped segment in the selected track timescale.
-    pub presentation_time: u64,
+    /// Earliest presentation time after composition offsets, media trimming and a leading empty edit.
+    pub presentation_time: i128,
+    /// Whether the first selected-track sample is a sync sample.
+    pub starts_with_sap: bool,
+    /// Presentation time of the first sync sample in decode order, if any.
+    pub first_sap_time: Option<i128>,
+    /// Stream access point type to serialize, or zero when unknown.
+    pub sap_type: u32,
     /// Base decode time for the grouped segment in the selected track timescale.
     pub base_decode_time: u64,
     /// Total duration contributed by the selected track across the grouped segment.
     pub duration: u64,
     /// Total serialized size of the grouped media segment in bytes.
     pub size: u64,
+}
+
+impl SidxMediaSegment {
+    fn retain_sap_type(
+        &mut self,
+        indexes: &[ExistingTopLevelSidxInternal],
+        track: &SidxTimingTrackInfo,
+        index: usize,
+    ) {
+        let [existing] = indexes else {
+            return;
+        };
+        let Some(reference) = existing.decoded.references.get(index) else {
+            return;
+        };
+        if existing.decoded.reference_id == track.track_id
+            && existing.decoded.timescale == track.timescale
+            && existing.public.segment_starts.get(index) == Some(&self.first_box.offset())
+            && u64::from(reference.referenced_size) == self.size
+            && u64::from(reference.subsegment_duration) == self.duration
+            && self.first_sap_time.is_some()
+            && self.starts_with_sap == reference.starts_with_sap
+            && self.sap_delta_time().ok() == Some(reference.sap_delta_time)
+            && (1..=6).contains(&reference.sap_type)
+        {
+            self.sap_type = reference.sap_type;
+        }
+    }
+
+    fn sap_delta_time(&self) -> Result<u32, SidxAnalysisError> {
+        let Some(time) = self.first_sap_time else {
+            return Ok(0);
+        };
+        time.checked_sub(self.presentation_time)
+            .and_then(|delta| u32::try_from(delta).ok())
+            .filter(|&delta| delta <= 0x0fff_ffff)
+            .ok_or(SidxAnalysisError::NumericOverflow {
+                field_name: "sidx SAP delta time",
+            })
+    }
+}
+
+fn unsigned_ept(time: i128) -> Result<u64, SidxAnalysisError> {
+    u64::try_from(time).map_err(|_| SidxAnalysisError::NumericOverflow {
+        field_name: "sidx earliest presentation time",
+    })
 }
 
 /// Placement data for replacing or inserting a top-level `sidx`.
@@ -789,15 +849,10 @@ where
 
     let mut analyzed_segments = Vec::with_capacity(segments.len());
     for (segment_index, segment) in segments.iter().enumerate() {
-        analyzed_segments.push(analyze_segment(
-            reader,
-            segment_index + 1,
-            segment,
-            init.timing_track.track_id,
-            &init.trex,
-        )?);
+        let mut analyzed = analyze_segment(reader, segment_index + 1, segment, &init)?;
+        analyzed.retain_sap_type(&existing_top_level_sidxs, &init.timing_track, segment_index);
+        analyzed_segments.push(analyzed);
     }
-
     Ok(TopLevelSidxUpdateAnalysis {
         timing_track: init.timing_track,
         placement: TopLevelSidxPlacement {
@@ -860,18 +915,10 @@ where
 
     let mut analyzed_segments = Vec::with_capacity(segments.len());
     for (segment_index, segment) in segments.iter().enumerate() {
-        analyzed_segments.push(
-            analyze_segment_async(
-                reader,
-                segment_index + 1,
-                segment,
-                init.timing_track.track_id,
-                &init.trex,
-            )
-            .await?,
-        );
+        let mut analyzed = analyze_segment_async(reader, segment_index + 1, segment, &init).await?;
+        analyzed.retain_sap_type(&existing_top_level_sidxs, &init.timing_track, segment_index);
+        analyzed_segments.push(analyzed);
     }
-
     Ok(TopLevelSidxUpdateAnalysis {
         timing_track: init.timing_track,
         placement: TopLevelSidxPlacement {
@@ -927,10 +974,10 @@ pub fn build_top_level_sidx_plan(
 
     let mut sidx = Sidx::default();
     sidx.set_version(1);
-    sidx.reference_id = 1;
+    sidx.reference_id = analysis.timing_track.track_id;
     sidx.timescale = analysis.timing_track.timescale;
     sidx.earliest_presentation_time_v1 = if options.non_zero_ept {
-        analysis.segments[0].presentation_time
+        unsigned_ept(analysis.segments[0].presentation_time)?
     } else {
         0
     };
@@ -969,9 +1016,9 @@ pub fn build_top_level_sidx_plan(
             reference_type: false,
             referenced_size: target_size,
             subsegment_duration,
-            starts_with_sap: true,
-            sap_type: 1,
-            sap_delta_time: 0,
+            starts_with_sap: segment.starts_with_sap,
+            sap_type: segment.sap_type,
+            sap_delta_time: segment.sap_delta_time()?,
         });
         entries.push(TopLevelSidxEntryPlan {
             entry_index: (index + 1) as u32,
@@ -1044,8 +1091,8 @@ where
 /// Applies a deterministic top-level `sidx` plan to a fragmented file and writes the updated bytes
 /// to `writer`.
 ///
-/// The helper only rewrites the planned top-level `sidx` span. All other bytes are copied through
-/// verbatim.
+/// When the index changes size, the writer also relocates fragment data offsets and
+/// random-access table entries to their new file positions.
 pub fn apply_top_level_sidx_plan<R, W>(
     reader: &mut R,
     mut writer: W,
@@ -1069,17 +1116,19 @@ where
     let rewritten = build_rewritten_sidx(plan, write_offset, removed_size)?;
     let input_end = reader.seek(SeekFrom::End(0))?;
     let removed_end = checked_add_rewrite(write_offset, removed_size, "planned removed span end")?;
-    let trailing_size =
-        input_end
-            .checked_sub(removed_end)
-            .ok_or(SidxRewriteError::NumericOverflow {
-                field_name: "trailing rewrite bytes",
-            })?;
-
-    copy_range_exact(reader, &mut writer, 0, write_offset)?;
-    writer.write_all(&rewritten.bytes)?;
-    copy_range_exact(reader, &mut writer, removed_end, trailing_size)?;
-
+    let mut edits = relocation::collect(
+        reader,
+        write_offset,
+        removed_size,
+        rewritten.applied.info.size(),
+    )?;
+    edits.push(relocation::Edit {
+        offset: write_offset,
+        end: removed_end,
+        bytes: rewritten.bytes,
+    });
+    relocation::apply(reader, &mut writer, edits, input_end)?;
+    writer.flush()?;
     Ok(rewritten.applied)
 }
 
@@ -1098,8 +1147,8 @@ pub fn apply_top_level_sidx_plan_bytes(
 /// Applies a deterministic top-level `sidx` plan through the additive Tokio-based async library
 /// surface and writes the updated bytes to `writer`.
 ///
-/// The helper only rewrites the planned top-level `sidx` span. All other bytes are copied through
-/// verbatim.
+/// When the index changes size, the writer also relocates fragment data offsets and
+/// random-access table entries to their new file positions.
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 pub async fn apply_top_level_sidx_plan_async<R, W>(
@@ -1125,17 +1174,32 @@ where
     let rewritten = build_rewritten_sidx(plan, write_offset, removed_size)?;
     let input_end = reader.seek(SeekFrom::End(0)).await?;
     let removed_end = checked_add_rewrite(write_offset, removed_size, "planned removed span end")?;
-    let trailing_size =
-        input_end
-            .checked_sub(removed_end)
-            .ok_or(SidxRewriteError::NumericOverflow {
-                field_name: "trailing rewrite bytes",
-            })?;
-
-    copy_range_exact_async(reader, writer, 0, write_offset).await?;
-    writer.write_all(&rewritten.bytes).await?;
-    copy_range_exact_async(reader, writer, removed_end, trailing_size).await?;
-
+    let mut edits = relocation::collect_async(
+        reader,
+        write_offset,
+        removed_size,
+        rewritten.applied.info.size(),
+    )
+    .await?;
+    edits.push(relocation::Edit {
+        offset: write_offset,
+        end: removed_end,
+        bytes: rewritten.bytes,
+    });
+    edits.sort_unstable_by_key(|edit| edit.offset);
+    let mut cursor = 0;
+    for edit in edits {
+        copy_range_exact_async(
+            reader,
+            writer,
+            cursor,
+            relocation::span(cursor, edit.offset)?,
+        )
+        .await?;
+        writer.write_all(&edit.bytes).await?;
+        cursor = edit.end;
+    }
+    copy_range_exact_async(reader, writer, cursor, relocation::span(cursor, input_end)?).await?;
     Ok(rewritten.applied)
 }
 
@@ -1193,13 +1257,31 @@ where
         let mdhd = require_single_nested_child_as::<_, Mdhd>(reader, &trak, MDIA, MDHD)?;
         let handler_type = extract_optional_handler_type(reader, &trak)?;
         tracks.push(InitTrackInfo {
+            trak,
             track_id: tkhd.track_id,
             handler_type,
             timescale: mdhd.timescale,
         });
     }
 
-    let timing_track = select_timing_track(&tracks)?;
+    let (timing_track, trak) = select_timing_track(&tracks)?;
+    let edits = extract_box_as::<_, Elst>(
+        reader,
+        Some(&trak),
+        BoxPath::from([FourCc::from_bytes(*b"edts"), FourCc::from_bytes(*b"elst")]),
+    )?;
+    let movie_scale = if edits.iter().any(PresentationEdit::has_delay) {
+        extract_box_as::<_, Mvhd>(
+            reader,
+            Some(moov),
+            BoxPath::from([FourCc::from_bytes(*b"mvhd")]),
+        )?
+        .first()
+        .map_or(0, |h| h.timescale)
+    } else {
+        0
+    };
+    let edit = PresentationEdit::from_lists(&edits, movie_scale, timing_track.timescale)?;
     let trex = extract_box_as::<_, Trex>(reader, Some(&mvex), BoxPath::from([TREX]))?
         .into_iter()
         .find(|entry| entry.track_id == timing_track.track_id)
@@ -1207,7 +1289,11 @@ where
             track_id: timing_track.track_id,
         })?;
 
-    Ok(InitAnalysis { timing_track, trex })
+    Ok(InitAnalysis {
+        timing_track,
+        trex,
+        edit,
+    })
 }
 
 #[cfg(feature = "async")]
@@ -1231,13 +1317,33 @@ where
             require_single_nested_child_as_async::<_, Mdhd>(reader, &trak, MDIA, MDHD).await?;
         let handler_type = extract_optional_handler_type_async(reader, &trak).await?;
         tracks.push(InitTrackInfo {
+            trak,
             track_id: tkhd.track_id,
             handler_type,
             timescale: mdhd.timescale,
         });
     }
 
-    let timing_track = select_timing_track(&tracks)?;
+    let (timing_track, trak) = select_timing_track(&tracks)?;
+    let edits = extract_box_as_async::<_, Elst>(
+        reader,
+        Some(&trak),
+        BoxPath::from([FourCc::from_bytes(*b"edts"), FourCc::from_bytes(*b"elst")]),
+    )
+    .await?;
+    let movie_scale = if edits.iter().any(PresentationEdit::has_delay) {
+        extract_box_as_async::<_, Mvhd>(
+            reader,
+            Some(moov),
+            BoxPath::from([FourCc::from_bytes(*b"mvhd")]),
+        )
+        .await?
+        .first()
+        .map_or(0, |h| h.timescale)
+    } else {
+        0
+    };
+    let edit = PresentationEdit::from_lists(&edits, movie_scale, timing_track.timescale)?;
     let trex = extract_box_as_async::<_, Trex>(reader, Some(&mvex), BoxPath::from([TREX]))
         .await?
         .into_iter()
@@ -1246,10 +1352,16 @@ where
             track_id: timing_track.track_id,
         })?;
 
-    Ok(InitAnalysis { timing_track, trex })
+    Ok(InitAnalysis {
+        timing_track,
+        trex,
+        edit,
+    })
 }
 
-fn select_timing_track(tracks: &[InitTrackInfo]) -> Result<SidxTimingTrackInfo, SidxAnalysisError> {
+fn select_timing_track(
+    tracks: &[InitTrackInfo],
+) -> Result<(SidxTimingTrackInfo, BoxInfo), SidxAnalysisError> {
     let track = tracks
         .iter()
         .find(|track| track.handler_type == Some(VIDE))
@@ -1257,11 +1369,14 @@ fn select_timing_track(tracks: &[InitTrackInfo]) -> Result<SidxTimingTrackInfo, 
         .or_else(|| tracks.first())
         .ok_or(SidxAnalysisError::MissingTracks)?;
 
-    Ok(SidxTimingTrackInfo {
-        track_id: track.track_id,
-        handler_type: track.handler_type,
-        timescale: track.timescale,
-    })
+    Ok((
+        SidxTimingTrackInfo {
+            track_id: track.track_id,
+            handler_type: track.handler_type,
+            timescale: track.timescale,
+        },
+        track.trak,
+    ))
 }
 
 fn extract_optional_handler_type<R>(
@@ -1491,68 +1606,19 @@ fn group_media_segments<R>(
 where
     R: Read + Seek,
 {
-    let mut segments = Vec::new();
-    let mut existing_top_level_sidxs = Vec::new();
-    let mut previous_box_type = None;
-
-    for info in root_boxes {
-        match info.box_type() {
-            STYP => {
-                start_segment(&mut segments, *info);
-                add_segment_size(
-                    segments.last_mut().unwrap(),
-                    info.size(),
-                    "media segment size",
-                )?;
-            }
-            SIDX => {
-                if segments.is_empty() && previous_box_type != Some(MDAT) {
-                    let decoded = read_payload_as::<_, Sidx>(reader, info)?;
-                    let internal = analyze_existing_top_level_sidx(info, &decoded)?;
-                    existing_top_level_sidxs.push(internal);
-                } else if previous_box_type == Some(STYP)
-                    && segments.last().is_some_and(is_pending_styp_prelude_segment)
-                {
-                    let decoded = read_payload_as::<_, Sidx>(reader, info)?;
-                    let internal = analyze_existing_top_level_sidx(info, &decoded)?;
-                    existing_top_level_sidxs.push(internal);
-                    segments.pop();
-                } else if previous_box_type == Some(MDAT) {
-                    start_segment(&mut segments, *info);
-                    let segment = segments.last_mut().unwrap();
-                    segment.segment_sidx_count = 1;
-                    add_segment_size(segment, info.size(), "media segment size")?;
-                } else if let Some(segment) = segments.last_mut() {
-                    if segment.segment_sidx_count == 0 {
-                        add_segment_size(segment, info.size(), "media segment size")?;
-                    }
-                    segment.segment_sidx_count += 1;
-                }
-            }
-            EMSG | MOOF => {
-                if should_start_segment(info.offset(), segments.len(), &existing_top_level_sidxs) {
-                    start_segment(&mut segments, *info);
-                }
-
-                if let Some(segment) = segments.last_mut() {
-                    add_segment_size(segment, info.size(), "media segment size")?;
-                    if info.box_type() == MOOF {
-                        segment.moofs.push(*info);
-                    }
-                }
-            }
-            MDAT => {
-                if let Some(segment) = segments.last_mut() {
-                    add_segment_size(segment, info.size(), "media segment size")?;
-                }
-            }
-            _ => {}
-        }
-
-        previous_box_type = Some(info.box_type());
+    let mut groups = SegmentGrouping::default();
+    for (i, info) in root_boxes.iter().enumerate() {
+        let chunk =
+            info.box_type() == STYP && is_chunk_marker(&read_payload_as::<_, Styp>(reader, info)?);
+        let index = if groups.needs_index(info) {
+            let decoded = read_payload_as::<_, Sidx>(reader, info)?;
+            Some(analyze_existing_top_level_sidx(info, decoded)?)
+        } else {
+            None
+        };
+        groups.push(info, chunk, index, &root_boxes[i + 1..])?;
     }
-
-    Ok((segments, existing_top_level_sidxs))
+    Ok((groups.segments, groups.indexes))
 }
 
 #[cfg(feature = "async")]
@@ -1563,68 +1629,149 @@ async fn group_media_segments_async<R>(
 where
     R: AsyncReadSeek,
 {
-    let mut segments = Vec::new();
-    let mut existing_top_level_sidxs = Vec::new();
-    let mut previous_box_type = None;
+    let mut groups = SegmentGrouping::default();
+    for (i, info) in root_boxes.iter().enumerate() {
+        let chunk = info.box_type() == STYP
+            && is_chunk_marker(&read_payload_as_async::<_, Styp>(reader, info).await?);
+        let index = if groups.needs_index(info) {
+            let decoded = read_payload_as_async::<_, Sidx>(reader, info).await?;
+            Some(analyze_existing_top_level_sidx(info, decoded)?)
+        } else {
+            None
+        };
+        groups.push(info, chunk, index, &root_boxes[i + 1..])?;
+    }
+    Ok((groups.segments, groups.indexes))
+}
 
-    for info in root_boxes {
+fn is_chunk_marker(styp: &Styp) -> bool {
+    !styp.has_brand(FourCc::from_bytes(*b"cmfs"))
+        && [*b"cmfl", *b"cmfr", *b"cmff"]
+            .into_iter()
+            .any(|b| styp.has_brand(FourCc::from_bytes(b)))
+}
+
+#[derive(Default)]
+struct SegmentGrouping {
+    segments: Vec<SegmentAccumulator>,
+    indexes: Vec<ExistingTopLevelSidxInternal>,
+    previous: Option<FourCc>,
+}
+
+impl SegmentGrouping {
+    fn needs_index(&self, info: &BoxInfo) -> bool {
+        info.box_type() == SIDX
+            && ((self.segments.is_empty() && self.previous != Some(MDAT))
+                || (self.previous == Some(STYP)
+                    && self
+                        .segments
+                        .last()
+                        .is_some_and(is_pending_styp_prelude_segment)))
+    }
+
+    fn push(
+        &mut self,
+        info: &BoxInfo,
+        chunk: bool,
+        index: Option<ExistingTopLevelSidxInternal>,
+        following: &[BoxInfo],
+    ) -> Result<(), SidxAnalysisError> {
+        let start = should_start_segment(info.offset(), self.segments.len(), &self.indexes);
         match info.box_type() {
             STYP => {
-                start_segment(&mut segments, *info);
-                add_segment_size(
-                    segments.last_mut().unwrap(),
-                    info.size(),
-                    "media segment size",
-                )?;
+                if chunk
+                    && !start
+                    && let Some(segment) = self.segments.last_mut()
+                    && !segment.moofs.is_empty()
+                {
+                    extend_segment(segment, info)?;
+                } else {
+                    start_segment(&mut self.segments, *info);
+                }
             }
             SIDX => {
-                if segments.is_empty() && previous_box_type != Some(MDAT) {
-                    let decoded = read_payload_as_async::<_, Sidx>(reader, info).await?;
-                    let internal = analyze_existing_top_level_sidx(info, &decoded)?;
-                    existing_top_level_sidxs.push(internal);
-                } else if previous_box_type == Some(STYP)
-                    && segments.last().is_some_and(is_pending_styp_prelude_segment)
-                {
-                    let decoded = read_payload_as_async::<_, Sidx>(reader, info).await?;
-                    let internal = analyze_existing_top_level_sidx(info, &decoded)?;
-                    existing_top_level_sidxs.push(internal);
-                    segments.pop();
-                } else if previous_box_type == Some(MDAT) {
-                    start_segment(&mut segments, *info);
-                    let segment = segments.last_mut().unwrap();
-                    segment.segment_sidx_count = 1;
-                    add_segment_size(segment, info.size(), "media segment size")?;
-                } else if let Some(segment) = segments.last_mut() {
-                    if segment.segment_sidx_count == 0 {
-                        add_segment_size(segment, info.size(), "media segment size")?;
+                if let Some(index) = index {
+                    // A lone leading styp can also prefix a file-level index. Only treat
+                    // a prefixed index as local when its range fits a distinct segment.
+                    let prefixed = self.previous == Some(STYP);
+                    if prefixed
+                        && is_local_segment_index(
+                            &index,
+                            following,
+                            self.segments.len() > 1 || !self.indexes.is_empty(),
+                        )
+                    {
+                        self.add_local_index(info)?;
+                    } else {
+                        if prefixed {
+                            self.segments.pop();
+                        }
+                        self.indexes.push(index);
                     }
-                    segment.segment_sidx_count += 1;
+                } else {
+                    if self.previous == Some(MDAT) {
+                        start_segment(&mut self.segments, *info);
+                    }
+                    self.add_local_index(info)?;
                 }
             }
-            EMSG | MOOF => {
-                if should_start_segment(info.offset(), segments.len(), &existing_top_level_sidxs) {
-                    start_segment(&mut segments, *info);
+            EMSG | MOOF | MDAT => {
+                if info.box_type() != MDAT && start {
+                    start_segment(&mut self.segments, *info);
                 }
-
-                if let Some(segment) = segments.last_mut() {
-                    add_segment_size(segment, info.size(), "media segment size")?;
+                if let Some(segment) = self.segments.last_mut() {
+                    extend_segment(segment, info)?;
                     if info.box_type() == MOOF {
                         segment.moofs.push(*info);
                     }
                 }
             }
-            MDAT => {
-                if let Some(segment) = segments.last_mut() {
-                    add_segment_size(segment, info.size(), "media segment size")?;
-                }
-            }
             _ => {}
         }
-
-        previous_box_type = Some(info.box_type());
+        self.previous = Some(info.box_type());
+        Ok(())
     }
 
-    Ok((segments, existing_top_level_sidxs))
+    fn add_local_index(&mut self, info: &BoxInfo) -> Result<(), SidxAnalysisError> {
+        if let Some(segment) = self.segments.last_mut() {
+            extend_segment(segment, info)?;
+            segment.segment_sidx_count += 1;
+        }
+        Ok(())
+    }
+}
+
+fn is_local_segment_index(
+    index: &ExistingTopLevelSidxInternal,
+    following: &[BoxInfo],
+    has_predecessor: bool,
+) -> bool {
+    let boundary = following.iter().position(|b| b.box_type() == STYP);
+    if !has_predecessor && boundary.is_none() {
+        return false;
+    }
+    let media = &following[..boundary.unwrap_or(following.len())];
+    let Some(last) = media.iter().rfind(|b| b.box_type() == MDAT) else {
+        return false;
+    };
+    let Some(reference) = index.decoded.references.last() else {
+        return false;
+    };
+    let Some(start) = index.public.segment_starts.last() else {
+        return false;
+    };
+    let end = start.checked_add(u64::from(reference.referenced_size));
+    end.is_some()
+        && end == last.offset().checked_add(last.size())
+        && media
+            .iter()
+            .find(|b| b.box_type() == MOOF)
+            .is_some_and(|first| index.public.anchor_point <= first.offset())
+        && index
+            .public
+            .segment_starts
+            .iter()
+            .all(|offset| media.binary_search_by_key(offset, BoxInfo::offset).is_ok())
 }
 
 fn is_pending_styp_prelude_segment(segment: &SegmentAccumulator) -> bool {
@@ -1635,10 +1782,13 @@ fn is_pending_styp_prelude_segment(segment: &SegmentAccumulator) -> bool {
 }
 
 fn start_segment(segments: &mut Vec<SegmentAccumulator>, first_box: BoxInfo) {
+    if let Some(previous) = segments.last_mut() {
+        previous.size = first_box.offset() - previous.first_box.offset();
+    }
     segments.push(SegmentAccumulator {
         first_box,
         moofs: Vec::new(),
-        size: 0,
+        size: first_box.size(),
         segment_sidx_count: 0,
     });
 }
@@ -1652,14 +1802,13 @@ fn should_start_segment(
         return segment_count == 0;
     }
 
-    let mut next_segment_index = 0usize;
+    let mut index = segment_count;
     for sidx in existing_top_level_sidxs {
-        for segment_start in &sidx.public.segment_starts {
-            if next_segment_index == segment_count {
-                return box_offset == *segment_start;
-            }
-            next_segment_index += 1;
+        let starts = &sidx.public.segment_starts;
+        if let Some(start) = starts.get(index) {
+            return box_offset == *start;
         }
+        index -= starts.len();
     }
 
     false
@@ -1667,7 +1816,7 @@ fn should_start_segment(
 
 fn analyze_existing_top_level_sidx(
     info: &BoxInfo,
-    sidx: &Sidx,
+    sidx: Sidx,
 ) -> Result<ExistingTopLevelSidxInternal, SidxAnalysisError> {
     if usize::from(sidx.reference_count) != sidx.references.len() {
         return Err(SidxAnalysisError::SidxEntryCountMismatch {
@@ -1701,6 +1850,7 @@ fn analyze_existing_top_level_sidx(
     }
 
     Ok(ExistingTopLevelSidxInternal {
+        decoded: sidx,
         public: ExistingTopLevelSidx {
             info: *info,
             anchor_point,
@@ -1713,8 +1863,7 @@ fn analyze_segment<R>(
     reader: &mut R,
     segment_index: usize,
     segment: &SegmentAccumulator,
-    timing_track_id: u32,
-    trex: &Trex,
+    init: &InitAnalysis,
 ) -> Result<SidxMediaSegment, SidxAnalysisError>
 where
     R: Read + Seek,
@@ -1729,13 +1878,15 @@ where
                 segment_offset: segment.first_box.offset(),
             })?;
 
-    let mut base_decode_time = 0_u64;
-    let mut first_composition_time_offset = 0_i64;
-    let mut duration = 0_u64;
-    let mut timing_fragment_count = 0_usize;
-    let mut matched_any_fragment = false;
-
-    for (fragment_index, moof) in segment.moofs.iter().enumerate() {
+    let timing_track_id = init.timing_track.track_id;
+    let trex = &init.trex;
+    let mut timing = SegmentTiming {
+        trim: init.edit.trim,
+        delay: init.edit.delay,
+        ..Default::default()
+    };
+    let mut timing_fragment_count = 0;
+    for moof in &segment.moofs {
         let trafs = extract_boxes(reader, Some(moof), &[BoxPath::from([TRAF])])?;
         let mut matched_timing_fragment = false;
 
@@ -1745,69 +1896,44 @@ where
                 continue;
             }
 
-            let tfdt = require_single_child_as::<_, Tfdt>(reader, &traf, TFDT).map_err(
-                |error| match error {
-                    SidxAnalysisError::MissingRequiredChild { .. } => {
+            let time = match require_single_child_as::<_, Tfdt>(reader, &traf, TFDT) {
+                Ok(tfdt) => {
+                    crate::fragment_time::FragmentTime::from_tfdt(tfdt.base_media_decode_time())
+                }
+                Err(SidxAnalysisError::MissingRequiredChild { .. }) => {
+                    crate::fragment_time::fallback(reader, &traf)?.ok_or(
                         SidxAnalysisError::MissingTrackFragmentDecodeTime {
                             segment_index,
                             moof_offset: moof.offset(),
                             track_id: timing_track_id,
-                        }
-                    }
-                    other => other,
-                },
-            )?;
+                        },
+                    )?
+                }
+                Err(error) => return Err(error),
+            };
             let truns = extract_box_as::<_, Trun>(reader, Some(&traf), BoxPath::from([TRUN]))?;
 
             if !matched_timing_fragment {
                 timing_fragment_count += 1;
                 matched_timing_fragment = true;
             }
-            matched_any_fragment = true;
-
-            if fragment_index == 0 {
-                base_decode_time = tfdt.base_media_decode_time();
-            }
-
-            for (trun_index, trun) in truns.iter().enumerate() {
+            timing.trim = checked_add(init.edit.trim, time.preroll, "fragment preroll")?;
+            let mut dts = timing.begin_traf(time.start);
+            for trun in &truns {
                 validate_trun_sample_count(trun, moof, timing_track_id)?;
-
-                if fragment_index == 0 && trun_index == 0 && trun.sample_count > 0 {
-                    first_composition_time_offset = effective_first_composition_time_offset(trun)?;
-                }
-
-                duration = checked_add(
-                    duration,
-                    effective_trun_duration(trun, &tfhd, trex),
-                    "segment duration",
-                )?;
+                timing.observe_run(trun, &tfhd, trex, &mut dts)?;
             }
         }
     }
 
-    if !matched_any_fragment {
+    if timing_fragment_count == 0 {
         return Err(SidxAnalysisError::MissingTimingTrackFragments {
             segment_index,
             track_id: timing_track_id,
         });
     }
 
-    let presentation_time = base_decode_time
-        .checked_add_signed(first_composition_time_offset)
-        .ok_or(SidxAnalysisError::NumericOverflow {
-            field_name: "segment presentation time",
-        })?;
-
-    Ok(SidxMediaSegment {
-        first_box: segment.first_box,
-        first_moof_offset: first_moof.offset(),
-        moof_count: segment.moofs.len(),
-        timing_fragment_count,
-        presentation_time,
-        base_decode_time,
-        duration,
-        size: segment.size,
-    })
+    Ok(timing.finish(segment, first_moof, timing_fragment_count))
 }
 
 #[cfg(feature = "async")]
@@ -1815,8 +1941,7 @@ async fn analyze_segment_async<R>(
     reader: &mut R,
     segment_index: usize,
     segment: &SegmentAccumulator,
-    timing_track_id: u32,
-    trex: &Trex,
+    init: &InitAnalysis,
 ) -> Result<SidxMediaSegment, SidxAnalysisError>
 where
     R: AsyncReadSeek,
@@ -1831,13 +1956,15 @@ where
                 segment_offset: segment.first_box.offset(),
             })?;
 
-    let mut base_decode_time = 0_u64;
-    let mut first_composition_time_offset = 0_i64;
-    let mut duration = 0_u64;
-    let mut timing_fragment_count = 0_usize;
-    let mut matched_any_fragment = false;
-
-    for (fragment_index, moof) in segment.moofs.iter().enumerate() {
+    let timing_track_id = init.timing_track.track_id;
+    let trex = &init.trex;
+    let mut timing = SegmentTiming {
+        trim: init.edit.trim,
+        delay: init.edit.delay,
+        ..Default::default()
+    };
+    let mut timing_fragment_count = 0;
+    for moof in &segment.moofs {
         let trafs = extract_boxes_async(reader, Some(moof), &[BoxPath::from([TRAF])]).await?;
         let mut matched_timing_fragment = false;
 
@@ -1847,18 +1974,21 @@ where
                 continue;
             }
 
-            let tfdt = require_single_child_as_async::<_, Tfdt>(reader, &traf, TFDT)
-                .await
-                .map_err(|error| match error {
-                    SidxAnalysisError::MissingRequiredChild { .. } => {
-                        SidxAnalysisError::MissingTrackFragmentDecodeTime {
+            let time = match require_single_child_as_async::<_, Tfdt>(reader, &traf, TFDT).await {
+                Ok(tfdt) => {
+                    crate::fragment_time::FragmentTime::from_tfdt(tfdt.base_media_decode_time())
+                }
+                Err(SidxAnalysisError::MissingRequiredChild { .. }) => {
+                    crate::fragment_time::fallback_async(reader, &traf)
+                        .await?
+                        .ok_or(SidxAnalysisError::MissingTrackFragmentDecodeTime {
                             segment_index,
                             moof_offset: moof.offset(),
                             track_id: timing_track_id,
-                        }
-                    }
-                    other => other,
-                })?;
+                        })?
+                }
+                Err(error) => return Err(error),
+            };
             let truns =
                 extract_box_as_async::<_, Trun>(reader, Some(&traf), BoxPath::from([TRUN])).await?;
 
@@ -1866,51 +1996,23 @@ where
                 timing_fragment_count += 1;
                 matched_timing_fragment = true;
             }
-            matched_any_fragment = true;
-
-            if fragment_index == 0 {
-                base_decode_time = tfdt.base_media_decode_time();
-            }
-
-            for (trun_index, trun) in truns.iter().enumerate() {
+            timing.trim = checked_add(init.edit.trim, time.preroll, "fragment preroll")?;
+            let mut dts = timing.begin_traf(time.start);
+            for trun in &truns {
                 validate_trun_sample_count(trun, moof, timing_track_id)?;
-
-                if fragment_index == 0 && trun_index == 0 && trun.sample_count > 0 {
-                    first_composition_time_offset = effective_first_composition_time_offset(trun)?;
-                }
-
-                duration = checked_add(
-                    duration,
-                    effective_trun_duration(trun, &tfhd, trex),
-                    "segment duration",
-                )?;
+                timing.observe_run(trun, &tfhd, trex, &mut dts)?;
             }
         }
     }
 
-    if !matched_any_fragment {
+    if timing_fragment_count == 0 {
         return Err(SidxAnalysisError::MissingTimingTrackFragments {
             segment_index,
             track_id: timing_track_id,
         });
     }
 
-    let presentation_time = base_decode_time
-        .checked_add_signed(first_composition_time_offset)
-        .ok_or(SidxAnalysisError::NumericOverflow {
-            field_name: "segment presentation time",
-        })?;
-
-    Ok(SidxMediaSegment {
-        first_box: segment.first_box,
-        first_moof_offset: first_moof.offset(),
-        moof_count: segment.moofs.len(),
-        timing_fragment_count,
-        presentation_time,
-        base_decode_time,
-        duration,
-        size: segment.size,
-    })
+    Ok(timing.finish(segment, first_moof, timing_fragment_count))
 }
 
 fn validate_trun_sample_count(
@@ -1946,38 +2048,159 @@ fn validate_trun_sample_count(
     Ok(())
 }
 
-fn effective_first_composition_time_offset(trun: &Trun) -> Result<i64, SidxAnalysisError> {
-    if trun.sample_count == 0 {
-        return Ok(0);
-    }
-    if trun.flags() & TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT == 0 {
-        return Ok(0);
-    }
-
-    if trun.entries.is_empty() {
-        return Err(SidxAnalysisError::NumericOverflow {
-            field_name: "first composition time offset",
-        });
-    }
-
-    Ok(trun.sample_composition_time_offset(0))
+#[derive(Default)]
+struct SegmentTiming {
+    delay: u64,
+    trim: u64,
+    first_tfdt: Option<u64>,
+    first_dts: Option<u64>,
+    earliest: Option<i128>,
+    starts_with_sap: bool,
+    first_sap: Option<i128>,
+    duration: u64,
 }
 
-fn effective_trun_duration(trun: &Trun, tfhd: &Tfhd, trex: &Trex) -> u64 {
-    if trun.flags() & TRUN_SAMPLE_DURATION_PRESENT != 0 {
-        return trun
-            .entries
-            .iter()
-            .map(|entry| u64::from(entry.sample_duration))
-            .sum();
+fn is_sync_sample(flags: u32) -> bool {
+    flags & 0x0001_0000 == 0 && (flags >> 24) & 3 != 1
+}
+
+impl SegmentTiming {
+    fn begin_traf(&mut self, decode_time: u64) -> i128 {
+        self.first_tfdt.get_or_insert(decode_time);
+        i128::from(decode_time)
     }
 
-    let default_sample_duration = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_DURATION_PRESENT != 0 {
-        tfhd.default_sample_duration
-    } else {
-        trex.default_sample_duration
-    };
-    u64::from(trun.sample_count) * u64::from(default_sample_duration)
+    fn finish(
+        self,
+        segment: &SegmentAccumulator,
+        first_moof: BoxInfo,
+        timing_fragment_count: usize,
+    ) -> SidxMediaSegment {
+        let base_decode_time = self.first_dts.or(self.first_tfdt).unwrap_or_default();
+        let earliest = self
+            .earliest
+            .unwrap_or(i128::from(base_decode_time.saturating_sub(self.trim)));
+        SidxMediaSegment {
+            first_box: segment.first_box,
+            first_moof_offset: first_moof.offset(),
+            moof_count: segment.moofs.len(),
+            timing_fragment_count,
+            presentation_time: earliest + i128::from(self.delay),
+            starts_with_sap: self.starts_with_sap,
+            first_sap_time: self.first_sap.map(|time| time + i128::from(self.delay)),
+            sap_type: u32::from(self.first_sap.is_some()),
+            base_decode_time,
+            duration: self.duration,
+            size: segment.size,
+        }
+    }
+
+    // A group of consecutive samples with the same flags and no composition
+    // offsets can be clipped as one interval, even for a count-only trun.
+    fn observe_interval(
+        &mut self,
+        pts: i128,
+        duration: u64,
+        flags: u32,
+    ) -> Result<(), SidxAnalysisError> {
+        let start = pts - i128::from(self.trim);
+        let clipped = if self.trim > 0 {
+            (-start).clamp(0, i128::from(duration)) as u64
+        } else {
+            0
+        };
+        if self.trim > 0 && start < 0 && clipped == duration {
+            return Ok(());
+        }
+        let visible_pts = start + i128::from(clipped);
+        self.duration = checked_add(self.duration, duration - clipped, "segment duration")?;
+        self.earliest = Some(
+            self.earliest
+                .map_or(visible_pts, |old| old.min(visible_pts)),
+        );
+        if is_sync_sample(flags) {
+            self.first_sap.get_or_insert(visible_pts);
+        }
+        Ok(())
+    }
+
+    fn observe_run(
+        &mut self,
+        trun: &Trun,
+        tfhd: &Tfhd,
+        trex: &Trex,
+        dts: &mut i128,
+    ) -> Result<(), SidxAnalysisError> {
+        if trun.sample_count == 0 {
+            return Ok(());
+        }
+        let first_run = self.first_dts.is_none();
+        if first_run {
+            self.first_dts =
+                Some(
+                    u64::try_from(*dts).map_err(|_| SidxAnalysisError::NumericOverflow {
+                        field_name: "base decode time",
+                    })?,
+                );
+        }
+        let default_flags = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT != 0 {
+            tfhd.default_sample_flags
+        } else {
+            trex.default_sample_flags
+        };
+        let default_duration = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_DURATION_PRESENT != 0 {
+            tfhd.default_sample_duration
+        } else {
+            trex.default_sample_duration
+        };
+        let first_flags = if trun.flags() & TRUN_FIRST_SAMPLE_FLAGS_PRESENT != 0 {
+            trun.first_sample_flags
+        } else {
+            default_flags
+        };
+        if first_run {
+            // Access at the decode boundary still depends on the encoded preroll.
+            self.starts_with_sap =
+                is_sync_sample(if trun.flags() & TRUN_SAMPLE_FLAGS_PRESENT != 0 {
+                    trun.entries[0].sample_flags
+                } else {
+                    first_flags
+                });
+        }
+        if trun.entries.is_empty() {
+            let duration = u64::from(default_duration);
+            self.observe_interval(*dts, duration, first_flags)?;
+            *dts += i128::from(duration);
+            if trun.sample_count > 1 {
+                let remaining = duration * u64::from(trun.sample_count - 1);
+                self.observe_interval(*dts, remaining, default_flags)?;
+                *dts += i128::from(remaining);
+            }
+        } else {
+            for (index, entry) in trun.entries.iter().enumerate() {
+                let flags = if trun.flags() & TRUN_SAMPLE_FLAGS_PRESENT != 0 {
+                    entry.sample_flags
+                } else if index == 0 {
+                    first_flags
+                } else {
+                    default_flags
+                };
+                let offset = if trun.flags() & TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT != 0 {
+                    trun.sample_composition_time_offset(index)
+                } else {
+                    0
+                };
+                let duration = if trun.flags() & TRUN_SAMPLE_DURATION_PRESENT != 0 {
+                    entry.sample_duration
+                } else {
+                    default_duration
+                };
+                self.observe_interval(*dts + i128::from(offset), u64::from(duration), flags)?;
+                *dts += i128::from(duration);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn read_payload_as<R, B>(reader: &mut R, info: &BoxInfo) -> Result<B, SidxAnalysisError>
@@ -2004,12 +2227,15 @@ where
     Ok(decoded)
 }
 
-fn add_segment_size(
+fn extend_segment(
     segment: &mut SegmentAccumulator,
-    size: u64,
-    field_name: &'static str,
+    info: &BoxInfo,
 ) -> Result<(), SidxAnalysisError> {
-    segment.size = checked_add(segment.size, size, field_name)?;
+    segment.size = checked_add(
+        info.offset() - segment.first_box.offset(),
+        info.size(),
+        "media segment size",
+    )?;
     Ok(())
 }
 
@@ -2022,14 +2248,6 @@ fn encoded_payload_size(sidx: &Sidx) -> Result<u64, CodecError> {
     let mut payload = Vec::new();
     marshal(&mut payload, sidx, None)?;
     Ok(payload.len() as u64)
-}
-
-fn box_header_size_for_payload(payload_size: u64) -> u64 {
-    if payload_size.saturating_add(SMALL_HEADER_SIZE) > u32::MAX as u64 {
-        LARGE_HEADER_SIZE
-    } else {
-        SMALL_HEADER_SIZE
-    }
 }
 
 struct EncodedRewrittenSidx {

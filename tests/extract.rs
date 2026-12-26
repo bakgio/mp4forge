@@ -78,6 +78,92 @@ use support::{isma_iaec_fixture, oma_dcf_ctr_fixture};
 #[cfg(feature = "async")]
 use tokio::fs::File as TokioFile;
 
+#[cfg(feature = "async")]
+mod pending_reads {
+    use super::*;
+    use std::future::Future;
+    use std::io::{self, SeekFrom};
+    use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+    use tokio::task::JoinHandle;
+
+    struct Reader {
+        data: Cursor<&'static [u8]>,
+        gate: Option<JoinHandle<()>>,
+        yielded: bool,
+    }
+
+    impl AsyncRead for Reader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if let Some(task) = &mut self.gate {
+                match Pin::new(task).poll(cx) {
+                    Poll::Pending => {
+                        self.yielded = true;
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(result) => result.unwrap(),
+                }
+                self.gate = None;
+            }
+            Pin::new(&mut self.data).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncSeek for Reader {
+        fn start_seek(mut self: Pin<&mut Self>, pos: SeekFrom) -> io::Result<()> {
+            Pin::new(&mut self.data).start_seek(pos)
+        }
+
+        fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+            Pin::new(&mut self.data).poll_complete(cx)
+        }
+    }
+
+    async fn check(lookup: impl AsyncFnOnce(&mut Reader, BoxPath) -> usize) {
+        // On this runtime the spawned task can only open the gate after the lookup yields.
+        let mut reader = Reader {
+            data: Cursor::new(b"\0\0\0\x08moov"),
+            gate: Some(tokio::spawn(async {})),
+            yielded: false,
+        };
+        assert_eq!(
+            lookup(&mut reader, BoxPath::from([fourcc("moov")])).await,
+            1
+        );
+        assert!(reader.yielded);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn single_path_lookups_resume_after_pending_read() {
+        check(async |r, path| extract_box_async(r, None, path).await.unwrap().len()).await;
+        check(async |r, path| {
+            extract_box_as_async::<_, Moov>(r, None, path)
+                .await
+                .unwrap()
+                .len()
+        })
+        .await;
+        check(async |r, path| {
+            extract_box_with_payload_async(r, None, path)
+                .await
+                .unwrap()
+                .len()
+        })
+        .await;
+        check(async |r, path| extract_box_bytes_async(r, None, path).await.unwrap().len()).await;
+        check(async |r, path| {
+            extract_box_payload_bytes_async(r, None, path)
+                .await
+                .unwrap()
+                .len()
+        })
+        .await;
+    }
+}
+
 #[test]
 fn extract_boxes_match_exact_wildcard_and_relative_paths() {
     let trak = encode_supported_box(&Trak, &[]);
@@ -1486,11 +1572,17 @@ fn extract_box_as_decodes_compact_metadata_boxes() {
     let mut ssix = Ssix::default();
     ssix.subsegment_count = 1;
     ssix.subsegments = vec![SsixSubsegment {
-        range_count: 1,
-        ranges: vec![SsixRange {
-            level: 3,
-            range_size: 0x44,
-        }],
+        range_count: 2,
+        ranges: vec![
+            SsixRange {
+                level: 3,
+                range_size: 0x44,
+            },
+            SsixRange {
+                level: 4,
+                range_size: 0x22,
+            },
+        ],
     }];
     let ssix = encode_supported_box(&ssix, &[]);
 

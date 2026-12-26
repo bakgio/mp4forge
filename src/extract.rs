@@ -312,7 +312,9 @@ where
 {
     let parent = parent.copied();
     let paths = [path];
-    extract_boxes_async(reader, parent.as_ref(), &paths).await
+    // Keep the traversal future off the caller's stack. These single-path lookups
+    // are nested inside track import, which can exhaust a 1 MiB stack in debug builds.
+    Box::pin(extract_boxes_async(reader, parent.as_ref(), &paths)).await
 }
 
 /// Extracts every box that matches any path in `paths` through the additive Tokio-based async
@@ -370,7 +372,12 @@ where
 {
     let parent = parent.copied();
     let paths = [path];
-    extract_boxes_with_payload_async(reader, parent.as_ref(), &paths).await
+    Box::pin(extract_boxes_with_payload_async(
+        reader,
+        parent.as_ref(),
+        &paths,
+    ))
+    .await
 }
 
 /// Extracts every box that matches any path in `paths` through the additive Tokio-based async
@@ -437,7 +444,7 @@ where
 {
     let parent = parent.copied();
     let paths = [path];
-    extract_boxes_as_async(reader, parent.as_ref(), &paths).await
+    Box::pin(extract_boxes_as_async(reader, parent.as_ref(), &paths)).await
 }
 
 /// Extracts every box that matches any path in `paths` through the additive Tokio-based async
@@ -512,7 +519,7 @@ where
 {
     let parent = parent.copied();
     let paths = [path];
-    extract_boxes_bytes_async(reader, parent.as_ref(), &paths).await
+    Box::pin(extract_boxes_bytes_async(reader, parent.as_ref(), &paths)).await
 }
 
 /// Extracts every box that matches any path in `paths` through the additive Tokio-based async
@@ -577,7 +584,12 @@ where
 {
     let parent = parent.copied();
     let paths = [path];
-    extract_boxes_payload_bytes_async(reader, parent.as_ref(), &paths).await
+    Box::pin(extract_boxes_payload_bytes_async(
+        reader,
+        parent.as_ref(),
+        &paths,
+    ))
+    .await
 }
 
 /// Extracts every box that matches any path in `paths` through the additive Tokio-based async

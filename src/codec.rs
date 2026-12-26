@@ -1253,6 +1253,7 @@ where
 {
     let mut writer = writer;
     if let Some(written) = src.custom_marshal(&mut writer)? {
+        writer.flush()?;
         return Ok(written);
     }
 
@@ -1269,6 +1270,7 @@ where
         });
     }
 
+    encoder.writer.flush()?;
     Ok(encoder.written_bits / 8)
 }
 
@@ -1345,6 +1347,8 @@ async fn try_sync_custom_marshal_fallback_async<W>(
 where
     W: AsyncWriteSeek,
 {
+    // Borrowed custom codecs run inline. Cooperate even with an always-ready writer.
+    tokio::task::consume_budget().await;
     let mut bytes = Vec::new();
     let Some(written) = src.custom_marshal(&mut bytes)? else {
         return Ok(None);
@@ -1558,20 +1562,10 @@ where
     } else {
         reader.seek(SeekFrom::Start(start)).await?;
         let mut decoder = AsyncDecoder::new(reader, payload_size, dst.box_type());
-        let result = decoder
+        decoder
             .decode_box(dst, erase_sync_hooks(hooks))
             .await
-            .map(|read_bits| read_bits / 8);
-        match result {
-            Ok(read_bytes) => Ok(read_bytes),
-            Err(error @ CodecError::UnsupportedVersion { .. }) => {
-                reader.seek(SeekFrom::Start(start)).await?;
-                dst.set_version(original_version);
-                dst.set_flags(original_flags);
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
+            .map(|bits| bits / 8)
     };
 
     match result {
@@ -1607,20 +1601,7 @@ where
     } else {
         reader.seek(SeekFrom::Start(start)).await?;
         let mut decoder = AsyncDecoder::new(reader, payload_size, dst.box_type());
-        let result = decoder
-            .decode_box(dst, hooks)
-            .await
-            .map(|read_bits| read_bits / 8);
-        match result {
-            Ok(read_bytes) => Ok(read_bytes),
-            Err(error @ CodecError::UnsupportedVersion { .. }) => {
-                reader.seek(SeekFrom::Start(start)).await?;
-                dst.set_version(original_version);
-                dst.set_flags(original_flags);
-                Err(error)
-            }
-            Err(error) => Err(error),
-        }
+        decoder.decode_box(dst, hooks).await.map(|bits| bits / 8)
     };
 
     match result {
@@ -1857,10 +1838,12 @@ impl<W: Write> Encoder<W> {
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
-        for byte in bytes {
-            self.writer.write_bits(&[*byte], 8)?;
-            self.written_bits += 8;
+        if self.writer.is_aligned() {
+            self.writer.write_all(bytes)?;
+        } else {
+            self.writer.write_bits(bytes, bytes.len() * 8)?;
         }
+        self.written_bits += bytes.len() as u64 * 8;
         Ok(())
     }
 
@@ -2144,10 +2127,12 @@ impl<'a, W: AsyncWriteSeek> AsyncEncoder<'a, W> {
     }
 
     async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), CodecError> {
-        for byte in bytes {
-            self.writer.write_bits(&[*byte], 8).await?;
-            self.written_bits += 8;
+        if self.writer.is_aligned() {
+            self.writer.write_all(bytes).await?;
+        } else {
+            self.writer.write_bits(bytes, bytes.len() * 8).await?;
         }
+        self.written_bits += bytes.len() as u64 * 8;
         Ok(())
     }
 
@@ -2449,13 +2434,8 @@ impl<'a, R: Read + Seek> Decoder<'a, R> {
         bit_width: u32,
     ) -> Result<u64, CodecError> {
         validate_width(field_name, bit_width)?;
-        let data = self.reader.read_bits(bit_width as usize)?;
+        let value = self.reader.read_unsigned(bit_width)?;
         self.read_bits += u64::from(bit_width);
-
-        let mut value = 0_u64;
-        for byte in data {
-            value = (value << 8) | u64::from(byte);
-        }
         Ok(value)
     }
 
@@ -2913,13 +2893,8 @@ impl<'a, R: AsyncReadSeek> AsyncDecoder<'a, R> {
         bit_width: u32,
     ) -> Result<u64, CodecError> {
         validate_width(field_name, bit_width)?;
-        let data = self.reader.read_bits(bit_width as usize).await?;
+        let value = self.reader.read_unsigned(bit_width).await?;
         self.read_bits += u64::from(bit_width);
-
-        let mut value = 0_u64;
-        for byte in data {
-            value = (value << 8) | u64::from(byte);
-        }
         Ok(value)
     }
 

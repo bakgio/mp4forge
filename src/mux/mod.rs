@@ -1,16 +1,56 @@
-//! Feature-gated mux planning, real MP4 container assembly, and sample-reader helpers.
+//! Assemble tracks into a flat or fragmented MP4 with the `mux` feature.
 //!
-//! The additive `mux` feature exposes two layers:
-//! - low-level staged media-item planning plus payload-copy helpers
-//! - higher-level real MP4 mux helpers that assemble `ftyp`, `moov`, and `mdat`
+//! Build a [`MuxRequest`] from [`MuxTrackSpec`] inputs. Use [`mux_to_path`] for a single file
+//! or [`mux_fragmented_to_paths`] for separate initialization and media files. Select a
+//! [`MuxOutputLayout`] and, if needed, a segment or fragment target with [`MuxDurationMode`].
 //!
-//! Internally, both layers build on one mux event graph that carries stream descriptions, ordered
-//! sample events, and boundary events. The task-level sample-reader helpers live under
-//! [`crate::mux::sample_reader`], the public direct-ingest inspection and export helpers plus the
-//! additive packet-focused report surface live under [`crate::mux::inspect`], the public
-//! elementary sample rewrite helpers and elementary export helpers live under
-//! [`crate::mux::rewrite`], and the real file-backed mux surface builds actual MP4 container
-//! output on top of the same internal event flow.
+//! The CLI accepts one `--track` per input. A plain MP4 path imports all supported tracks.
+//! Append `#video`, `#audio`, `#audio:N`, `#text`, `#text:N` or `#track:ID` to select one track.
+//!
+//! # Input formats
+//!
+//! - MP4 import preserves encoded sample entries, including DTS variants. Fragmented output
+//!   retains extended language tags, track layers, video display matrices and a leading empty
+//!   edit followed by a unit-rate media edit.
+//! - Local DASH supports self-contained MP4 representations with `BaseURL` and `SegmentBase`.
+//!   Declared initialization and index ranges are inclusive, must not overlap and must contain
+//!   a complete `moov` and `sidx`, respectively. This mode excludes external initialization files
+//!   and standalone subtitle sidecars. Period durations and presentation offsets select the
+//!   samples of a shared file. For local MP4 segments addressed by `SegmentTemplate` or
+//!   `SegmentList`, text cues are clipped to the period while audio and video retain their
+//!   decoder preroll. A representation language overrides its adaptation set language.
+//!   Regional tags are preserved in an extended language box.
+//! - AVI supports selected audio streams and H.263, JPEG, PNG, MPEG-4 Part 2 and H.264 video.
+//!   MPEG-PS and MPEG-TS support MPEG audio and MPEG-4 Part 2, H.264, HEVC and VVC video.
+//!   MPEG-PS also supports LPCM. MPEG-TS also supports MPEG-2, AV1, AVS3, AAC LATM, MHAS,
+//!   AC-3, E-AC-3, AC-4, DTS and TrueHD.
+//! - Elementary video inputs include H.263, MPEG-2, MPEG-4 Part 2, Annex B H.264/HEVC/VVC,
+//!   AV1 OBU and Annex B, and ProRes. IVF supports AV1, VP8, VP9 and VP10. Still images
+//!   include JPEG and PNG. Use [`MuxTrackSpec::RawVideo`] for uncompressed video.
+//! - Audio inputs include AAC ADTS and LATM, MP3, AC-3, E-AC-3, AC-4, AMR, AMR-WB, QCP,
+//!   DTS core, TrueHD, MHAS with a leading sync packet, IAMF, WAVE, AIFF, AIFC, native FLAC
+//!   and CAF with ALAC. Ogg supports FLAC, Opus, Vorbis, Speex and Theora.
+//!
+//! # Timing and metadata
+//!
+//! MPEG-TS audio import uses available language and accessibility descriptors and retains
+//! declared maximum bitrates in supported audio decoder configurations. AAC timing follows
+//! the PES clock. Vorbis timing uses adjacent block sizes and the final Ogg granule position.
+//!
+//! Inspect a partial MP4 before muxing. The inspection report identifies trailing samples
+//! omitted because their data is missing and inputs with no supported tracks.
+//!
+//! Raw ProRes derives pixel aspect ratio from the display aspect ratio and coded dimensions.
+//! AV1 from raw streams, IVF and MPEG-TS carries initial content light level and mastering
+//! display metadata in `av1C`. Dynamic metadata stays in the samples.
+//!
+//! AIFC A-law and mu-law decode to 16-bit little-endian PCM with one tick per frame.
+//! Standalone ADTS, MP3, AC-3 and E-AC-3 inputs accept leading ID3v2 tags. HLS packed audio
+//! with a private timestamp requires playlist context and cannot be imported on its own.
+//!
+//! Use [`inspect`] to examine inputs, [`sample_reader`] to read planned samples and [`rewrite`]
+//! to export elementary streams. Pass [`MuxTrackConfig`] values to the sample reader to retain
+//! text and subtitle track identity.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -33,6 +73,10 @@ use crate::header::HeaderError;
 use crate::queue::{OrderedWorkQueue, QueueWorkItem};
 use crate::writer::WriterError;
 
+// Avoid scheduling overhead for short jobs.
+#[cfg(feature = "async")]
+const OFFLOAD_SAMPLES: usize = 4096;
+
 mod coordination;
 mod demux;
 pub(crate) mod event;
@@ -41,6 +85,7 @@ mod import;
 #[cfg_attr(docsrs, doc(cfg(feature = "mux")))]
 pub mod inspect;
 mod mp4;
+mod output;
 /// Feature-gated elementary sample rewrite helpers built on landed mux codec logic.
 #[cfg_attr(docsrs, doc(cfg(feature = "mux")))]
 pub mod rewrite;
@@ -67,6 +112,7 @@ pub use import::mux_into_path_async;
 pub use import::mux_to_path;
 #[cfg(feature = "async")]
 pub use import::mux_to_path_async;
+pub(crate) use import::{mux_fragmented_to_paths_inner, mux_into_path_inner, mux_to_path_inner};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MuxRawCodec {
@@ -1378,9 +1424,15 @@ impl MuxTrackPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MuxPlan {
     interleave_policy: MuxInterleavePolicy,
+    total_payload_size: u64,
+    // Layout workers share immutable sample tables without copying the event graph.
+    data: std::sync::Arc<MuxPlanData>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MuxPlanData {
     planned_items: Vec<MuxPlannedMediaItem>,
     track_plans: Vec<MuxTrackPlan>,
-    total_payload_size: u64,
     coordination: MuxCoordinationPlan,
     event_graph: MuxEventGraph,
 }
@@ -1397,12 +1449,12 @@ impl MuxPlan {
     /// sample-order timing or payload spans should build on these planned items instead of
     /// depending on the crate-private event graph directly.
     pub fn planned_items(&self) -> &[MuxPlannedMediaItem] {
-        &self.planned_items
+        &self.data.planned_items
     }
 
     /// Returns the per-track summaries collected during planning.
     pub fn track_plans(&self) -> &[MuxTrackPlan] {
-        &self.track_plans
+        &self.data.track_plans
     }
 
     /// Returns the total number of bytes the planned payload copy will emit.
@@ -1411,11 +1463,11 @@ impl MuxPlan {
     }
 
     pub(crate) fn chunk_sample_counts(&self, track_id: u32) -> Result<&[u32], MuxError> {
-        self.coordination.chunk_sample_counts(track_id)
+        self.data.coordination.chunk_sample_counts(track_id)
     }
 
     pub(crate) fn event_graph(&self) -> &MuxEventGraph {
-        &self.event_graph
+        &self.data.event_graph
     }
 }
 
@@ -1736,6 +1788,13 @@ const fn default_alternate_group_for_kind(kind: MuxTrackKind) -> i16 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FragmentedEdit {
+    edts: Vec<u8>,
+    delay_media: u64,
+    delay_movie: u64,
+}
+
 /// Per-track configuration for the real MP4 mux surface.
 ///
 /// The muxer accepts a primary encoded sample-entry box and can retain additional entries for
@@ -1752,6 +1811,11 @@ pub struct MuxTrackConfig {
     track_width_fixed_16_16: Option<u32>,
     track_height_fixed_16_16: Option<u32>,
     tkhd_flags: u32,
+    layer: i16,
+    extended_language_box: Option<Vec<u8>>,
+    audio_role: Option<&'static str>,
+    fragmented_edit: Option<FragmentedEdit>,
+    rescaled_edit_duration: Option<u64>,
     alternate_group: i16,
     volume: i16,
     matrix: [i32; 9],
@@ -1818,6 +1882,11 @@ impl MuxTrackConfig {
             track_width_fixed_16_16: None,
             track_height_fixed_16_16: None,
             tkhd_flags: DEFAULT_TKHD_FLAGS,
+            layer: 0,
+            extended_language_box: None,
+            audio_role: None,
+            fragmented_edit: None,
+            rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Audio),
             volume: 0x0100,
             matrix: DEFAULT_TKHD_MATRIX,
@@ -1863,6 +1932,11 @@ impl MuxTrackConfig {
             track_width_fixed_16_16: None,
             track_height_fixed_16_16: None,
             tkhd_flags: DEFAULT_TKHD_FLAGS,
+            layer: 0,
+            extended_language_box: None,
+            audio_role: None,
+            fragmented_edit: None,
+            rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Video),
             volume: 0,
             matrix: DEFAULT_TKHD_MATRIX,
@@ -1908,6 +1982,11 @@ impl MuxTrackConfig {
             track_width_fixed_16_16: None,
             track_height_fixed_16_16: None,
             tkhd_flags: DEFAULT_TKHD_FLAGS,
+            layer: 0,
+            extended_language_box: None,
+            audio_role: None,
+            fragmented_edit: None,
+            rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Text),
             volume: 0,
             matrix: DEFAULT_TKHD_MATRIX,
@@ -1953,6 +2032,11 @@ impl MuxTrackConfig {
             track_width_fixed_16_16: None,
             track_height_fixed_16_16: None,
             tkhd_flags: DEFAULT_TKHD_FLAGS,
+            layer: 0,
+            extended_language_box: None,
+            audio_role: None,
+            fragmented_edit: None,
+            rescaled_edit_duration: None,
             alternate_group: default_alternate_group_for_kind(MuxTrackKind::Subtitle),
             volume: 0,
             matrix: DEFAULT_TKHD_MATRIX,
@@ -2766,11 +2850,13 @@ pub(crate) fn plan_staged_media_items_with_coordination(
 
     Ok(MuxPlan {
         interleave_policy,
-        planned_items,
-        track_plans,
         total_payload_size,
-        coordination,
-        event_graph,
+        data: std::sync::Arc::new(MuxPlanData {
+            planned_items,
+            track_plans,
+            coordination,
+            event_graph,
+        }),
     })
 }
 
@@ -2853,7 +2939,8 @@ where
         .iter()
         .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut writer = BufWriter::new(File::create(output_path)?);
+    let (pending, file) = output::stage(output_path.as_ref(), source_paths)?;
+    let mut writer = BufWriter::new(file);
     write_fragmented_mp4_mux(
         &mut sources,
         &mut writer,
@@ -2861,7 +2948,10 @@ where
         track_configs,
         single_sidx_reference,
         plan,
-    )
+    )?;
+    drop(writer);
+    pending.finish()?;
+    Ok(())
 }
 
 /// Writes fragmented initialization bytes and media-fragment bytes to separate writers.
@@ -2920,6 +3010,22 @@ where
     )
 }
 
+fn split_paths(init_path: &Path, media_path: &Path) -> Result<(PathBuf, PathBuf), MuxError> {
+    let init = std::path::absolute(init_path)?;
+    let media = std::path::absolute(media_path)?;
+    let mut names = crate::pending_output::OutputNames::default();
+    names.insert(&init)?;
+    if !names.insert(&media)?
+        || (init.try_exists()? && media.try_exists()? && same_file::is_same_file(&init, &media)?)
+    {
+        return Err(MuxError::OutputPathConflict {
+            output: media,
+            input: init,
+        });
+    }
+    Ok((init, media))
+}
+
 /// Opens staged source files and writes fragmented init/media outputs to separate paths.
 pub fn write_fragmented_mp4_mux_split_to_paths<P, I, M>(
     source_paths: &[P],
@@ -2939,8 +3045,11 @@ where
         .iter()
         .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut init_writer = BufWriter::new(File::create(init_path)?);
-    let mut media_writer = BufWriter::new(File::create(media_path)?);
+    let (init, media) = split_paths(init_path.as_ref(), media_path.as_ref())?;
+    let (init_pending, init_file) = output::stage(&init, source_paths)?;
+    let (media_pending, media_file) = output::stage(&media, source_paths)?;
+    let mut init_writer = BufWriter::new(init_file);
+    let mut media_writer = BufWriter::new(media_file);
     write_fragmented_mp4_mux_split(
         &mut sources,
         &mut init_writer,
@@ -2949,7 +3058,11 @@ where
         track_configs,
         single_sidx_reference,
         plan,
-    )
+    )?;
+    drop((init_writer, media_writer));
+    init_pending.finish()?;
+    media_pending.finish()?;
+    Ok(())
 }
 
 /// Writes one fragmented MP4 and flushes the writer after the top-level index and after each
@@ -3059,9 +3172,10 @@ where
     for path in source_paths {
         sources.push(TokioFile::open(path).await?);
     }
-    let output = TokioFile::create(output_path).await?;
+    let (pending, output) =
+        output::stage_async(output_path.as_ref(), output::paths(source_paths)).await?;
     let mut writer = tokio::io::BufWriter::new(output);
-    write_fragmented_mp4_mux_async(
+    let result = write_fragmented_mp4_mux_async(
         &mut sources,
         &mut writer,
         file_config,
@@ -3069,7 +3183,75 @@ where
         single_sidx_reference,
         plan,
     )
+    .await;
+    drop(writer);
+    output::complete(pending, result).await
+}
+
+/// Async counterpart of [`write_fragmented_mp4_mux_split_to_paths`].
+///
+/// Stages both outputs before publishing either. The final renames are independent,
+/// so a failure in the second rename can leave the new init file in place.
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "mux", feature = "async"))))]
+pub async fn write_fragmented_mp4_mux_split_to_paths_async<P, I, M>(
+    source_paths: &[P],
+    init_path: I,
+    media_path: M,
+    file_config: &MuxFileConfig,
+    track_configs: &[MuxTrackConfig],
+    single_sidx_reference: bool,
+    plan: &MuxPlan,
+) -> Result<(), MuxError>
+where
+    P: AsRef<Path>,
+    I: AsRef<Path>,
+    M: AsRef<Path>,
+{
+    let init = init_path.as_ref().to_owned();
+    let media = media_path.as_ref().to_owned();
+    let (init, media) = tokio::task::spawn_blocking(move || split_paths(&init, &media))
+        .await
+        .map_err(std::io::Error::other)??;
+    let paths = output::paths(source_paths);
+    let mut sources = Vec::with_capacity(paths.len());
+    for path in &paths {
+        sources.push(TokioFile::open(path).await?);
+    }
+    let (init_pending, init_file) = output::stage_async(&init, paths.clone()).await?;
+    let (media_pending, media_file) = match output::stage_async(&media, paths).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            drop(init_file);
+            init_pending.discard_async().await;
+            return Err(error);
+        }
+    };
+    let mut init_writer = tokio::io::BufWriter::new(init_file);
+    let mut media_writer = tokio::io::BufWriter::new(media_file);
+    let result = write_fragmented_mp4_mux_split_async(
+        &mut sources,
+        &mut init_writer,
+        &mut media_writer,
+        file_config,
+        track_configs,
+        single_sidx_reference,
+        plan,
+    )
+    .await;
+    drop((init_writer, media_writer));
+    if let Err(error) = result {
+        init_pending.discard_async().await;
+        media_pending.discard_async().await;
+        return Err(error);
+    }
+    tokio::task::spawn_blocking(move || {
+        init_pending.on_blocking_thread().finish()?;
+        media_pending.on_blocking_thread().finish()
+    })
     .await
+    .map_err(std::io::Error::other)??;
+    Ok(())
 }
 
 /// Writes fragmented initialization bytes and media-fragment bytes to separate async writers.
@@ -3167,7 +3349,8 @@ where
     R: Read + Seek,
     W: Write,
 {
-    let mut cursor = plan.event_graph.cursor();
+    let mut positions = vec![None; sources.len()];
+    let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
         let staged = sample.planned_item().staged();
         let Some(source) = sources.get_mut(staged.source_index()) else {
@@ -3177,7 +3360,13 @@ where
             });
         };
 
-        source.seek(SeekFrom::Start(staged.data_offset()))?;
+        let next = &mut positions[staged.source_index()];
+        if *next != Some(staged.data_offset()) {
+            source.seek(SeekFrom::Start(staged.data_offset()))?;
+        }
+        *next = staged
+            .data_offset()
+            .checked_add(u64::from(staged.data_size()));
         let mut limited = source.take(u64::from(staged.data_size()));
         let copied = io::copy(&mut limited, writer)?;
         if copied != u64::from(staged.data_size()) {
@@ -3207,7 +3396,7 @@ where
     W: Write,
 {
     let mut source_offsets = vec![0_u64; sources.len()];
-    let mut cursor = plan.event_graph.cursor();
+    let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
         let staged = sample.planned_item().staged();
         let Some(source) = sources.get_mut(staged.source_index()) else {
@@ -3250,12 +3439,25 @@ where
         .iter()
         .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut writer = BufWriter::new(File::create(output_path)?);
-    copy_planned_payloads(&mut sources, &mut writer, plan)
+    let (pending, file) = output::stage(output_path.as_ref(), source_paths)?;
+    copy_buffered_payloads(&mut sources, file, plan)?;
+    pending.finish()?;
+    Ok(())
+}
+
+fn copy_buffered_payloads<R: Read + Seek, W: Write>(
+    sources: &mut [R],
+    output: W,
+    plan: &MuxPlan,
+) -> Result<(), MuxError> {
+    let mut writer = BufWriter::new(output);
+    copy_planned_payloads(sources, &mut writer, plan)?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// Copies the payload bytes described by `plan` from the staged seekable async `sources` into
-/// `writer`.
+/// `writer`. The copy buffer grows with sample size up to 256 KiB and is reused across samples.
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(all(feature = "mux", feature = "async"))))]
 pub async fn copy_planned_payloads_async<R, W>(
@@ -3267,9 +3469,12 @@ where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0_u8; 16 * 1024];
-    let mut cursor = plan.event_graph.cursor();
+    const MAX_COPY_CHUNK: u32 = 256 * 1024;
+    let mut buffer = Vec::new();
+    let mut positions = vec![None; sources.len()];
+    let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
+        tokio::task::consume_budget().await;
         let staged = sample.planned_item().staged();
         let Some(source) = sources.get_mut(staged.source_index()) else {
             return Err(MuxError::MissingSourceIndex {
@@ -3278,7 +3483,17 @@ where
             });
         };
 
-        source.seek(SeekFrom::Start(staged.data_offset())).await?;
+        let next = &mut positions[staged.source_index()];
+        if *next != Some(staged.data_offset()) {
+            source.seek(SeekFrom::Start(staged.data_offset())).await?;
+        }
+        *next = staged
+            .data_offset()
+            .checked_add(u64::from(staged.data_size()));
+        let chunk_size = staged.data_size().min(MAX_COPY_CHUNK) as usize;
+        if chunk_size > buffer.len() {
+            buffer.resize(chunk_size.next_power_of_two(), 0);
+        }
         let mut remaining = u64::from(staged.data_size());
         let mut copied = 0_u64;
         while remaining > 0 {
@@ -3305,6 +3520,9 @@ where
     Ok(())
 }
 
+#[cfg(feature = "async")]
+pub use copy_planned_payloads_async_progressive as copy_planned_payloads_progressive_async;
+
 /// Copies the payload bytes described by `plan` from staged non-seekable async `sources` into
 /// `writer`.
 ///
@@ -3323,8 +3541,9 @@ where
 {
     let mut source_offsets = vec![0_u64; sources.len()];
     let mut buffer = vec![0_u8; 16 * 1024];
-    let mut cursor = plan.event_graph.cursor();
+    let mut cursor = plan.event_graph().cursor();
     while let Some(sample) = cursor.next_sample() {
+        tokio::task::consume_budget().await;
         let staged = sample.planned_item().staged();
         let Some(source) = sources.get_mut(staged.source_index()) else {
             return Err(MuxError::MissingSourceIndex {
@@ -3374,8 +3593,11 @@ where
     for path in source_paths {
         sources.push(TokioFile::open(path).await?);
     }
-    let mut writer = TokioFile::create(output_path).await?;
-    copy_planned_payloads_async(&mut sources, &mut writer, plan).await
+    let (pending, mut writer) =
+        output::stage_async(output_path.as_ref(), output::paths(source_paths)).await?;
+    let result = copy_planned_payloads_async(&mut sources, &mut writer, plan).await;
+    drop(writer);
+    output::complete(pending, result).await
 }
 
 struct MuxQueueItem {
@@ -3642,63 +3864,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn coordinated_chunk_plans_keep_multi_sample_chunks_contiguous_in_output_order() {
-        let plan = plan_staged_media_items_with_coordination(
-            vec![
-                MuxStagedMediaItem::new(0, 1, 0, 10, 0, 4),
-                MuxStagedMediaItem::new(0, 1, 10, 10, 4, 4),
-                MuxStagedMediaItem::new(1, 2, 0, 10, 0, 3),
-                MuxStagedMediaItem::new(1, 2, 10, 10, 3, 3),
-            ],
-            MuxInterleavePolicy::DecodeTime,
-            vec![
-                TrackCoordinationDirective::new(1, vec![2]),
-                TrackCoordinationDirective::new(2, vec![2]),
-            ],
-        )
-        .unwrap();
-
-        let planned = plan.planned_items();
-        assert_eq!(planned.len(), 4);
-        assert_eq!(planned[0].staged().track_id(), 1);
-        assert_eq!(planned[1].staged().track_id(), 1);
-        assert_eq!(planned[2].staged().track_id(), 2);
-        assert_eq!(planned[3].staged().track_id(), 2);
-        assert_eq!(planned[0].output_offset(), 0);
-        assert_eq!(planned[1].output_offset(), 4);
-        assert_eq!(planned[2].output_offset(), 8);
-        assert_eq!(planned[3].output_offset(), 11);
-    }
-
-    #[test]
-    fn chunk_ordinal_interleave_keeps_aligned_chunks_in_source_pair_order() {
-        let plan = plan_staged_media_items_with_coordination(
-            vec![
-                MuxStagedMediaItem::new(0, 1, 0, 10, 0, 4),
-                MuxStagedMediaItem::new(0, 1, 10, 10, 4, 4),
-                MuxStagedMediaItem::new(0, 1, 20, 10, 8, 4),
-                MuxStagedMediaItem::new(0, 1, 30, 10, 12, 4),
-                MuxStagedMediaItem::new(1, 2, 0, 10, 0, 3),
-                MuxStagedMediaItem::new(1, 2, 15, 10, 3, 3),
-                MuxStagedMediaItem::new(1, 2, 31, 10, 6, 3),
-            ],
-            MuxInterleavePolicy::ChunkOrdinalThenSource,
-            vec![
-                TrackCoordinationDirective::new(1, vec![1, 1, 1, 1]),
-                TrackCoordinationDirective::new(2, vec![1, 1, 1]),
-            ],
-        )
-        .unwrap();
-
-        let track_order = plan
-            .planned_items()
-            .iter()
-            .map(|item| item.staged().track_id())
-            .collect::<Vec<_>>();
-        assert_eq!(track_order, vec![1, 2, 1, 2, 1, 2, 1]);
-    }
-}
+#[path = "../../tests/unit/mux.rs"]
+mod tests;

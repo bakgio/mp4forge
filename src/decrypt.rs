@@ -35,8 +35,9 @@ use crate::boxes::isma_cryp::{Isfm, Islt};
 use crate::boxes::iso14496_12::{
     Co64, Frma, Ftyp, Mfro, Mpod, Saio, Saiz, Sbgp, Schm, Sgpd, Sidx, Stco, Stsc, Stsd, Stsz,
     TFHD_BASE_DATA_OFFSET_PRESENT, TFHD_DEFAULT_BASE_IS_MOOF, TFHD_DEFAULT_SAMPLE_SIZE_PRESENT,
-    TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, TRUN_DATA_OFFSET_PRESENT, TRUN_SAMPLE_SIZE_PRESENT,
-    Tfhd, Tfra, Tkhd, Trex, Trun, UUID_SAMPLE_ENCRYPTION, Uuid, UuidPayload,
+    TFHD_DURATION_IS_EMPTY, TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, TRUN_DATA_OFFSET_PRESENT,
+    TRUN_SAMPLE_SIZE_PRESENT, Tfhd, Tfra, Tkhd, Trex, Trun, UUID_SAMPLE_ENCRYPTION, Uuid,
+    UuidPayload,
 };
 use crate::boxes::iso14496_14::{DescriptorCommand, Iods, parse_descriptor_commands};
 use crate::boxes::iso23001_7::{Senc, Tenc, decode_senc_payload_with_iv_size};
@@ -51,20 +52,18 @@ use crate::boxes::oma_dcf::{
 use crate::codec::ReadSeek as SyncReadSeek;
 use crate::codec::{ImmutableBox, MutableBox, marshal, unmarshal};
 use crate::encryption::{
-    ResolveSampleEncryptionError, ResolvedSampleEncryptionSample, ResolvedSampleEncryptionSource,
-    SampleEncryptionContext, resolve_sample_encryption,
+    ResolveSampleEncryptionError, ResolvedSampleEncryptionInfo, ResolvedSampleEncryptionSample,
+    ResolvedSampleEncryptionSource, SampleEncryptionContext, resolve_sample_encryption,
+    resolve_sample_encryption_with_implicit_samples,
 };
 use crate::extract::{ExtractError, extract_box, extract_box_as, extract_box_payload_bytes};
 #[cfg(feature = "async")]
 use crate::extract::{extract_box_as_async, extract_box_async};
+use crate::pending_output::PendingOutput;
 use crate::queue::{
     DecryptorReuseCache, DecryptorReuseKey, OrderedWorkQueue, QueueAuxiliaryInfoSpan,
     QueueRangeWorkItem, QueueWorkItem, RangeQueueParser, RangeQueueParserStage, RawOffsetQueue,
     RawOffsetQueueError,
-};
-use crate::sidx::{
-    TopLevelSidxPlan, TopLevelSidxPlanAction, TopLevelSidxPlanOptions,
-    apply_top_level_sidx_plan_bytes, plan_top_level_sidx_update_bytes,
 };
 use crate::walk::BoxPath;
 
@@ -78,6 +77,7 @@ const FREE: FourCc = FourCc::from_bytes(*b"free");
 const FTYP: FourCc = FourCc::from_bytes(*b"ftyp");
 const IODS: FourCc = FourCc::from_bytes(*b"iods");
 const MDAT: FourCc = FourCc::from_bytes(*b"mdat");
+const SIDX: FourCc = FourCc::from_bytes(*b"sidx");
 const MFRA: FourCc = FourCc::from_bytes(*b"mfra");
 const MFRO: FourCc = FourCc::from_bytes(*b"mfro");
 const MOOF: FourCc = FourCc::from_bytes(*b"moof");
@@ -1010,12 +1010,12 @@ pub fn decrypt_common_encryption_file_bytes(
 ) -> Result<Vec<u8>, DecryptRewriteError> {
     let context = analyze_init_segment(input)?;
     if let Some(output) = try_rebuild_common_encryption_file_bytes(input, &context, keys)? {
-        return refresh_fragmented_top_level_sidx(output);
+        return Ok(output);
     }
 
     let mut output = decrypt_common_encryption_init_bytes_legacy(input, keys)?;
     decrypt_media_bytes_in_place_legacy(input, &mut output, &context, keys)?;
-    refresh_fragmented_top_level_sidx(output)
+    Ok(output)
 }
 
 /// Decrypts one encrypted byte slice through the additive synchronous library surface.
@@ -1131,6 +1131,7 @@ where
 struct InitDecryptContext {
     moov_info: BoxInfo,
     tracks: Vec<ProtectedTrackState>,
+    default_sample_sizes: BTreeMap<u32, u32>,
 }
 
 #[derive(Clone)]
@@ -3539,6 +3540,7 @@ where
             |sample_bytes| Ok(sample_bytes.to_vec()),
         )
         .await?;
+        tokio::task::consume_budget().await;
         write_processed_movie_sample_async(output, &sample_edit.process, &encrypted).await?;
     }
     output.flush().await?;
@@ -4139,9 +4141,11 @@ where
 
     // Keep the externally visible progress phase order stable while the file-backed path moves
     // onto the stream-first core internally.
-    let mut output = fs::File::create(output_path)
+    let mut inputs = vec![input_path];
+    inputs.extend(fragments_info_path);
+    let (pending, mut output) = PendingOutput::create(output_path, &inputs)
         .map_err(|error| decrypt_io_at_path("create decrypt output", output_path, error))?;
-    if let Err(error) = decrypt_sync_stream_with_optional_progress(
+    decrypt_sync_stream_with_optional_progress(
         &mut input,
         &mut output,
         fragments_info
@@ -4149,16 +4153,16 @@ where
             .map(|file| file as &mut dyn SyncReadSeek),
         options,
         &mut reporter,
-    ) {
-        drop(output);
-        let _ = fs::remove_file(output_path);
-        return Err(error);
-    }
+    )?;
 
     reporter.report(DecryptProgressPhase::OpenOutput, 0, Some(1));
     output.flush()?;
     reporter.report(DecryptProgressPhase::OpenOutput, 1, Some(1));
     reporter.report(DecryptProgressPhase::FinalizeOutput, 0, Some(1));
+    drop(output);
+    pending
+        .finish()
+        .map_err(|error| decrypt_io_at_path("finalize decrypt output", output_path, error))?;
     reporter.report(DecryptProgressPhase::FinalizeOutput, 1, Some(1));
     Ok(())
 }
@@ -4181,26 +4185,37 @@ where
         .map_err(|error| decrypt_io_at_path("open decrypt input", input_path, error))?;
     reporter.report(DecryptProgressPhase::OpenInput, 1, Some(1));
 
-    let mut output = tokio_fs::File::create(output_path)
-        .await
-        .map_err(|error| decrypt_io_at_path("create decrypt output", output_path, error))?;
-    if let Err(error) = decrypt_async_stream_with_optional_progress(
-        &mut input,
-        &mut output,
-        None,
-        options,
-        &mut reporter,
-    )
-    .await
-    {
-        drop(output);
-        let _ = tokio_fs::remove_file(output_path).await;
+    let destination = output_path.to_owned();
+    let source = input_path.to_owned();
+    let (pending, mut output) =
+        PendingOutput::stage_async(move || PendingOutput::create(&destination, &[&source]))
+            .await
+            .map_err(|error| decrypt_io_at_path("create decrypt output", output_path, error))?;
+    let result = async {
+        decrypt_async_stream_with_optional_progress(
+            &mut input,
+            &mut output,
+            None,
+            options,
+            &mut reporter,
+        )
+        .await?;
+        reporter.report(DecryptProgressPhase::OpenOutput, 0, Some(1));
+        output.flush().await?;
+        reporter.report(DecryptProgressPhase::OpenOutput, 1, Some(1));
+        reporter.report(DecryptProgressPhase::FinalizeOutput, 0, Some(1));
+        Ok::<_, DecryptError>(())
+    }
+    .await;
+    drop(output);
+    if let Err(error) = result {
+        pending.discard_async().await;
         return Err(error);
     }
-    reporter.report(DecryptProgressPhase::OpenOutput, 0, Some(1));
-    output.flush().await?;
-    reporter.report(DecryptProgressPhase::OpenOutput, 1, Some(1));
-    reporter.report(DecryptProgressPhase::FinalizeOutput, 0, Some(1));
+    pending
+        .finish_async()
+        .await
+        .map_err(|error| decrypt_io_at_path("finalize decrypt output", output_path, error))?;
     reporter.report(DecryptProgressPhase::FinalizeOutput, 1, Some(1));
     Ok(())
 }
@@ -4305,11 +4320,11 @@ where
                 .map(|bytes| (info.offset(), bytes))
         })
         .transpose()?;
-    let (moof_replacements, mdat_edits) =
+    let (mut moof_replacements, mdat_edits) =
         build_common_encryption_fragment_replacements_from_stream(
             input, root_boxes, &context, keys,
         )?;
-    let extra_root_replacements = build_common_encryption_mfra_replacements_from_stream(
+    let mut extra_root_replacements = build_common_encryption_mfra_replacements_from_stream(
         input,
         root_boxes,
         moov_replacement
@@ -4317,6 +4332,44 @@ where
             .map(|(offset, bytes)| (*offset, bytes.as_slice())),
         &moof_replacements,
     )?;
+
+    if let Some(layout) = FragmentLayout::new(
+        root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(off, b)| (*off, b.as_slice())),
+        &moof_replacements,
+        &extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == MOOF) {
+            let original = if moof_replacements.contains_key(&info.offset()) {
+                Vec::new()
+            } else {
+                read_box_bytes_from_reader(input, info)?
+            };
+            layout.patch_fragment(
+                info,
+                &mut moof_replacements,
+                &original,
+                &context.default_sample_sizes,
+            )?;
+        }
+    }
+
+    if let Some(boundaries) = index_boundaries(
+        root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(offset, bytes)| (*offset, bytes.as_slice())),
+        &moof_replacements,
+        &extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == SIDX) {
+            let mut bytes = read_box_bytes_from_reader(input, info)?;
+            remap_segment_index(&mut bytes, info, &boundaries)?;
+            extra_root_replacements.insert(info.offset(), bytes);
+        }
+    }
 
     Ok(CommonEncryptionStreamPlan {
         root_boxes: root_boxes.to_vec(),
@@ -4362,12 +4415,12 @@ where
                 .map(|bytes| (info.offset(), bytes))
         })
         .transpose()?;
-    let (moof_replacements, mdat_edits) =
+    let (mut moof_replacements, mdat_edits) =
         build_common_encryption_fragment_replacements_from_async_stream(
             input, root_boxes, &context, keys,
         )
         .await?;
-    let extra_root_replacements = build_common_encryption_mfra_replacements_from_async_stream(
+    let mut extra_root_replacements = build_common_encryption_mfra_replacements_from_async_stream(
         input,
         root_boxes,
         moov_replacement
@@ -4376,6 +4429,44 @@ where
         &moof_replacements,
     )
     .await?;
+
+    if let Some(layout) = FragmentLayout::new(
+        root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(off, b)| (*off, b.as_slice())),
+        &moof_replacements,
+        &extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == MOOF) {
+            let original = if moof_replacements.contains_key(&info.offset()) {
+                Vec::new()
+            } else {
+                read_box_bytes_from_async_reader(input, info).await?
+            };
+            layout.patch_fragment(
+                info,
+                &mut moof_replacements,
+                &original,
+                &context.default_sample_sizes,
+            )?;
+        }
+    }
+
+    if let Some(boundaries) = index_boundaries(
+        root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(offset, bytes)| (*offset, bytes.as_slice())),
+        &moof_replacements,
+        &extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == SIDX) {
+            let mut bytes = read_box_bytes_from_async_reader(input, info).await?;
+            remap_segment_index(&mut bytes, info, &boundaries)?;
+            extra_root_replacements.insert(info.offset(), bytes);
+        }
+    }
 
     Ok(CommonEncryptionStreamPlan {
         root_boxes: root_boxes.to_vec(),
@@ -4438,6 +4529,10 @@ where
         .copied()
         .filter(|info| info.box_type() == MDAT)
         .collect::<Vec<_>>();
+    let media_data_size = mdat_infos
+        .iter()
+        .map(|info| info.size() - info.header_size())
+        .sum();
     let moof_infos = root_boxes
         .iter()
         .copied()
@@ -4473,6 +4568,12 @@ where
                 extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
             let mut reader = Cursor::new(&moof_bytes);
             let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+            if truns.is_empty()
+                && trun_infos.is_empty()
+                && tfhd.flags() & TFHD_DURATION_IS_EMPTY != 0
+            {
+                continue;
+            }
             if truns.is_empty() || truns.len() != trun_infos.len() {
                 return Err(DecryptRewriteError::InvalidLayout {
                     reason: format!(
@@ -4530,16 +4631,20 @@ where
 
                     let sgpd = select_seig_sgpd(&sgpd_entries);
                     let sbgp = select_seig_sbgp(&sbgp_entries);
-                    let resolved = resolve_sample_encryption(
-                        &senc,
+                    let resolved = resolve_fragment_sample_encryption(
+                        (&senc, senc_info),
+                        &active,
+                        &tfhd,
+                        &truns,
+                        media_data_size,
                         SampleEncryptionContext {
                             tenc: Some(&active.sample_entry.tenc),
                             sgpd,
                             sbgp,
                             saiz: saiz.as_ref(),
                         },
-                    )
-                    .map_err(DecryptRewriteError::from)?;
+                        saio.as_ref(),
+                    )?;
                     if active.sample_entry.scheme_type != PIFF {
                         append_common_encryption_sample_edits(
                             &mut mdat_edits,
@@ -4561,7 +4666,6 @@ where
                             moof_info: local_moof_info,
                             traf_info,
                             tfhd_flags: tfhd.flags(),
-                            trun_infos,
                             truns,
                             remove_infos,
                         });
@@ -4600,7 +4704,6 @@ where
                 moof_info: local_moof_info,
                 traf_info,
                 tfhd_flags: tfhd.flags(),
-                trun_infos,
                 truns,
                 remove_infos,
             });
@@ -4639,43 +4742,14 @@ where
 
         let mut traf_edits = Vec::new();
         for plan in moof_plans {
-            let mut child_edits = Vec::new();
-            for (trun_info, trun) in plan.trun_infos.iter().copied().zip(plan.truns.iter()) {
-                let mut patched_trun = trun.clone();
-                if removed_in_moof != 0 {
-                    let removed = i64::try_from(removed_in_moof).map_err(|_| {
-                        DecryptRewriteError::InvalidLayout {
-                            reason: "removed fragment metadata size does not fit in i64 in the stream-first Common Encryption path".to_owned(),
-                        }
-                    })?;
-                    let patched = i64::from(trun.data_offset)
-                        .checked_sub(removed)
-                        .ok_or_else(|| DecryptRewriteError::InvalidLayout {
-                            reason: "patched trun data offset overflowed i64 in the stream-first Common Encryption path".to_owned(),
-                        })?;
-                    patched_trun.data_offset =
-                        i32::try_from(patched).map_err(|_| DecryptRewriteError::InvalidLayout {
-                            reason: format!(
-                                "patched trun data offset for traf at {} does not fit in i32",
-                                plan.traf_info.offset()
-                            ),
-                        })?;
-                }
-                child_edits.push(DirectChildEdit {
-                    child_info: trun_info,
-                    replacement: Some(encode_box_with_children(&patched_trun, &[])?),
-                });
-            }
-            child_edits.extend(
-                plan.remove_infos
-                    .iter()
-                    .copied()
-                    .map(|info| DirectChildEdit {
-                        child_info: info,
-                        replacement: None,
-                    }),
-            );
-
+            let child_edits = plan
+                .remove_infos
+                .iter()
+                .map(|info| DirectChildEdit {
+                    child_info: *info,
+                    replacement: None,
+                })
+                .collect::<Vec<_>>();
             let rebuilt_traf =
                 rebuild_box_with_child_edits(&moof_bytes, plan.traf_info, &child_edits)?;
             if rebuilt_traf != slice_box_bytes(&moof_bytes, plan.traf_info)? {
@@ -4720,6 +4794,10 @@ where
         .copied()
         .filter(|info| info.box_type() == MDAT)
         .collect::<Vec<_>>();
+    let media_data_size = mdat_infos
+        .iter()
+        .map(|info| info.size() - info.header_size())
+        .sum();
     let moof_infos = root_boxes
         .iter()
         .copied()
@@ -4755,6 +4833,12 @@ where
                 extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
             let mut reader = Cursor::new(&moof_bytes);
             let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+            if truns.is_empty()
+                && trun_infos.is_empty()
+                && tfhd.flags() & TFHD_DURATION_IS_EMPTY != 0
+            {
+                continue;
+            }
             if truns.is_empty() || truns.len() != trun_infos.len() {
                 return Err(DecryptRewriteError::InvalidLayout {
                     reason: format!(
@@ -4812,16 +4896,20 @@ where
 
                     let sgpd = select_seig_sgpd(&sgpd_entries);
                     let sbgp = select_seig_sbgp(&sbgp_entries);
-                    let resolved = resolve_sample_encryption(
-                        &senc,
+                    let resolved = resolve_fragment_sample_encryption(
+                        (&senc, senc_info),
+                        &active,
+                        &tfhd,
+                        &truns,
+                        media_data_size,
                         SampleEncryptionContext {
                             tenc: Some(&active.sample_entry.tenc),
                             sgpd,
                             sbgp,
                             saiz: saiz.as_ref(),
                         },
-                    )
-                    .map_err(DecryptRewriteError::from)?;
+                        saio.as_ref(),
+                    )?;
                     if active.sample_entry.scheme_type != PIFF {
                         append_common_encryption_sample_edits(
                             &mut mdat_edits,
@@ -4843,7 +4931,6 @@ where
                             moof_info: local_moof_info,
                             traf_info,
                             tfhd_flags: tfhd.flags(),
-                            trun_infos,
                             truns,
                             remove_infos,
                         });
@@ -4882,7 +4969,6 @@ where
                 moof_info: local_moof_info,
                 traf_info,
                 tfhd_flags: tfhd.flags(),
-                trun_infos,
                 truns,
                 remove_infos,
             });
@@ -4921,43 +5007,14 @@ where
 
         let mut traf_edits = Vec::new();
         for plan in moof_plans {
-            let mut child_edits = Vec::new();
-            for (trun_info, trun) in plan.trun_infos.iter().copied().zip(plan.truns.iter()) {
-                let mut patched_trun = trun.clone();
-                if removed_in_moof != 0 {
-                    let removed = i64::try_from(removed_in_moof).map_err(|_| {
-                        DecryptRewriteError::InvalidLayout {
-                            reason: "removed fragment metadata size does not fit in i64 in the stream-first Common Encryption path".to_owned(),
-                        }
-                    })?;
-                    let patched = i64::from(trun.data_offset)
-                        .checked_sub(removed)
-                        .ok_or_else(|| DecryptRewriteError::InvalidLayout {
-                            reason: "patched trun data offset overflowed i64 in the stream-first Common Encryption path".to_owned(),
-                        })?;
-                    patched_trun.data_offset =
-                        i32::try_from(patched).map_err(|_| DecryptRewriteError::InvalidLayout {
-                            reason: format!(
-                                "patched trun data offset for traf at {} does not fit in i32",
-                                plan.traf_info.offset()
-                            ),
-                        })?;
-                }
-                child_edits.push(DirectChildEdit {
-                    child_info: trun_info,
-                    replacement: Some(encode_box_with_children(&patched_trun, &[])?),
-                });
-            }
-            child_edits.extend(
-                plan.remove_infos
-                    .iter()
-                    .copied()
-                    .map(|info| DirectChildEdit {
-                        child_info: info,
-                        replacement: None,
-                    }),
-            );
-
+            let child_edits = plan
+                .remove_infos
+                .iter()
+                .map(|info| DirectChildEdit {
+                    child_info: *info,
+                    replacement: None,
+                })
+                .collect::<Vec<_>>();
             let rebuilt_traf =
                 rebuild_box_with_child_edits(&moof_bytes, plan.traf_info, &child_edits)?;
             if rebuilt_traf != slice_box_bytes(&moof_bytes, plan.traf_info)? {
@@ -5249,6 +5306,138 @@ where
     }
 
     Ok(replacements)
+}
+
+// Run offsets are relative to a base, while media can be separated from that base
+// by any number of resized root boxes. Relocate both ends after sizes are final.
+struct FragmentLayout {
+    root_offsets: BTreeMap<u64, u64>,
+}
+
+impl FragmentLayout {
+    fn new(
+        roots: &[BoxInfo],
+        moov: Option<(u64, &[u8])>,
+        moofs: &BTreeMap<u64, Vec<u8>>,
+        extras: &BTreeMap<u64, Vec<u8>>,
+    ) -> Result<Option<Self>, DecryptRewriteError> {
+        let root_offsets = compute_rewritten_root_offsets_stream(roots, moov, moofs, extras)?;
+        Ok(root_offsets
+            .iter()
+            .any(|(old, new)| old != new)
+            .then_some(Self { root_offsets }))
+    }
+
+    fn relocate(&self, pos: u64) -> Result<u64, DecryptRewriteError> {
+        let (&old, &new) = self
+            .root_offsets
+            .range(..=pos)
+            .next_back()
+            .ok_or_else(|| invalid_layout("missing fragment offset base"))?;
+        new.checked_add(pos - old)
+            .ok_or_else(|| invalid_layout("relocated fragment offset overflow"))
+    }
+
+    fn patch_fragment(
+        &self,
+        info: BoxInfo,
+        replacements: &mut BTreeMap<u64, Vec<u8>>,
+        original: &[u8],
+        defaults: &BTreeMap<u32, u32>,
+    ) -> Result<(), DecryptRewriteError> {
+        use std::borrow::Cow;
+        let mut bytes = match replacements.remove(&info.offset()) {
+            Some(data) => Cow::Owned(data),
+            None => Cow::Borrowed(original),
+        };
+        let trafs = extract_box(
+            &mut Cursor::new(bytes.as_ref()),
+            None,
+            BoxPath::from([MOOF, TRAF]),
+        )?;
+        let mut previous_end = Some(info.offset());
+        for traf in trafs {
+            let tfhd_info = extract_single_info(
+                &mut Cursor::new(bytes.as_ref()),
+                Some(&traf),
+                BoxPath::from([TFHD]),
+                "tfhd",
+            )?;
+            let tfhd = extract_single_as::<_, Tfhd>(
+                &mut Cursor::new(bytes.as_ref()),
+                Some(&traf),
+                BoxPath::from([TFHD]),
+                "tfhd",
+            )?;
+            let run_infos = extract_box(
+                &mut Cursor::new(bytes.as_ref()),
+                Some(&traf),
+                BoxPath::from([TRUN]),
+            )?;
+            if run_infos.is_empty() {
+                continue;
+            }
+            let base = if tfhd.flags() & TFHD_BASE_DATA_OFFSET_PRESENT != 0 {
+                tfhd.base_data_offset
+            } else if tfhd.flags() & TFHD_DEFAULT_BASE_IS_MOOF != 0 {
+                info.offset()
+            } else {
+                previous_end.ok_or_else(|| {
+                    invalid_layout("missing sample size for inherited fragment base")
+                })?
+            };
+            let new_base = self.relocate(base)?;
+            if tfhd.flags() & TFHD_BASE_DATA_OFFSET_PRESENT != 0 && base != new_base {
+                let field = (tfhd_info.offset() + tfhd_info.header_size() + 8) as usize;
+                bytes.to_mut()[field..field + 8].copy_from_slice(&new_base.to_be_bytes());
+            }
+            let runs = extract_box_as::<_, Trun>(
+                &mut Cursor::new(bytes.as_ref()),
+                Some(&traf),
+                BoxPath::from([TRUN]),
+            )?;
+            let mut end = Some(base);
+            for (run, run_info) in runs.iter().zip(run_infos) {
+                let start = if run.flags() & TRUN_DATA_OFFSET_PRESENT != 0 {
+                    let target = base
+                        .checked_add_signed(i64::from(run.data_offset))
+                        .ok_or_else(|| invalid_layout("invalid run data offset"))?;
+                    let offset =
+                        i32::try_from(i128::from(self.relocate(target)?) - i128::from(new_base))
+                            .map_err(|_| {
+                                invalid_layout("relocated run offset does not fit in i32")
+                            })?;
+                    if offset != run.data_offset {
+                        let field = (run_info.offset() + run_info.header_size() + 8) as usize;
+                        bytes.to_mut()[field..field + 4].copy_from_slice(&offset.to_be_bytes());
+                    }
+                    Some(target)
+                } else {
+                    end
+                };
+                let length = if run.flags() & TRUN_SAMPLE_SIZE_PRESENT != 0 {
+                    Some(run.entries.iter().map(|e| u64::from(e.sample_size)).sum())
+                } else if run.sample_count == 0 {
+                    Some(0)
+                } else {
+                    let size = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_SIZE_PRESENT != 0 {
+                        Some(tfhd.default_sample_size)
+                    } else {
+                        defaults.get(&tfhd.track_id).copied()
+                    };
+                    size.map(|size| u64::from(size) * u64::from(run.sample_count))
+                };
+                end = start
+                    .zip(length)
+                    .and_then(|(start, len)| start.checked_add(len));
+            }
+            previous_end = end;
+        }
+        if let Cow::Owned(bytes) = bytes {
+            replacements.insert(info.offset(), bytes);
+        }
+        Ok(())
+    }
 }
 
 fn compute_rewritten_root_offsets_stream(
@@ -5634,6 +5823,7 @@ where
                     }
                     .into());
                 }
+                tokio::task::consume_budget().await;
                 let encrypted = read_range_from_progressive_queue_async(
                     input,
                     &mut raw_queue,
@@ -6716,7 +6906,7 @@ fn decrypt_oma_dcf_cbc_payload(
     previous.copy_from_slice(iv);
     let mut decrypted = Vec::with_capacity(ciphertext.len());
 
-    for chunk in ciphertext.chunks_exact(16) {
+    for chunk in ciphertext.as_chunks::<16>().0 {
         let mut block = Block::<Aes128>::default();
         block.copy_from_slice(chunk);
         cipher.decrypt_block(&mut block);
@@ -8424,19 +8614,17 @@ fn unwrap_marlin_group_key(
     group_key: [u8; 16],
     wrapped_key: &[u8],
 ) -> Result<[u8; 16], DecryptRewriteError> {
-    if wrapped_key.len() < 24 || !wrapped_key.len().is_multiple_of(8) {
+    let (blocks, remainder) = wrapped_key.as_chunks::<8>();
+    if blocks.len() < 3 || !remainder.is_empty() {
         return Err(invalid_layout(
             "Marlin group-key unwrap expects a wrapped key payload of at least 24 bytes and a multiple of 8"
                 .to_owned(),
         ));
     }
 
-    let n = wrapped_key.len() / 8 - 1;
-    let mut a = wrapped_key[..8].try_into().unwrap();
-    let mut r = wrapped_key[8..]
-        .chunks_exact(8)
-        .map(|chunk| chunk.try_into().unwrap())
-        .collect::<Vec<[u8; 8]>>();
+    let mut a = blocks[0];
+    let mut r = blocks[1..].to_vec();
+    let n = r.len();
     let aes = Aes128::new(&group_key.into());
 
     for j in (0..=5usize).rev() {
@@ -9590,7 +9778,7 @@ fn decrypt_oma_dcf_cbc_sample_payload(
     let ciphertext = &payload[16..];
     let aes = Aes128::new(&key.into());
     let mut plaintext = Vec::with_capacity(ciphertext.len());
-    for chunk in ciphertext.chunks_exact(16) {
+    for chunk in ciphertext.as_chunks::<16>().0 {
         let mut block = Block::<Aes128>::default();
         block.copy_from_slice(chunk);
         let encrypted = block;
@@ -10210,6 +10398,10 @@ fn analyze_init_segment(input: &[u8]) -> Result<InitDecryptContext, DecryptRewri
     Ok(InitDecryptContext {
         moov_info: moovs[0],
         tracks,
+        default_sample_sizes: trex_by_track
+            .into_iter()
+            .map(|(id, trex)| (id, trex.default_sample_size))
+            .collect(),
     })
 }
 
@@ -10638,7 +10830,6 @@ struct TrafRewritePlan {
     moof_info: BoxInfo,
     traf_info: BoxInfo,
     tfhd_flags: u32,
-    trun_infos: Vec<BoxInfo>,
     truns: Vec<Trun>,
     remove_infos: Vec<BoxInfo>,
 }
@@ -10652,12 +10843,19 @@ fn decrypt_media_bytes_with_context(
     if let Some(moof_replacements) =
         build_common_encryption_fragment_replacements(media_segment, &mut decrypted, context, keys)?
     {
-        return rebuild_common_encryption_root_bytes(
+        let extras = build_common_encryption_mfra_replacements(
             media_segment,
             &decrypted,
             None,
             &moof_replacements,
-            &BTreeMap::new(),
+        )?;
+        return rebuild_common_encryption_root_bytes(
+            media_segment,
+            &decrypted,
+            context,
+            None,
+            moof_replacements,
+            &extras,
         );
     }
 
@@ -10696,8 +10894,9 @@ fn try_rebuild_common_encryption_file_bytes(
     Ok(Some(rebuild_common_encryption_root_bytes(
         input,
         &decrypted,
+        context,
         Some((context.moov_info.offset(), rebuilt_moov)),
-        &moof_replacements,
+        moof_replacements,
         &mfra_replacements,
     )?))
 }
@@ -10705,13 +10904,48 @@ fn try_rebuild_common_encryption_file_bytes(
 fn rebuild_common_encryption_root_bytes(
     input: &[u8],
     decrypted: &[u8],
+    context: &InitDecryptContext,
     moov_replacement: Option<(u64, Vec<u8>)>,
-    moof_replacements: &BTreeMap<u64, Vec<u8>>,
+    mut moof_replacements: BTreeMap<u64, Vec<u8>>,
     extra_root_replacements: &BTreeMap<u64, Vec<u8>>,
 ) -> Result<Vec<u8>, DecryptRewriteError> {
     let root_boxes = read_root_box_infos(input)?;
+    if let Some(layout) = FragmentLayout::new(
+        &root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(off, b)| (*off, b.as_slice())),
+        &moof_replacements,
+        extra_root_replacements,
+    )? {
+        for info in root_boxes.iter().copied().filter(|b| b.box_type() == MOOF) {
+            let original = slice_box_bytes(input, info)?;
+            layout.patch_fragment(
+                info,
+                &mut moof_replacements,
+                original,
+                &context.default_sample_sizes,
+            )?;
+        }
+    }
+    let boundaries = index_boundaries(
+        &root_boxes,
+        moov_replacement
+            .as_ref()
+            .map(|(offset, bytes)| (*offset, bytes.as_slice())),
+        &moof_replacements,
+        extra_root_replacements,
+    )?;
     let mut output = Vec::with_capacity(decrypted.len());
     for info in root_boxes {
+        if info.box_type() == SIDX
+            && let Some(boundaries) = &boundaries
+        {
+            let offset = output.len();
+            output.extend_from_slice(slice_box_bytes(input, info)?);
+            remap_segment_index(&mut output[offset..], info, boundaries)?;
+            continue;
+        }
         if let Some((moov_offset, replacement)) = &moov_replacement
             && info.offset() == *moov_offset
         {
@@ -10735,87 +10969,100 @@ fn rebuild_common_encryption_root_bytes(
     Ok(output)
 }
 
-fn refresh_fragmented_top_level_sidx(bytes: Vec<u8>) -> Result<Vec<u8>, DecryptRewriteError> {
-    let Some(mut plan) =
-        plan_top_level_sidx_update_bytes(&bytes, TopLevelSidxPlanOptions::default()).map_err(
-            |error| {
-                invalid_layout(format!(
-                    "failed to refresh top-level sidx after decrypt rewrite: {error}"
-                ))
-            },
-        )?
-    else {
-        return Ok(bytes);
-    };
-    preserve_existing_top_level_sidx_version(&bytes, &mut plan)?;
-
-    apply_top_level_sidx_plan_bytes(&bytes, &plan).map_err(|error| {
-        invalid_layout(format!(
-            "failed to apply refreshed top-level sidx after decrypt rewrite: {error}"
-        ))
-    })
+// Keep index boundaries in the original coordinate system until all root sizes are known.
+// Index fields are fixed width, so their updates cannot shift any later box.
+fn index_boundaries(
+    roots: &[BoxInfo],
+    moov: Option<(u64, &[u8])>,
+    moofs: &BTreeMap<u64, Vec<u8>>,
+    extras: &BTreeMap<u64, Vec<u8>>,
+) -> Result<Option<BTreeMap<u64, u64>>, DecryptRewriteError> {
+    if !roots.iter().any(|b| b.box_type() == SIDX) {
+        return Ok(None);
+    }
+    let mut boundaries = compute_rewritten_root_offsets_stream(roots, moov, moofs, extras)?;
+    let last = *roots.last().unwrap();
+    let end = last
+        .offset()
+        .checked_add(last.size())
+        .ok_or_else(|| invalid_layout("input end overflow".to_owned()))?;
+    let size = rewritten_root_box_size_stream(last, moov, moofs, extras)?;
+    let new_end = boundaries[&last.offset()]
+        .checked_add(size)
+        .ok_or_else(|| invalid_layout("output end overflow".to_owned()))?;
+    boundaries.insert(end, new_end);
+    Ok(boundaries
+        .iter()
+        .any(|(old, new)| old != new)
+        .then_some(boundaries))
 }
 
-fn preserve_existing_top_level_sidx_version(
-    bytes: &[u8],
-    plan: &mut TopLevelSidxPlan,
-) -> Result<(), DecryptRewriteError> {
-    let existing = match &plan.action {
-        TopLevelSidxPlanAction::Replace { existing } => existing,
-        TopLevelSidxPlanAction::Insert => return Ok(()),
-    };
-    let existing_sidx = decode_existing_top_level_sidx(bytes, existing.info)?;
-    if existing_sidx.version() != 0 {
-        return Ok(());
-    }
-
-    let earliest_presentation_time = plan.sidx.earliest_presentation_time();
-    if earliest_presentation_time > u64::from(u32::MAX) {
-        return Ok(());
-    }
-
-    plan.sidx.set_version(0);
-    plan.sidx.set_flags(existing_sidx.flags());
-    plan.sidx.earliest_presentation_time_v0 =
-        u32::try_from(earliest_presentation_time).map_err(|_| {
-            invalid_layout(
-                "top-level sidx earliest presentation time does not fit version 0".to_owned(),
-            )
-        })?;
-    plan.sidx.first_offset_v0 = 0;
-    Ok(())
-}
-
-fn decode_existing_top_level_sidx(
-    bytes: &[u8],
+fn remap_segment_index(
+    bytes: &mut [u8],
     info: BoxInfo,
-) -> Result<Sidx, DecryptRewriteError> {
-    let box_bytes = slice_box_bytes(bytes, info)?;
-    let header_size = usize::try_from(info.header_size()).map_err(|_| {
-        invalid_layout("existing top-level sidx header size does not fit usize".to_owned())
-    })?;
-    let payload = box_bytes.get(header_size..).ok_or_else(|| {
-        invalid_layout(
-            "existing top-level sidx payload does not fit within the input bytes".to_owned(),
-        )
-    })?;
-    let mut decoded = Sidx::default();
-    unmarshal(
-        &mut Cursor::new(payload),
-        info.payload_size().map_err(|error| {
+    boundaries: &BTreeMap<u64, u64>,
+) -> Result<(), DecryptRewriteError> {
+    let overflow = || invalid_layout("segment index range overflow".to_owned());
+    let boundary = |pos: u64| {
+        boundaries.get(&pos).copied().ok_or_else(|| {
             invalid_layout(format!(
-                "failed to read existing top-level sidx payload size before refresh: {error}"
+                "sidx at {} references position {pos} outside a root box boundary",
+                info.offset()
             ))
-        })?,
-        &mut decoded,
+        })
+    };
+    let header = usize::try_from(info.header_size()).map_err(|_| overflow())?;
+    let payload = bytes.get_mut(header..).ok_or_else(overflow)?;
+    let mut index = Sidx::default();
+    unmarshal(
+        &mut Cursor::new(&*payload),
+        payload.len() as u64,
+        &mut index,
         None,
     )
-    .map_err(|error| {
-        invalid_layout(format!(
-            "failed to decode existing top-level sidx before refresh: {error}"
-        ))
-    })?;
-    Ok(decoded)
+    .map_err(|e| invalid_layout(format!("invalid segment index: {e}")))?;
+    if index.references.is_empty() {
+        return Ok(());
+    }
+    let end = info
+        .offset()
+        .checked_add(info.size())
+        .ok_or_else(overflow)?;
+    let mut start = end.checked_add(index.first_offset()).ok_or_else(overflow)?;
+    let mut new_start = boundary(start)?;
+    let first = new_start.checked_sub(boundary(end)?).ok_or_else(overflow)?;
+    // Patch only offsets and sizes. Preserve version, timescale, timing, SAP and reserved bits.
+    let mut entry = match index.version() {
+        0 => {
+            payload[16..20]
+                .copy_from_slice(&u32::try_from(first).map_err(|_| overflow())?.to_be_bytes());
+            24
+        }
+        1 => {
+            payload[20..28].copy_from_slice(&first.to_be_bytes());
+            32
+        }
+        _ => return Err(invalid_layout("unsupported sidx version".to_owned())),
+    };
+    for reference in index.references {
+        let stop = start
+            .checked_add(u64::from(reference.referenced_size))
+            .ok_or_else(overflow)?;
+        let new_stop = boundary(stop)?;
+        let size = new_stop
+            .checked_sub(new_start)
+            .filter(|n| *n <= 0x7fff_ffff)
+            .ok_or_else(overflow)?;
+        let field = (size as u32) | (u32::from(reference.reference_type) << 31);
+        payload
+            .get_mut(entry..entry + 4)
+            .ok_or_else(overflow)?
+            .copy_from_slice(&field.to_be_bytes());
+        entry += 12;
+        start = stop;
+        new_start = new_stop;
+    }
+    Ok(())
 }
 
 fn build_common_encryption_fragment_replacements(
@@ -10840,6 +11087,10 @@ fn build_common_encryption_fragment_replacements(
             end: info.offset() + info.size(),
         })
         .collect::<Vec<_>>();
+    let media_data_size = mdat_ranges
+        .iter()
+        .map(|range| range.end - range.start)
+        .sum();
     let moofs = root_boxes
         .iter()
         .copied()
@@ -10874,6 +11125,9 @@ fn build_common_encryption_fragment_replacements(
             extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
         let mut reader = Cursor::new(input);
         let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+        if truns.is_empty() && trun_infos.is_empty() && tfhd.flags() & TFHD_DURATION_IS_EMPTY != 0 {
+            continue;
+        }
         if truns.is_empty() || truns.len() != trun_infos.len() {
             return Err(invalid_layout(format!(
                 "track {} requires one or more aligned trun boxes",
@@ -10926,14 +11180,19 @@ fn build_common_encryption_fragment_replacements(
 
                 let sgpd = select_seig_sgpd(&sgpd_entries);
                 let sbgp = select_seig_sbgp(&sbgp_entries);
-                let resolved = resolve_sample_encryption(
-                    &senc,
+                let resolved = resolve_fragment_sample_encryption(
+                    (&senc, senc_info),
+                    &active,
+                    &tfhd,
+                    &truns,
+                    media_data_size,
                     SampleEncryptionContext {
                         tenc: Some(&active.sample_entry.tenc),
                         sgpd,
                         sbgp,
                         saiz: saiz.as_ref(),
                     },
+                    saio.as_ref(),
                 )?;
 
                 let sample_spans = compute_sample_spans(
@@ -10976,7 +11235,6 @@ fn build_common_encryption_fragment_replacements(
                         moof_info,
                         traf_info,
                         tfhd_flags: tfhd.flags(),
-                        trun_infos,
                         truns,
                         remove_infos,
                     });
@@ -11015,7 +11273,6 @@ fn build_common_encryption_fragment_replacements(
             moof_info,
             traf_info,
             tfhd_flags: tfhd.flags(),
-            trun_infos,
             truns,
             remove_infos,
         });
@@ -11054,42 +11311,14 @@ fn build_common_encryption_fragment_replacements(
 
         let mut traf_edits = Vec::new();
         for plan in moof_plans {
-            let mut child_edits = Vec::new();
-            for (trun_info, trun) in plan.trun_infos.iter().copied().zip(plan.truns.iter()) {
-                let mut patched_trun = trun.clone();
-                if removed_in_moof != 0 {
-                    let removed = i64::try_from(removed_in_moof).map_err(|_| {
-                        invalid_layout(
-                            "removed fragment metadata size does not fit in i64".to_owned(),
-                        )
-                    })?;
-                    let patched = i64::from(trun.data_offset)
-                        .checked_sub(removed)
-                        .ok_or_else(|| {
-                            invalid_layout("patched trun data offset overflowed i64".to_owned())
-                        })?;
-                    patched_trun.data_offset = i32::try_from(patched).map_err(|_| {
-                        invalid_layout(format!(
-                            "patched trun data offset for traf at {} does not fit in i32",
-                            plan.traf_info.offset()
-                        ))
-                    })?;
-                }
-                child_edits.push(DirectChildEdit {
-                    child_info: trun_info,
-                    replacement: Some(encode_box_with_children(&patched_trun, &[])?),
-                });
-            }
-            child_edits.extend(
-                plan.remove_infos
-                    .iter()
-                    .copied()
-                    .map(|info| DirectChildEdit {
-                        child_info: info,
-                        replacement: None,
-                    }),
-            );
-
+            let child_edits = plan
+                .remove_infos
+                .iter()
+                .map(|info| DirectChildEdit {
+                    child_info: *info,
+                    replacement: None,
+                })
+                .collect::<Vec<_>>();
             let rebuilt_traf = rebuild_box_with_child_edits(input, plan.traf_info, &child_edits)?;
             if rebuilt_traf != slice_box_bytes(input, plan.traf_info)? {
                 traf_edits.push(DirectChildEdit {
@@ -11307,6 +11536,10 @@ fn decrypt_media_bytes_in_place_legacy(
         })
         .collect::<Vec<_>>();
 
+    let media_data_size = mdat_ranges
+        .iter()
+        .map(|range| range.end - range.start)
+        .sum();
     let mut reader = Cursor::new(input);
     let moofs = extract_box(&mut reader, None, BoxPath::from([MOOF]))?;
     let mut reader = Cursor::new(input);
@@ -11333,17 +11566,20 @@ fn decrypt_media_bytes_in_place_legacy(
         let Some(track) = track_by_id.get(&tfhd.track_id).copied() else {
             continue;
         };
+        let mut reader = Cursor::new(input);
+        let truns =
+            extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+        let mut reader = Cursor::new(input);
+        let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+        if truns.is_empty() && trun_infos.is_empty() && tfhd.flags() & TFHD_DURATION_IS_EMPTY != 0 {
+            continue;
+        }
         let sample_description_index = resolve_fragment_sample_description_index(track, &tfhd)?;
         let Some(active) = activate_track_sample_entry(track, sample_description_index, keys)?
         else {
             continue;
         };
 
-        let mut reader = Cursor::new(input);
-        let truns =
-            extract_box_as::<_, Trun>(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
-        let mut reader = Cursor::new(input);
-        let trun_infos = extract_box(&mut reader, Some(&traf_info), BoxPath::from([TRUN]))?;
         if truns.is_empty() || truns.len() != trun_infos.len() {
             return Err(invalid_layout(format!(
                 "track {} requires one or more aligned trun boxes",
@@ -11381,14 +11617,19 @@ fn decrypt_media_bytes_in_place_legacy(
 
         let sgpd = select_seig_sgpd(&sgpd_entries);
         let sbgp = select_seig_sbgp(&sbgp_entries);
-        let resolved = resolve_sample_encryption(
-            &senc,
+        let resolved = resolve_fragment_sample_encryption(
+            (&senc, senc_info),
+            &active,
+            &tfhd,
+            &truns,
+            media_data_size,
             SampleEncryptionContext {
                 tenc: Some(&active.sample_entry.tenc),
                 sgpd,
                 sbgp,
                 saiz: saiz.as_ref(),
             },
+            saio.as_ref(),
         )?;
 
         let sample_spans = compute_sample_spans(
@@ -11677,6 +11918,109 @@ fn resolve_sample_entry_scheme(
     })
 }
 
+fn resolve_fragment_sample_encryption<'a>(
+    (senc, senc_info): (&'a Senc, BoxInfo),
+    active: &ActiveTrackDecryption<'_>,
+    tfhd: &Tfhd,
+    truns: &[Trun],
+    media_data_size: u64,
+    context: SampleEncryptionContext<'a>,
+    saio: Option<&Saio>,
+) -> Result<ResolvedSampleEncryptionInfo<'a>, DecryptRewriteError> {
+    if senc.sample_count != 0
+        || senc_info.box_type() != SENC
+        || active.scheme != NativeCommonEncryptionScheme::Cbcs
+    {
+        return Ok(resolve_sample_encryption(senc, context)?);
+    }
+
+    let sample_count = truns.iter().try_fold(0_u32, |count, trun| {
+        count
+            .checked_add(trun.sample_count)
+            .ok_or_else(|| invalid_layout("fragment run sample count overflowed u32"))
+    })?;
+    if sample_count == 0 {
+        return Ok(resolve_sample_encryption(senc, context)?);
+    }
+
+    // A compact trun can declare many samples without any per-sample fields.
+    // Check that the runs can fit before expanding them into encryption records.
+    let default_size = if tfhd.flags() & TFHD_DEFAULT_SAMPLE_SIZE_PRESENT != 0 {
+        tfhd.default_sample_size
+    } else {
+        active
+            .track
+            .trex
+            .as_ref()
+            .map_or(0, |trex| trex.default_sample_size)
+    };
+    let mut remaining = media_data_size;
+    for run in truns.iter().filter(|run| run.sample_count != 0) {
+        let run_size = if run.flags() & TRUN_SAMPLE_SIZE_PRESENT != 0 {
+            if usize::try_from(run.sample_count).ok() != Some(run.entries.len()) {
+                return Err(invalid_layout(
+                    "trun sample sizes do not cover the empty senc layout",
+                ));
+            }
+            run.entries
+                .iter()
+                .map(|entry| u64::from(entry.sample_size))
+                .sum()
+        } else {
+            if default_size == 0 {
+                return Err(invalid_layout(
+                    "empty senc requires sample sizes or a nonzero default sample size",
+                ));
+            }
+            u64::from(run.sample_count) * u64::from(default_size)
+        };
+        remaining = remaining.checked_sub(run_size).ok_or_else(|| {
+            invalid_layout("empty senc sample runs exceed the available media data")
+        })?;
+    }
+
+    resolve_implicit_cbcs_samples(senc, context, saio, sample_count)
+}
+
+fn resolve_implicit_cbcs_samples<'a>(
+    senc: &'a Senc,
+    context: SampleEncryptionContext<'a>,
+    saio: Option<&Saio>,
+    sample_count: u32,
+) -> Result<ResolvedSampleEncryptionInfo<'a>, DecryptRewriteError> {
+    let tenc = context
+        .tenc
+        .ok_or_else(|| invalid_layout("empty senc requires track defaults"))?;
+    if senc.uses_subsample_encryption()
+        || tenc.default_is_protected != 1
+        || tenc.default_per_sample_iv_size != 0
+        || tenc.default_constant_iv_size != 16
+        || tenc.default_constant_iv.len() != 16
+    {
+        return Err(invalid_layout(
+            "nonempty cbcs fragment with an empty senc requires protected 16-byte constant-IV defaults and no subsample encryption",
+        ));
+    }
+    if saio.is_some_and(|saio| {
+        saio.entry_count != 0 && matches!(saio.aux_info_type, FourCc::ANY | CBCS)
+    }) {
+        return Err(invalid_layout(
+            "empty senc cannot be combined with cbcs auxiliary information offsets",
+        ));
+    }
+
+    let resolved = resolve_sample_encryption_with_implicit_samples(senc, context, sample_count)?;
+    for sample in &resolved.samples {
+        if sample.constant_iv.is_none_or(|iv| iv.len() != 16) || sample.kid != tenc.default_kid {
+            return Err(invalid_layout(format!(
+                "sample {} of an empty senc must use a 16-byte constant IV and the active sample entry's KID",
+                sample.sample_index,
+            )));
+        }
+    }
+    Ok(resolved)
+}
+
 fn extract_fragment_sample_encryption_box(
     input: &[u8],
     traf_info: &BoxInfo,
@@ -11944,9 +12288,9 @@ fn parse_hex_16(field: &'static str, input: &str) -> Result<[u8; 16], ParseDecry
 
     let bytes = input.as_bytes();
     let mut output = [0_u8; 16];
-    for (index, chunk) in bytes.chunks_exact(2).enumerate() {
-        let high = decode_hex_nibble(field, index, chunk[0] as char)?;
-        let low = decode_hex_nibble(field, index, chunk[1] as char)?;
+    for (index, &[high, low]) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let high = decode_hex_nibble(field, index, high as char)?;
+        let low = decode_hex_nibble(field, index, low as char)?;
         output[index] = (high << 4) | low;
     }
 
@@ -12205,632 +12549,5 @@ fn compute_ctr_counter_block(iv: &[u8; 16], stream_offset: u64) -> Block<Aes128>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[path = "test_support.rs"]
-    mod test_support;
-
-    use crate::boxes::iso14496_12::StscEntry;
-    use std::cmp;
-    use std::fs;
-    use std::io::Cursor;
-    #[cfg(feature = "async")]
-    use std::pin::Pin;
-    #[cfg(feature = "async")]
-    use std::task::{Context, Poll};
-
-    use test_support::{
-        build_oma_dcf_broader_movie_fixture, common_encryption_fragment_fixture,
-        common_encryption_multi_track_fixture,
-    };
-    #[cfg(feature = "async")]
-    use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
-
-    struct LimitedReadCursor {
-        inner: Cursor<Vec<u8>>,
-        readable_limit: u64,
-    }
-
-    impl LimitedReadCursor {
-        fn with_unreadable_trailing_box(init_bytes: &[u8]) -> Self {
-            let trailing_box = [
-                0_u8, 0, 0, 16, b'f', b'r', b'e', b'e', 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            let mut bytes = init_bytes.to_vec();
-            bytes.extend_from_slice(&trailing_box);
-            Self {
-                inner: Cursor::new(bytes),
-                readable_limit: u64::try_from(init_bytes.len() + 8).unwrap(),
-            }
-        }
-    }
-
-    impl Read for LimitedReadCursor {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let position = self.inner.position();
-            if position >= self.readable_limit {
-                return Err(std::io::Error::other(
-                    "attempted to read unreadable trailing fragments-info bytes",
-                ));
-            }
-            let remaining = usize::try_from(self.readable_limit - position).unwrap();
-            let allowed = cmp::min(buf.len(), remaining);
-            std::io::Read::read(&mut self.inner, &mut buf[..allowed])
-        }
-    }
-
-    impl Seek for LimitedReadCursor {
-        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-            std::io::Seek::seek(&mut self.inner, pos)
-        }
-    }
-
-    #[cfg(feature = "async")]
-    impl AsyncRead for LimitedReadCursor {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            let position = self.inner.position();
-            if position >= self.readable_limit && buf.remaining() > 0 {
-                return Poll::Ready(Err(std::io::Error::other(
-                    "attempted to read unreadable trailing fragments-info bytes",
-                )));
-            }
-            let remaining = usize::try_from(self.readable_limit.saturating_sub(position)).unwrap();
-            let allowed = cmp::min(buf.remaining(), remaining);
-            let filled_before = buf.filled().len();
-            let mut scratch = vec![0_u8; allowed];
-            let read = std::io::Read::read(&mut self.inner, &mut scratch)?;
-            buf.put_slice(&scratch[..read]);
-            debug_assert_eq!(buf.filled().len(), filled_before + read);
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    #[cfg(feature = "async")]
-    impl AsyncSeek for LimitedReadCursor {
-        fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> std::io::Result<()> {
-            std::io::Seek::seek(&mut self.inner, position)?;
-            Ok(())
-        }
-
-        fn poll_complete(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<u64>> {
-            Poll::Ready(Ok(self.inner.position()))
-        }
-    }
-
-    fn decrypt_stream_to_bytes(
-        input: &[u8],
-        options: &DecryptOptions,
-        fragments_info: Option<&[u8]>,
-    ) -> Result<Vec<u8>, DecryptError> {
-        let mut input_reader = Cursor::new(input);
-        let mut output_writer = Cursor::new(Vec::new());
-        let mut fragments_info_reader = fragments_info.map(Cursor::new);
-        let fragments_info_reader = fragments_info_reader
-            .as_mut()
-            .map(|reader| reader as &mut dyn SyncReadSeek);
-        let mut reporter = ProgressReporter::new(None::<fn(DecryptProgress)>);
-        decrypt_sync_stream_with_optional_progress(
-            &mut input_reader,
-            &mut output_writer,
-            fragments_info_reader,
-            options,
-            &mut reporter,
-        )?;
-        Ok(output_writer.into_inner())
-    }
-
-    fn decrypt_stream_to_bytes_with_fragments_reader(
-        input: &[u8],
-        options: &DecryptOptions,
-        fragments_info_reader: Option<&mut dyn SyncReadSeek>,
-    ) -> Result<Vec<u8>, DecryptError> {
-        let mut input_reader = Cursor::new(input);
-        let mut output_writer = Cursor::new(Vec::new());
-        let mut reporter = ProgressReporter::new(None::<fn(DecryptProgress)>);
-        decrypt_sync_stream_with_optional_progress(
-            &mut input_reader,
-            &mut output_writer,
-            fragments_info_reader,
-            options,
-            &mut reporter,
-        )?;
-        Ok(output_writer.into_inner())
-    }
-
-    fn build_common_encryption_plan_for_bytes(
-        input: &[u8],
-        options: &DecryptOptions,
-        fragments_info: Option<&[u8]>,
-    ) -> Result<CommonEncryptionStreamPlan, DecryptError> {
-        let mut reader = Cursor::new(input);
-        let root_boxes = read_root_box_infos_from_reader(&mut reader)?;
-        let layout = classify_decrypt_input_from_reader(&mut reader, &root_boxes)?;
-        build_common_encryption_stream_plan(
-            &mut reader,
-            &root_boxes,
-            layout,
-            options.keys(),
-            fragments_info,
-        )
-    }
-
-    fn decrypt_stream_to_bytes_non_seekable(
-        input: &[u8],
-        options: &DecryptOptions,
-        fragments_info: Option<&[u8]>,
-    ) -> Result<Vec<u8>, DecryptError> {
-        let plan = build_common_encryption_plan_for_bytes(input, options, fragments_info)?;
-        let mut input_reader = input;
-        let mut output = Vec::new();
-        execute_common_encryption_stream_plan_non_seekable(&mut input_reader, &mut output, &plan)?;
-        Ok(output)
-    }
-
-    #[cfg(feature = "async")]
-    async fn decrypt_stream_to_bytes_non_seekable_async(
-        input: &[u8],
-        options: &DecryptOptions,
-        fragments_info: Option<&[u8]>,
-    ) -> Result<Vec<u8>, DecryptError> {
-        let plan = build_common_encryption_plan_for_bytes(input, options, fragments_info)?;
-        let mut input_reader = Cursor::new(input.to_vec());
-        let mut output = Cursor::new(Vec::new());
-        execute_common_encryption_stream_plan_non_seekable_async(
-            &mut input_reader,
-            &mut output,
-            &plan,
-        )
-        .await?;
-        Ok(output.into_inner())
-    }
-
-    #[cfg(feature = "async")]
-    async fn decrypt_stream_to_bytes_with_fragments_reader_async(
-        input: &[u8],
-        options: &DecryptOptions,
-        fragments_info_reader: Option<&mut dyn AsyncReadSeek>,
-    ) -> Result<Vec<u8>, DecryptError> {
-        let mut input_reader = Cursor::new(input.to_vec());
-        let mut output_writer = Cursor::new(Vec::new());
-        let mut reporter = ProgressReporter::new(None::<fn(DecryptProgress)>);
-        decrypt_async_stream_with_optional_progress(
-            &mut input_reader,
-            &mut output_writer,
-            fragments_info_reader,
-            options,
-            &mut reporter,
-        )
-        .await?;
-        Ok(output_writer.into_inner())
-    }
-
-    #[test]
-    fn compute_track_chunks_preserves_non_default_sample_description_indices() {
-        let mut stsc = Stsc::default();
-        stsc.entry_count = 2;
-        stsc.entries = vec![
-            StscEntry {
-                first_chunk: 1,
-                samples_per_chunk: 2,
-                sample_description_index: 1,
-            },
-            StscEntry {
-                first_chunk: 2,
-                samples_per_chunk: 1,
-                sample_description_index: 2,
-            },
-        ];
-
-        let mut stco = Stco::default();
-        stco.entry_count = 2;
-        stco.chunk_offset = vec![100, 200];
-        let chunk_offsets = ChunkOffsetBoxState::Stco {
-            info: BoxInfo::new(STCO, 16),
-            box_value: stco,
-        };
-
-        let chunks = compute_track_chunks(7, &stsc, &chunk_offsets, &[11, 12, 13]).unwrap();
-
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].offset, 100);
-        assert_eq!(chunks[0].sample_sizes, vec![11, 12]);
-        assert_eq!(chunks[0].sample_description_index, 1);
-        assert_eq!(chunks[1].offset, 200);
-        assert_eq!(chunks[1].sample_sizes, vec![13]);
-        assert_eq!(chunks[1].sample_description_index, 2);
-    }
-
-    #[test]
-    fn compute_track_chunks_rejects_zero_sample_description_index() {
-        let mut stsc = Stsc::default();
-        stsc.entry_count = 1;
-        stsc.entries = vec![StscEntry {
-            first_chunk: 1,
-            samples_per_chunk: 1,
-            sample_description_index: 0,
-        }];
-
-        let mut stco = Stco::default();
-        stco.entry_count = 1;
-        stco.chunk_offset = vec![100];
-        let chunk_offsets = ChunkOffsetBoxState::Stco {
-            info: BoxInfo::new(STCO, 12),
-            box_value: stco,
-        };
-
-        let error = compute_track_chunks(7, &stsc, &chunk_offsets, &[11]).unwrap_err();
-
-        assert!(
-            error.to_string().contains("sample-description index 0"),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn sync_stream_core_decrypts_retained_common_encryption_file() {
-        let fixture = common_encryption_multi_track_fixture();
-        let encrypted = fs::read(&fixture.encrypted_path).unwrap();
-        let expected = fs::read(&fixture.decrypted_path).unwrap();
-
-        let output = decrypt_stream_to_bytes(
-            &encrypted,
-            &DecryptOptions::new()
-                .with_key(fixture.keys[0])
-                .with_key(fixture.keys[1]),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(output, expected);
-    }
-
-    #[test]
-    fn sync_stream_core_decrypts_retained_common_encryption_file_from_non_seekable_input() {
-        let fixture = common_encryption_multi_track_fixture();
-        let encrypted = fs::read(&fixture.encrypted_path).unwrap();
-        let expected = fs::read(&fixture.decrypted_path).unwrap();
-
-        let output = decrypt_stream_to_bytes_non_seekable(
-            &encrypted,
-            &DecryptOptions::new()
-                .with_key(fixture.keys[0])
-                .with_key(fixture.keys[1]),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(output, expected);
-    }
-
-    #[test]
-    fn sync_stream_core_decrypts_retained_standalone_fragment_with_seekable_fragments_info() {
-        let fixture = common_encryption_fragment_fixture("cenc-single", "video");
-        let encrypted = fs::read(&fixture.encrypted_segment_path).unwrap();
-        let expected = fs::read(&fixture.clear_segment_path).unwrap();
-        let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
-
-        let output = decrypt_stream_to_bytes(
-            &encrypted,
-            &DecryptOptions::new().with_key(fixture.keys[0]),
-            Some(&fragments_info),
-        )
-        .unwrap();
-
-        assert_eq!(output, expected);
-    }
-
-    #[test]
-    fn sync_stream_core_only_reads_init_boxes_from_seekable_fragments_info_reader() {
-        let fixture = common_encryption_fragment_fixture("cenc-single", "video");
-        let encrypted = fs::read(&fixture.encrypted_segment_path).unwrap();
-        let expected = fs::read(&fixture.clear_segment_path).unwrap();
-        let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
-        let mut fragments_reader = LimitedReadCursor::with_unreadable_trailing_box(&fragments_info);
-
-        let output = decrypt_stream_to_bytes_with_fragments_reader(
-            &encrypted,
-            &DecryptOptions::new().with_key(fixture.keys[0]),
-            Some(&mut fragments_reader),
-        )
-        .unwrap();
-
-        assert_eq!(output, expected);
-    }
-
-    #[cfg(feature = "async")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn async_stream_core_decrypts_retained_standalone_fragment_from_non_seekable_input() {
-        let fixture = common_encryption_fragment_fixture("cenc-single", "video");
-        let encrypted = fs::read(&fixture.encrypted_segment_path).unwrap();
-        let expected = fs::read(&fixture.clear_segment_path).unwrap();
-        let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
-
-        let output = decrypt_stream_to_bytes_non_seekable_async(
-            &encrypted,
-            &DecryptOptions::new().with_key(fixture.keys[0]),
-            Some(&fragments_info),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(output, expected);
-    }
-
-    #[cfg(feature = "async")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn async_stream_core_only_reads_init_boxes_from_seekable_fragments_info_reader() {
-        let fixture = common_encryption_fragment_fixture("cenc-single", "video");
-        let encrypted = fs::read(&fixture.encrypted_segment_path).unwrap();
-        let expected = fs::read(&fixture.clear_segment_path).unwrap();
-        let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
-        let mut fragments_reader = LimitedReadCursor::with_unreadable_trailing_box(&fragments_info);
-
-        let output = decrypt_stream_to_bytes_with_fragments_reader_async(
-            &encrypted,
-            &DecryptOptions::new().with_key(fixture.keys[0]),
-            Some(&mut fragments_reader),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(output, expected);
-    }
-
-    #[test]
-    fn sync_stream_core_keeps_broader_protected_movie_layout_parity() {
-        let fixture = build_oma_dcf_broader_movie_fixture();
-
-        let output = decrypt_stream_to_bytes(
-            &fixture.encrypted,
-            &DecryptOptions::new().with_key(fixture.keys[0]),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(output, fixture.decrypted);
-    }
-
-    #[test]
-    fn compute_fragment_auxiliary_info_spans_chains_single_saio_entry_across_runs() {
-        let mut saio = Saio::default();
-        saio.entry_count = 1;
-        saio.offset_v0 = vec![24];
-
-        let mut first_trun = Trun::default();
-        first_trun.sample_count = 2;
-        let mut second_trun = Trun::default();
-        second_trun.sample_count = 1;
-
-        let samples = [
-            ResolvedSampleEncryptionSample {
-                sample_index: 1,
-                metadata_source: ResolvedSampleEncryptionSource::TrackEncryptionBox,
-                is_protected: true,
-                crypt_byte_block: 0,
-                skip_byte_block: 0,
-                per_sample_iv_size: Some(8),
-                initialization_vector: &[],
-                constant_iv: None,
-                kid: [0; 16],
-                subsamples: &[],
-                auxiliary_info_size: 10,
-            },
-            ResolvedSampleEncryptionSample {
-                sample_index: 2,
-                metadata_source: ResolvedSampleEncryptionSource::TrackEncryptionBox,
-                is_protected: true,
-                crypt_byte_block: 0,
-                skip_byte_block: 0,
-                per_sample_iv_size: Some(8),
-                initialization_vector: &[],
-                constant_iv: None,
-                kid: [0; 16],
-                subsamples: &[],
-                auxiliary_info_size: 6,
-            },
-            ResolvedSampleEncryptionSample {
-                sample_index: 3,
-                metadata_source: ResolvedSampleEncryptionSource::TrackEncryptionBox,
-                is_protected: true,
-                crypt_byte_block: 0,
-                skip_byte_block: 0,
-                per_sample_iv_size: Some(8),
-                initialization_vector: &[],
-                constant_iv: None,
-                kid: [0; 16],
-                subsamples: &[],
-                auxiliary_info_size: 12,
-            },
-        ];
-
-        let spans = compute_fragment_auxiliary_info_spans(
-            100,
-            Some(&saio),
-            &[first_trun, second_trun],
-            &samples,
-        )
-        .unwrap();
-
-        assert_eq!(
-            spans,
-            vec![
-                Some(QueueAuxiliaryInfoSpan {
-                    absolute_offset: 124,
-                    size: 16,
-                }),
-                Some(QueueAuxiliaryInfoSpan {
-                    absolute_offset: 140,
-                    size: 12,
-                }),
-            ]
-        );
-    }
-
-    #[test]
-    fn queue_common_encryption_mdat_edits_use_earliest_relevant_offsets_without_reordering_sample_writes()
-     {
-        let edits = vec![
-            CommonEncryptionSampleEdit {
-                absolute_offset: 400,
-                sample_size: 16,
-                track_id: 1,
-                scheme_type: CENC,
-                content_key: [0x11; 16],
-                auxiliary_info_span: Some(QueueAuxiliaryInfoSpan {
-                    absolute_offset: 300,
-                    size: 24,
-                }),
-                sample: OwnedResolvedSampleEncryptionSample {
-                    sample_index: 1,
-                    metadata_source: ResolvedSampleEncryptionSource::TrackEncryptionBox,
-                    is_protected: true,
-                    crypt_byte_block: 0,
-                    skip_byte_block: 0,
-                    per_sample_iv_size: Some(8),
-                    initialization_vector: Vec::new(),
-                    constant_iv: None,
-                    kid: [0; 16],
-                    subsamples: Vec::new(),
-                    auxiliary_info_size: 16,
-                },
-            },
-            CommonEncryptionSampleEdit {
-                absolute_offset: 350,
-                sample_size: 16,
-                track_id: 1,
-                scheme_type: CENC,
-                content_key: [0x11; 16],
-                auxiliary_info_span: Some(QueueAuxiliaryInfoSpan {
-                    absolute_offset: 600,
-                    size: 24,
-                }),
-                sample: OwnedResolvedSampleEncryptionSample {
-                    sample_index: 2,
-                    metadata_source: ResolvedSampleEncryptionSource::TrackEncryptionBox,
-                    is_protected: true,
-                    crypt_byte_block: 0,
-                    skip_byte_block: 0,
-                    per_sample_iv_size: Some(8),
-                    initialization_vector: Vec::new(),
-                    constant_iv: None,
-                    kid: [0; 16],
-                    subsamples: Vec::new(),
-                    auxiliary_info_size: 8,
-                },
-            },
-        ];
-
-        let queued = queue_common_encryption_mdat_edits(BTreeMap::from([(200_u64, edits)]));
-        let queue = queued.get(&200).unwrap();
-
-        assert_eq!(
-            queue
-                .items()
-                .iter()
-                .map(|edit| edit.absolute_offset)
-                .collect::<Vec<_>>(),
-            vec![400, 350]
-        );
-        assert_eq!(
-            queue.auxiliary_info_spans(),
-            &[
-                QueueAuxiliaryInfoSpan {
-                    absolute_offset: 300,
-                    size: 24,
-                },
-                QueueAuxiliaryInfoSpan {
-                    absolute_offset: 600,
-                    size: 24,
-                },
-            ]
-        );
-
-        let payload_start = 320;
-        let payload_end = 420;
-        let mut parser = RangeQueueParser::new(Some(queue), payload_start, payload_end);
-        let mut work_item_offsets = Vec::new();
-        loop {
-            match parser.next_stage().unwrap() {
-                RangeQueueParserStage::AuxiliaryInfo(..)
-                | RangeQueueParserStage::CopyRange { .. } => {}
-                RangeQueueParserStage::WorkItem(item) => {
-                    work_item_offsets.push(item.absolute_offset)
-                }
-                RangeQueueParserStage::Complete => break,
-            }
-        }
-        assert_eq!(work_item_offsets, vec![350, 400]);
-    }
-
-    #[test]
-    fn auxiliary_info_stage_builds_live_sample_state_cache_for_fragmented_decrypt() {
-        let edits = vec![
-            CommonEncryptionSampleEdit {
-                absolute_offset: 400,
-                sample_size: 16,
-                track_id: 7,
-                scheme_type: CENC,
-                content_key: [0x11; 16],
-                auxiliary_info_span: Some(QueueAuxiliaryInfoSpan {
-                    absolute_offset: 300,
-                    size: 24,
-                }),
-                sample: OwnedResolvedSampleEncryptionSample {
-                    sample_index: 1,
-                    metadata_source: ResolvedSampleEncryptionSource::TrackEncryptionBox,
-                    is_protected: true,
-                    crypt_byte_block: 0,
-                    skip_byte_block: 0,
-                    per_sample_iv_size: Some(8),
-                    initialization_vector: Vec::new(),
-                    constant_iv: None,
-                    kid: [0; 16],
-                    subsamples: Vec::new(),
-                    auxiliary_info_size: 16,
-                },
-            },
-            CommonEncryptionSampleEdit {
-                absolute_offset: 500,
-                sample_size: 16,
-                track_id: 7,
-                scheme_type: CENC,
-                content_key: [0x11; 16],
-                auxiliary_info_span: Some(QueueAuxiliaryInfoSpan {
-                    absolute_offset: 300,
-                    size: 24,
-                }),
-                sample: OwnedResolvedSampleEncryptionSample {
-                    sample_index: 2,
-                    metadata_source: ResolvedSampleEncryptionSource::TrackEncryptionBox,
-                    is_protected: true,
-                    crypt_byte_block: 0,
-                    skip_byte_block: 0,
-                    per_sample_iv_size: Some(8),
-                    initialization_vector: Vec::new(),
-                    constant_iv: None,
-                    kid: [0; 16],
-                    subsamples: Vec::new(),
-                    auxiliary_info_size: 8,
-                },
-            },
-        ];
-
-        let queue = OrderedWorkQueue::new(edits);
-        let mut cache =
-            ActiveAuxiliaryInfoCache::stage(Some(&queue), queue.auxiliary_info_spans()).unwrap();
-        let edits = queue.items();
-
-        let first = cache.resolved_sample_for_edit(&edits[0]).unwrap();
-        assert_eq!(first.sample_index, 1);
-        let second = cache.resolved_sample_for_edit(&edits[1]).unwrap();
-        assert_eq!(second.sample_index, 2);
-        cache.finish().unwrap();
-    }
-}
+#[path = "../tests/unit/decrypt.rs"]
+mod tests;

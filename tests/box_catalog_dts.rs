@@ -4,9 +4,9 @@ use std::io::Cursor;
 
 use mp4forge::boxes::default_registry;
 use mp4forge::boxes::dts::{Ddts, Udts};
-use mp4forge::codec::{CodecBox, ImmutableBox, marshal, unmarshal, unmarshal_any};
+use mp4forge::codec::{CodecBox, marshal, unmarshal, unmarshal_any};
 #[cfg(feature = "async")]
-use mp4forge::codec::{marshal_async, unmarshal_any_async, unmarshal_async};
+use mp4forge::codec::{ImmutableBox, marshal_async, unmarshal_any_async, unmarshal_async};
 
 fn assert_box_roundtrip<T>(src: T, payload: &[u8])
 where

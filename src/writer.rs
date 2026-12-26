@@ -74,7 +74,7 @@ where
     ///
     /// The returned [`BoxInfo`] reflects the finalized on-disk size after the rewrite completes.
     pub fn end_box(&mut self) -> Result<BoxInfo, WriterError> {
-        let Some(started) = self.box_stack.pop() else {
+        let Some(started) = self.box_stack.last().copied() else {
             return Err(WriterError::NoOpenBox);
         };
 
@@ -93,17 +93,19 @@ where
             .with_header_size(started.header_size())
             .with_lookup_context(started.lookup_context());
 
-        started.seek_to_start(&mut self.writer)?;
-        let rewritten = rewritten.write(&mut self.writer)?;
-        if rewritten.header_size() != started.header_size() {
+        let header_size = rewritten.header_form().header_size();
+        if header_size != started.header_size() {
             return Err(WriterError::HeaderSizeChanged {
                 box_type: started.box_type(),
                 original_header_size: started.header_size(),
-                rewritten_header_size: rewritten.header_size(),
+                rewritten_header_size: header_size,
             });
         }
-
+        rewritten.payload_size()?;
+        started.seek_to_start(&mut self.writer)?;
+        let rewritten = rewritten.write(&mut self.writer)?;
         self.writer.seek(SeekFrom::Start(end))?;
+        self.box_stack.pop();
         Ok(rewritten)
     }
 
@@ -156,7 +158,7 @@ where
     /// The returned [`BoxInfo`] reflects the finalized on-disk size after the rewrite completes.
     #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
     pub async fn end_box_async(&mut self) -> Result<BoxInfo, WriterError> {
-        let Some(started) = self.box_stack.pop() else {
+        let Some(started) = self.box_stack.last().copied() else {
             return Err(WriterError::NoOpenBox);
         };
 
@@ -175,17 +177,19 @@ where
             .with_header_size(started.header_size())
             .with_lookup_context(started.lookup_context());
 
-        self.writer.seek(SeekFrom::Start(started.offset())).await?;
-        let rewritten = rewritten.write_async(&mut self.writer).await?;
-        if rewritten.header_size() != started.header_size() {
+        let header_size = rewritten.header_form().header_size();
+        if header_size != started.header_size() {
             return Err(WriterError::HeaderSizeChanged {
                 box_type: started.box_type(),
                 original_header_size: started.header_size(),
-                rewritten_header_size: rewritten.header_size(),
+                rewritten_header_size: header_size,
             });
         }
-
+        rewritten.payload_size()?;
+        self.writer.seek(SeekFrom::Start(started.offset())).await?;
+        let rewritten = rewritten.write_async(&mut self.writer).await?;
         self.writer.seek(SeekFrom::Start(end)).await?;
+        self.box_stack.pop();
         Ok(rewritten)
     }
 

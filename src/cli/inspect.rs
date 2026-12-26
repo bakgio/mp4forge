@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{write_error_line, write_warning_lines};
 use crate::mux::MuxError;
@@ -61,14 +61,12 @@ where
 }
 
 /// Builds one direct-ingest inspection report for `input_path`.
-pub fn build_report(input_path: &PathBuf) -> Result<DirectIngestReport, InspectCliError> {
+pub fn build_report(input_path: &Path) -> Result<DirectIngestReport, InspectCliError> {
     inspect_direct_ingest_path(input_path).map_err(InspectCliError::Mux)
 }
 
 /// Builds one packet-focused direct-ingest inspection report for `input_path`.
-pub fn build_packet_report(
-    input_path: &PathBuf,
-) -> Result<DirectIngestPacketReport, InspectCliError> {
+pub fn build_packet_report(input_path: &Path) -> Result<DirectIngestPacketReport, InspectCliError> {
     inspect_direct_ingest_packets(input_path).map_err(InspectCliError::Mux)
 }
 

@@ -23,38 +23,37 @@ use mp4forge::mux::{MuxFileConfig, MuxTrackConfig};
 
 use support::{
     TestAviAvc1Stream, TestAviH264Stream, TestAviMp4vStream, TestAviPcmStream, TestMuxSample,
-    TestQcpCodecKind, TestTempPath, build_test_av1_sequence_header_obu,
-    build_test_mp4v_decoder_specific_info, build_test_vp10_keyframe, encode_supported_box,
-    fixture_path, fourcc, temp_output_dir, write_single_track_mp4_input, write_temp_file,
-    write_test_ac4_file, write_test_adts_file, write_test_aifc_pcm_file, write_test_aiff_pcm_file,
-    write_test_amr_file, write_test_amr_wb_file, write_test_av1_annex_b_file,
-    write_test_av1_ivf_file, write_test_av1_obu_file, write_test_avi_ac3_file,
-    write_test_avi_avc1_file, write_test_avi_h263_file, write_test_avi_h264_file,
-    write_test_avi_jpeg_file, write_test_avi_mp3_file, write_test_avi_mp4v_file,
-    write_test_avi_pcm_file, write_test_avi_png_file, write_test_caf_alac_file,
-    write_test_caf_alac_variable_packet_file, write_test_dts_file,
-    write_test_dts_little_endian_file, write_test_flac_file, write_test_h263_file,
-    write_test_h265_annexb_file, write_test_iamf_file, write_test_jpeg_file, write_test_latm_file,
-    write_test_mhas_file, write_test_mp3_file, write_test_mp4v_file, write_test_ogg_flac_file,
-    write_test_ogg_flac_mapping_file, write_test_ogg_flac_split_header_file,
-    write_test_ogg_opus_file, write_test_ogg_speex_file, write_test_ogg_theora_file,
-    write_test_ogg_vorbis_file, write_test_png_file, write_test_program_stream_ac3_file,
-    write_test_program_stream_h264_file, write_test_program_stream_h264_open_ended_file,
-    write_test_program_stream_h265_file, write_test_program_stream_lpcm_file,
-    write_test_program_stream_mp3_file, write_test_program_stream_mp4v_file,
-    write_test_program_stream_mpeg2v_file, write_test_program_stream_vobsub_file,
-    write_test_program_stream_vvc_file, write_test_qcp_constant_file,
-    write_test_transport_stream_ac3_file, write_test_transport_stream_ac4_file,
-    write_test_transport_stream_av1_file, write_test_transport_stream_avs3_file,
-    write_test_transport_stream_dts_file, write_test_transport_stream_dvb_subtitle_file,
-    write_test_transport_stream_dvb_teletext_file, write_test_transport_stream_eac3_file,
-    write_test_transport_stream_h264_file, write_test_transport_stream_h265_file,
-    write_test_transport_stream_latm_file, write_test_transport_stream_mhas_file,
-    write_test_transport_stream_mp3_file, write_test_transport_stream_mp4v_file,
-    write_test_transport_stream_mpeg2v_file, write_test_transport_stream_truehd_file,
-    write_test_transport_stream_vvc_file, write_test_truehd_file, write_test_usac_latm_file,
-    write_test_vobsub_files, write_test_vp10_ivf_file, write_test_wave_pcm_file,
-    write_test_wrapped_dts_file_with_tail,
+    TestQcpCodecKind, TestTempPath, build_test_av1_frame, build_test_mp4v_decoder_specific_info,
+    build_test_vp10_keyframe, encode_supported_box, fixture_path, fourcc, temp_output_dir,
+    write_single_track_mp4_input, write_temp_file, write_test_ac4_file, write_test_adts_file,
+    write_test_aifc_pcm_file, write_test_aiff_pcm_file, write_test_amr_file,
+    write_test_amr_wb_file, write_test_av1_annex_b_file, write_test_av1_ivf_file,
+    write_test_av1_obu_file, write_test_avi_ac3_file, write_test_avi_avc1_file,
+    write_test_avi_h263_file, write_test_avi_h264_file, write_test_avi_jpeg_file,
+    write_test_avi_mp3_file, write_test_avi_mp4v_file, write_test_avi_pcm_file,
+    write_test_avi_png_file, write_test_caf_alac_file, write_test_caf_alac_variable_packet_file,
+    write_test_dts_file, write_test_dts_little_endian_file, write_test_flac_file,
+    write_test_h263_file, write_test_h265_annexb_file, write_test_iamf_file, write_test_jpeg_file,
+    write_test_latm_file, write_test_mhas_file, write_test_mp3_file, write_test_mp4v_file,
+    write_test_ogg_flac_file, write_test_ogg_flac_mapping_file,
+    write_test_ogg_flac_split_header_file, write_test_ogg_opus_file, write_test_ogg_speex_file,
+    write_test_ogg_theora_file, write_test_ogg_vorbis_file, write_test_png_file,
+    write_test_program_stream_ac3_file, write_test_program_stream_h264_file,
+    write_test_program_stream_h264_open_ended_file, write_test_program_stream_h265_file,
+    write_test_program_stream_lpcm_file, write_test_program_stream_mp3_file,
+    write_test_program_stream_mp4v_file, write_test_program_stream_mpeg2v_file,
+    write_test_program_stream_vobsub_file, write_test_program_stream_vvc_file,
+    write_test_qcp_constant_file, write_test_transport_stream_ac3_file,
+    write_test_transport_stream_ac4_file, write_test_transport_stream_av1_file,
+    write_test_transport_stream_avs3_file, write_test_transport_stream_dts_file,
+    write_test_transport_stream_dvb_subtitle_file, write_test_transport_stream_dvb_teletext_file,
+    write_test_transport_stream_eac3_file, write_test_transport_stream_h264_file,
+    write_test_transport_stream_h265_file, write_test_transport_stream_latm_file,
+    write_test_transport_stream_mhas_file, write_test_transport_stream_mp3_file,
+    write_test_transport_stream_mp4v_file, write_test_transport_stream_mpeg2v_file,
+    write_test_transport_stream_truehd_file, write_test_transport_stream_vvc_file,
+    write_test_truehd_file, write_test_usac_latm_file, write_test_vobsub_files,
+    write_test_vp10_ivf_file, write_test_wave_pcm_file, write_test_wrapped_dts_file_with_tail,
 };
 
 #[test]
@@ -1140,8 +1139,8 @@ fn mux_command_writes_real_mp4_output_from_path_only_transport_stream_mpeg2v_inp
 
 #[test]
 fn mux_command_writes_real_mp4_output_from_path_only_transport_stream_av1_input() {
-    let frame_a = build_test_av1_sequence_header_obu(320, 240);
-    let frame_b = build_test_av1_sequence_header_obu(320, 240);
+    let frame_a = build_test_av1_frame(320, 240);
+    let frame_b = build_test_av1_frame(320, 240);
     let ts_input = write_test_transport_stream_av1_file(
         "mux-cli-path-only-transport-stream-av1-input",
         &[&frame_a, &frame_b],
@@ -2573,8 +2572,8 @@ fn mux_command_writes_real_mp4_output_from_broader_codec_track_selectors() {
 
 #[test]
 fn mux_command_writes_real_mp4_output_from_path_first_ivf_tracks() {
-    let av1_frame_a = build_test_av1_sequence_header_obu(640, 360);
-    let av1_frame_b = build_test_av1_sequence_header_obu(640, 360);
+    let av1_frame_a = build_test_av1_frame(640, 360);
+    let av1_frame_b = build_test_av1_frame(640, 360);
     let video_input = write_test_av1_ivf_file(
         "mux-cli-raw-av1-input",
         640,
@@ -2620,8 +2619,8 @@ fn mux_command_writes_real_mp4_output_from_path_first_ivf_tracks() {
 
 #[test]
 fn mux_command_writes_real_mp4_output_from_path_first_raw_av1_obu_tracks() {
-    let av1_frame_a = build_test_av1_sequence_header_obu(640, 360);
-    let av1_frame_b = build_test_av1_sequence_header_obu(640, 360);
+    let av1_frame_a = build_test_av1_frame(640, 360);
+    let av1_frame_b = build_test_av1_frame(640, 360);
     let video_input =
         write_test_av1_obu_file("mux-cli-raw-av1-obu-input", &[&av1_frame_a, &av1_frame_b]);
     let output = write_temp_file("mux-cli-raw-av1-obu-output", &[]);
@@ -2645,8 +2644,8 @@ fn mux_command_writes_real_mp4_output_from_path_first_raw_av1_obu_tracks() {
 
 #[test]
 fn mux_command_writes_real_mp4_output_from_path_first_raw_av1_annexb_tracks() {
-    let av1_frame_a = build_test_av1_sequence_header_obu(640, 360);
-    let av1_frame_b = build_test_av1_sequence_header_obu(640, 360);
+    let av1_frame_a = build_test_av1_frame(640, 360);
+    let av1_frame_b = build_test_av1_frame(640, 360);
     let video_input = write_test_av1_annex_b_file(
         "mux-cli-raw-av1-annexb-input",
         &[av1_frame_a.as_slice(), av1_frame_b.as_slice()],

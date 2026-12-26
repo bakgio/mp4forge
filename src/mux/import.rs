@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use super::output;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Cursor;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -7,14 +8,11 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(feature = "async")]
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "async")]
 use tokio::fs::File as TokioFile;
 #[cfg(feature = "async")]
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt, BufWriter, ReadBuf,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, BufWriter, ReadBuf};
 
 use crate::FourCc;
 #[cfg(feature = "async")]
@@ -52,16 +50,16 @@ use super::demux::{
     PcmContainerKind, build_h264_sample_entry_from_avc_config_with_box_type_and_options,
     detect_caf_track_kind_sync, detect_container_path_kind_from_path_and_prefix,
     detect_id3_wrapped_audio_from_prefix, detect_nhml_sidecar_kind, detect_ogg_track_kind_sync,
-    detect_path_track_kind_from_prefix, id3v2_size_from_prefix, nal_to_rbsp,
-    parse_dash_source_sync, parse_nhml_source_sync, read_ue_labeled, scan_ac3_file_sync,
-    scan_ac4_file_sync, scan_adts_file_sync, scan_amr_file_sync, scan_amr_wb_file_sync,
-    scan_av1_file_sync, scan_avi_source_sync, scan_bmp_file_sync, scan_caf_alac_file_sync,
-    scan_dts_file_sync, scan_eac3_file_sync, scan_flac_file_sync, scan_h263_file_sync,
-    scan_iamf_file_sync, scan_j2k_file_sync, scan_jpeg_file_sync, scan_latm_file_sync,
-    scan_mhas_file_sync, scan_mp3_file_sync, scan_mp4v_file_sync, scan_mpeg2v_file_sync,
-    scan_ogg_flac_file_sync, scan_ogg_opus_file_sync, scan_ogg_speex_file_sync,
-    scan_ogg_theora_file_sync, scan_ogg_vorbis_file_sync, scan_pcm_file_sync, scan_png_file_sync,
-    scan_program_stream_sync, scan_prores_file_sync, scan_qcp_file_sync, scan_raw_video_file_sync,
+    detect_path_track_kind_from_prefix, nal_to_rbsp, parse_dash_source_sync,
+    parse_nhml_source_sync, read_ue_labeled, scan_ac3_file_sync, scan_ac4_file_sync,
+    scan_adts_file_sync, scan_amr_file_sync, scan_amr_wb_file_sync, scan_av1_file_sync,
+    scan_avi_source_sync, scan_bmp_file_sync, scan_caf_alac_file_sync, scan_dts_file_sync,
+    scan_eac3_file_sync, scan_flac_file_sync, scan_h263_file_sync, scan_iamf_file_sync,
+    scan_j2k_file_sync, scan_jpeg_file_sync, scan_latm_file_sync, scan_mhas_file_sync,
+    scan_mp3_file_sync, scan_mp4v_file_sync, scan_mpeg2v_file_sync, scan_ogg_flac_file_sync,
+    scan_ogg_opus_file_sync, scan_ogg_speex_file_sync, scan_ogg_theora_file_sync,
+    scan_ogg_vorbis_file_sync, scan_pcm_file_sync, scan_png_file_sync, scan_program_stream_sync,
+    scan_prores_file_sync, scan_qcp_file_sync, scan_raw_video_file_sync,
     scan_transport_stream_sync, scan_truehd_file_sync, scan_vobsub_source_sync, scan_vp8_file_sync,
     scan_vp9_file_sync, scan_vp10_file_sync, scan_y4m_file_sync, stage_annex_b_h264_sync,
     stage_annex_b_h265_sync, stage_annex_b_vvc_sync, wrapped_dts_family_has_native_core_sync_sync,
@@ -169,7 +167,7 @@ const IMPORTED_DDTS_CORE_LAYOUT: u8 = 31;
 const IMPORTED_DDTS_REPRESENTATION_TYPE: u8 = 4;
 const IMPORTED_DDTS_CHANNEL_LAYOUT_MASK: u16 = 0x000f;
 
-fn mux_io_at_path(operation: &'static str, path: &Path, source: io::Error) -> MuxError {
+pub(super) fn mux_io_at_path(operation: &'static str, path: &Path, source: io::Error) -> MuxError {
     MuxError::Io(io::Error::new(
         source.kind(),
         format!("failed to {operation} `{}`: {source}", path.display()),
@@ -189,7 +187,7 @@ where
     let request = request
         .clone()
         .with_destination_mode(MuxDestinationMode::CreateNew);
-    mux_to_path_inner(&request, output_path.as_ref())
+    mux_to_path_inner(&request, output_path.as_ref()).map(|_| ())
 }
 
 /// Opens the requested track specs, preserves an existing MP4 destination when present, and
@@ -205,7 +203,7 @@ where
     let request = request
         .clone()
         .with_destination_mode(MuxDestinationMode::UpdateOrCreateDestination);
-    mux_into_path_inner(&request, destination_path.as_ref())
+    mux_into_path_inner(&request, destination_path.as_ref()).map(|_| ())
 }
 
 /// Opens the requested track specs and writes fragmented initialization and media data to separate
@@ -226,20 +224,21 @@ where
     let request = request
         .clone()
         .with_destination_mode(MuxDestinationMode::CreateNew);
-    mux_fragmented_to_paths_inner(&request, init_path.as_ref(), media_path.as_ref())
+    mux_fragmented_to_paths_inner(&request, init_path.as_ref(), media_path.as_ref()).map(|_| ())
 }
 
-fn mux_to_path_inner(request: &MuxRequest, output_path: &Path) -> Result<(), MuxError> {
+pub(crate) fn mux_to_path_inner(
+    request: &MuxRequest,
+    output_path: &Path,
+) -> Result<Vec<String>, MuxError> {
     let prepared = prepare_request_sync(request, output_path)?;
     let mut sources = prepared
         .source_specs
         .iter()
         .map(SyncMuxSource::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut writer = std::io::BufWriter::new(
-        File::create(output_path)
-            .map_err(|error| mux_io_at_path("create mux output", output_path, error))?,
-    );
+    let (pending, file) = output::stage(output_path, &prepared.inputs(request, output_path)?)?;
+    let mut writer = std::io::BufWriter::new(file);
     match prepared.output_layout {
         MuxOutputLayout::Flat => write_mp4_mux(
             &mut sources,
@@ -258,14 +257,16 @@ fn mux_to_path_inner(request: &MuxRequest, output_path: &Path) -> Result<(), Mux
         )?,
     }
     writer.flush()?;
-    Ok(())
+    drop((writer, sources));
+    pending.finish()?;
+    Ok(prepared.import_warnings)
 }
 
-fn mux_fragmented_to_paths_inner(
+pub(crate) fn mux_fragmented_to_paths_inner(
     request: &MuxRequest,
     init_path: &Path,
     media_path: &Path,
-) -> Result<(), MuxError> {
+) -> Result<Vec<String>, MuxError> {
     validate_fragmented_split_paths(request, init_path, media_path)?;
     let prepared = prepare_request_sync(request, media_path)?;
     let mut sources = prepared
@@ -275,56 +276,34 @@ fn mux_fragmented_to_paths_inner(
         .collect::<Result<Vec<_>, _>>()?;
     ensure_output_parent_dir(init_path)?;
     ensure_output_parent_dir(media_path)?;
-    let init_temp_path = create_update_temp_path(init_path, MuxDestinationMode::CreateNew)?;
-    let media_temp_path = create_update_temp_path(media_path, MuxDestinationMode::CreateNew)?;
-    let write_result = (|| {
-        let mut init_writer =
-            std::io::BufWriter::new(File::create(&init_temp_path).map_err(|error| {
-                mux_io_at_path("create mux init output", &init_temp_path, error)
-            })?);
-        let mut media_writer =
-            std::io::BufWriter::new(File::create(&media_temp_path).map_err(|error| {
-                mux_io_at_path("create mux media output", &media_temp_path, error)
-            })?);
-        write_fragmented_mp4_mux_split(
-            &mut sources,
-            &mut init_writer,
-            &mut media_writer,
-            &prepared.file_config,
-            &prepared.track_configs,
-            prepared.fragmented_single_sidx_reference,
-            &prepared.plan,
-        )
-    })();
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&init_temp_path);
-        let _ = std::fs::remove_file(&media_temp_path);
-        return Err(error);
-    }
-    finalize_new_split_output(&init_temp_path, init_path, None)?;
-    if let Err(error) = finalize_new_split_output(&media_temp_path, media_path, Some(init_path)) {
-        let _ = std::fs::remove_file(init_path);
-        return Err(error);
-    }
-    Ok(())
+    let (init, init_file) = output::stage::<&Path>(init_path, &[])?;
+    let (media, media_file) = output::stage::<&Path>(media_path, &[])?;
+    let mut init_writer = std::io::BufWriter::new(init_file);
+    let mut media_writer = std::io::BufWriter::new(media_file);
+    write_fragmented_mp4_mux_split(
+        &mut sources,
+        &mut init_writer,
+        &mut media_writer,
+        &prepared.file_config,
+        &prepared.track_configs,
+        prepared.fragmented_single_sidx_reference,
+        &prepared.plan,
+    )?;
+    drop((init_writer, media_writer));
+    init.finish_new_pair(media)?;
+    Ok(prepared.import_warnings)
 }
 
-fn mux_into_path_inner(request: &MuxRequest, destination_path: &Path) -> Result<(), MuxError> {
-    if should_preserve_destination_mp4(destination_path) {
-        let amended_request = build_destination_preserving_request(request, destination_path)?;
-        let temp_path = create_update_temp_path(destination_path, request.destination_mode())?;
-        let write_result = mux_to_path_inner(&amended_request, &temp_path);
-        if let Err(error) = write_result {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error);
-        }
-        replace_output_path(&temp_path, destination_path)?;
-        return Ok(());
-    }
-    let create_new_request = request
-        .clone()
-        .with_destination_mode(MuxDestinationMode::CreateNew);
-    mux_to_path_inner(&create_new_request, destination_path)
+pub(crate) fn mux_into_path_inner(
+    request: &MuxRequest,
+    destination_path: &Path,
+) -> Result<Vec<String>, MuxError> {
+    let request = destination_request(
+        request,
+        destination_path,
+        detect_path_track_kind_sync(destination_path),
+    )?;
+    mux_to_path_inner(&request, destination_path)
 }
 
 #[cfg(feature = "async")]
@@ -380,16 +359,16 @@ where
 
 #[cfg(feature = "async")]
 async fn mux_to_path_async_inner(request: &MuxRequest, output_path: &Path) -> Result<(), MuxError> {
-    let prepared = prepare_request_async(request, output_path).await?;
+    // Keep the input scanners out of the caller's future on small Windows stacks.
+    let prepared = Box::pin(prepare_request_async(request, output_path)).await?;
     let mut sources = Vec::with_capacity(prepared.source_specs.len());
     for spec in &prepared.source_specs {
         sources.push(AsyncMuxSource::open(spec).await?);
     }
-    let output = TokioFile::create(output_path)
-        .await
-        .map_err(|error| mux_io_at_path("create mux output", output_path, error))?;
+    let (pending, output) =
+        output::stage_async(output_path, prepared.inputs(request, output_path)?).await?;
     let mut writer = BufWriter::new(output);
-    match prepared.output_layout {
+    let result = match prepared.output_layout {
         MuxOutputLayout::Flat => {
             write_mp4_mux_async(
                 &mut sources,
@@ -398,7 +377,7 @@ async fn mux_to_path_async_inner(request: &MuxRequest, output_path: &Path) -> Re
                 &prepared.track_configs,
                 &prepared.plan,
             )
-            .await?
+            .await
         }
         MuxOutputLayout::Fragmented => {
             write_fragmented_mp4_mux_async(
@@ -409,11 +388,11 @@ async fn mux_to_path_async_inner(request: &MuxRequest, output_path: &Path) -> Re
                 prepared.fragmented_single_sidx_reference,
                 &prepared.plan,
             )
-            .await?
+            .await
         }
-    }
-    writer.flush().await?;
-    Ok(())
+    };
+    drop((writer, sources));
+    output::complete(pending, result).await
 }
 
 #[cfg(feature = "async")]
@@ -423,48 +402,47 @@ async fn mux_fragmented_to_paths_async_inner(
     media_path: &Path,
 ) -> Result<(), MuxError> {
     validate_fragmented_split_paths_async(request, init_path, media_path).await?;
-    let prepared = prepare_request_async(request, media_path).await?;
+    // Keep the input scanners out of the caller's future on small Windows stacks.
+    let prepared = Box::pin(prepare_request_async(request, media_path)).await?;
     let mut sources = Vec::with_capacity(prepared.source_specs.len());
     for spec in &prepared.source_specs {
         sources.push(AsyncMuxSource::open(spec).await?);
     }
     ensure_output_parent_dir_async(init_path).await?;
     ensure_output_parent_dir_async(media_path).await?;
-    let init_temp_path = create_update_temp_path(init_path, MuxDestinationMode::CreateNew)?;
-    let media_temp_path = create_update_temp_path(media_path, MuxDestinationMode::CreateNew)?;
-    let write_result = async {
-        let init_output = TokioFile::create(&init_temp_path)
-            .await
-            .map_err(|error| mux_io_at_path("create mux init output", &init_temp_path, error))?;
-        let media_output = TokioFile::create(&media_temp_path)
-            .await
-            .map_err(|error| mux_io_at_path("create mux media output", &media_temp_path, error))?;
-        let mut init_writer = BufWriter::new(init_output);
-        let mut media_writer = BufWriter::new(media_output);
-        write_fragmented_mp4_mux_split_async(
-            &mut sources,
-            &mut init_writer,
-            &mut media_writer,
-            &prepared.file_config,
-            &prepared.track_configs,
-            prepared.fragmented_single_sidx_reference,
-            &prepared.plan,
-        )
-        .await
-    }
+    let (init, init_file) = output::stage_async(init_path, Vec::new()).await?;
+    let (media, media_file) = match output::stage_async(media_path, Vec::new()).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            drop(init_file);
+            init.discard_async().await;
+            return Err(error);
+        }
+    };
+    let mut init_writer = BufWriter::new(init_file);
+    let mut media_writer = BufWriter::new(media_file);
+    let result = write_fragmented_mp4_mux_split_async(
+        &mut sources,
+        &mut init_writer,
+        &mut media_writer,
+        &prepared.file_config,
+        &prepared.track_configs,
+        prepared.fragmented_single_sidx_reference,
+        &prepared.plan,
+    )
     .await;
-    if let Err(error) = write_result {
-        let _ = tokio::fs::remove_file(&init_temp_path).await;
-        let _ = tokio::fs::remove_file(&media_temp_path).await;
+    drop((init_writer, media_writer));
+    if let Err(error) = result {
+        init.discard_async().await;
+        media.discard_async().await;
         return Err(error);
     }
-    finalize_new_split_output_async(&init_temp_path, init_path, None).await?;
-    if let Err(error) =
-        finalize_new_split_output_async(&media_temp_path, media_path, Some(init_path)).await
-    {
-        let _ = tokio::fs::remove_file(init_path).await;
-        return Err(error);
-    }
+    tokio::task::spawn_blocking(move || {
+        init.on_blocking_thread()
+            .finish_new_pair(media.on_blocking_thread())
+    })
+    .await
+    .map_err(io::Error::other)??;
     Ok(())
 }
 
@@ -473,24 +451,16 @@ async fn mux_into_path_async_inner(
     request: &MuxRequest,
     destination_path: &Path,
 ) -> Result<(), MuxError> {
-    if should_preserve_destination_mp4_async(destination_path).await {
-        let amended_request = build_destination_preserving_request(request, destination_path)?;
-        let temp_path = create_update_temp_path(destination_path, request.destination_mode())?;
-        let write_result = mux_to_path_async_inner(&amended_request, &temp_path).await;
-        if let Err(error) = write_result {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return Err(error);
-        }
-        replace_output_path_async(&temp_path, destination_path).await?;
-        return Ok(());
-    }
-    let create_new_request = request
-        .clone()
-        .with_destination_mode(MuxDestinationMode::CreateNew);
-    mux_to_path_async_inner(&create_new_request, destination_path).await
+    let request = destination_request(
+        request,
+        destination_path,
+        detect_path_track_kind_async(destination_path).await,
+    )?;
+    mux_to_path_async_inner(&request, destination_path).await
 }
 
 struct PreparedMuxRequest {
+    import_warnings: Vec<String>,
     output_layout: MuxOutputLayout,
     file_config: MuxFileConfig,
     track_configs: Vec<MuxTrackConfig>,
@@ -499,11 +469,45 @@ struct PreparedMuxRequest {
     source_specs: Vec<SourceSpec>,
 }
 
+fn explicit_tracks(request: &MuxRequest) -> &[MuxTrackSpec] {
+    &request.tracks()[usize::from(request.preserve_flat_authority_layout())..]
+}
+
+impl PreparedMuxRequest {
+    fn inputs(&self, request: &MuxRequest, output: &Path) -> Result<Vec<PathBuf>, MuxError> {
+        let output = absolute_path(output)?;
+        let mut paths: BTreeSet<&Path> = explicit_tracks(request)
+            .iter()
+            .map(MuxTrackSpec::input_path)
+            .collect();
+        for spec in &self.source_specs {
+            let path = match spec {
+                SourceSpec::File(path) => path,
+                SourceSpec::Segmented(spec) => {
+                    for segment in &spec.segments {
+                        if let SegmentedMuxSourceSegmentData::ExternalFileRange { path, .. } =
+                            &segment.data
+                        {
+                            paths.insert(path);
+                        }
+                    }
+                    &spec.path
+                }
+            };
+            // Only the implicitly imported movie may also be the destination.
+            if !request.preserve_flat_authority_layout() || path != &output {
+                paths.insert(path);
+            }
+        }
+        Ok(paths.into_iter().map(Path::to_owned).collect())
+    }
+}
+
 struct FragmentRunContext<'a> {
     path: &'a Path,
     source_index: usize,
     track_id: u32,
-    moof_offset: u64,
+    base_data_offset: u64,
     trex: Option<&'a Trex>,
 }
 
@@ -517,6 +521,7 @@ struct ImportedFragmentSamples {
     samples: Vec<CandidateSample>,
     sample_description_indices: Vec<u32>,
     first_base_decode_time: Option<u64>,
+    preroll: u64,
     fragmented_decode_time_gaps: Vec<FragmentedDecodeTimeGap>,
 }
 
@@ -542,7 +547,12 @@ pub(in crate::mux) struct SegmentedMuxSourceSegment {
 #[derive(Clone)]
 pub(in crate::mux) enum SegmentedMuxSourceSegmentData {
     Prefix([u8; 4]),
-    Bytes(Vec<u8>),
+    Bytes(std::sync::Arc<[u8]>),
+    Companded {
+        source_offset: u64,
+        size: u32,
+        kind: super::demux::CompandedPcmKind,
+    },
     FileRange {
         source_offset: u64,
         size: u32,
@@ -557,6 +567,7 @@ pub(in crate::mux) enum SegmentedMuxSourceSegmentData {
 impl SegmentedMuxSourceSegment {
     pub(in crate::mux) fn logical_size(&self) -> u64 {
         match &self.data {
+            SegmentedMuxSourceSegmentData::Companded { size, .. } => 2 * u64::from(*size),
             SegmentedMuxSourceSegmentData::Prefix(_) => 4,
             SegmentedMuxSourceSegmentData::Bytes(bytes) => u64::try_from(bytes.len()).unwrap(),
             SegmentedMuxSourceSegmentData::FileRange { size, .. } => u64::from(*size),
@@ -615,10 +626,27 @@ enum SyncMuxSourceInner {
     Segmented(SegmentedSyncMuxSource),
 }
 
+// Keep a small working set when a manifest references many consecutive files.
+struct ExternalFiles<F>(Vec<(PathBuf, F)>);
+
+impl<F> ExternalFiles<F> {
+    fn get(&mut self, path: &Path) -> Option<&mut F> {
+        let index = self.0.iter().position(|(key, _)| key == path)?;
+        self.0[..=index].rotate_right(1);
+        Some(&mut self.0[0].1)
+    }
+
+    fn insert(&mut self, path: PathBuf, file: F) {
+        const MAX_OPEN: usize = 8;
+        self.0.truncate(MAX_OPEN - 1);
+        self.0.insert(0, (path, file));
+    }
+}
+
 struct SegmentedSyncMuxSource {
     primary_path: PathBuf,
     file: File,
-    extra_files: BTreeMap<PathBuf, File>,
+    extra_files: ExternalFiles<File>,
     segments: Vec<SegmentedMuxSourceSegment>,
     total_size: u64,
     position: u64,
@@ -636,7 +664,7 @@ impl SyncMuxSource {
                 primary_path: spec.path.clone(),
                 file: File::open(&spec.path)
                     .map_err(|error| mux_io_at_path("open mux input", &spec.path, error))?,
-                extra_files: BTreeMap::new(),
+                extra_files: ExternalFiles(Vec::new()),
                 segments: spec.segments.clone(),
                 total_size: spec.total_size,
                 position: 0,
@@ -653,11 +681,10 @@ impl SegmentedSyncMuxSource {
         if path == self.primary_path {
             return Ok(&mut self.file);
         }
-        if !self.extra_files.contains_key(path) {
-            let opened = File::open(path)?;
-            self.extra_files.insert(path.to_path_buf(), opened);
+        if self.extra_files.get(path).is_none() {
+            self.extra_files.insert(path.to_owned(), File::open(path)?);
         }
-        Ok(self.extra_files.get_mut(path).unwrap())
+        Ok(&mut self.extra_files.0[0].1)
     }
 
     fn read_file_range_into(
@@ -731,6 +758,31 @@ impl SegmentedSyncMuxSource {
                     written += to_copy;
                     self.position += u64::try_from(to_copy).unwrap();
                 }
+                SegmentedMuxSourceSegmentData::Companded {
+                    source_offset,
+                    size,
+                    kind,
+                } => {
+                    let (source_offset, size, kind) = (*source_offset, *size, *kind);
+                    let mut raw = [0; 4096];
+                    let len = raw
+                        .len()
+                        .min((buf.len() - written + segment_offset % 2).div_ceil(2));
+                    let path = self.primary_path.clone();
+                    let mut read = 0;
+                    let start = self.position;
+                    self.read_file_range_into(
+                        &path,
+                        source_offset,
+                        size,
+                        segment_offset / 2,
+                        &mut raw[..len],
+                        &mut read,
+                    )?;
+                    let produced = kind.decode(&raw[..read], segment_offset, &mut buf[written..]);
+                    written += produced;
+                    self.position = start + produced as u64;
+                }
                 SegmentedMuxSourceSegmentData::FileRange {
                     source_offset,
                     size,
@@ -801,14 +853,18 @@ struct AsyncMuxSource {
 #[cfg(feature = "async")]
 enum AsyncMuxSourceInner {
     File(TokioFile),
-    Segmented(SegmentedAsyncMuxSource),
+    Segmented(Box<SegmentedAsyncMuxSource>),
 }
+
+#[cfg(feature = "async")]
+type OpenFile = Pin<Box<dyn Future<Output = io::Result<TokioFile>> + Send>>;
 
 #[cfg(feature = "async")]
 struct SegmentedAsyncMuxSource {
     primary_path: PathBuf,
     file: TokioFile,
-    extra_files: BTreeMap<PathBuf, TokioFile>,
+    extra_files: ExternalFiles<TokioFile>,
+    opening: Option<(PathBuf, OpenFile)>,
     segments: Vec<SegmentedMuxSourceSegment>,
     total_size: u64,
     position: u64,
@@ -827,61 +883,49 @@ impl AsyncMuxSource {
                     .map_err(|error| mux_io_at_path("open mux input", path, error))?,
             ),
             SourceSpec::Segmented(spec) => {
-                AsyncMuxSourceInner::Segmented(SegmentedAsyncMuxSource {
+                AsyncMuxSourceInner::Segmented(Box::new(SegmentedAsyncMuxSource {
                     primary_path: spec.path.clone(),
                     file: TokioFile::open(&spec.path)
                         .await
                         .map_err(|error| mux_io_at_path("open mux input", &spec.path, error))?,
-                    extra_files: BTreeMap::new(),
+                    extra_files: ExternalFiles(Vec::new()),
                     segments: spec.segments.clone(),
                     total_size: spec.total_size,
                     position: 0,
                     file_path: None,
                     file_position: None,
+                    opening: None,
                     pending_file_seek: None,
-                })
+                }))
             }
         };
-        let mut source = Self { inner };
-        if let AsyncMuxSourceInner::Segmented(segmented) = &mut source.inner {
-            segmented.open_external_files().await?;
-        }
-        Ok(source)
+        Ok(Self { inner })
     }
 }
 
 #[cfg(feature = "async")]
 impl SegmentedAsyncMuxSource {
+    fn poll_open(&mut self, cx: &mut Context<'_>, path: &Path) -> Poll<io::Result<()>> {
+        if path == self.primary_path || self.extra_files.get(path).is_some() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.opening.as_ref().is_none_or(|(key, _)| key != path) {
+            self.opening = Some((path.to_owned(), Box::pin(TokioFile::open(path.to_owned()))));
+        }
+        let (_, future) = self.opening.as_mut().unwrap();
+        let result = std::task::ready!(future.as_mut().poll(cx));
+        let (key, _) = self.opening.take().unwrap();
+        self.extra_files.insert(key, result?);
+        Poll::Ready(Ok(()))
+    }
+
     fn file_for_path_mut(&mut self, path: &Path) -> io::Result<&mut TokioFile> {
         if path == self.primary_path {
             return Ok(&mut self.file);
         }
-        if !self.extra_files.contains_key(path) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "segmented async mux source file `{}` was not opened before polling",
-                    path.display()
-                ),
-            ));
-        }
-        Ok(self.extra_files.get_mut(path).unwrap())
-    }
-
-    async fn open_external_files(&mut self) -> io::Result<()> {
-        let mut pending = Vec::new();
-        for segment in &self.segments {
-            if let SegmentedMuxSourceSegmentData::ExternalFileRange { path, .. } = &segment.data
-                && !self.extra_files.contains_key(path)
-            {
-                pending.push(path.clone());
-            }
-        }
-        for path in pending {
-            let file = TokioFile::open(&path).await?;
-            self.extra_files.insert(path, file);
-        }
-        Ok(())
+        self.extra_files
+            .get(path)
+            .ok_or_else(|| io::Error::other("missing segmented input"))
     }
 
     fn start_seek(&mut self, target: SeekFrom) -> io::Result<()> {
@@ -925,6 +969,37 @@ impl SegmentedAsyncMuxSource {
                 self.position += u64::try_from(to_copy).unwrap();
                 Poll::Ready(Ok(()))
             }
+            SegmentedMuxSourceSegmentData::Companded {
+                source_offset,
+                size,
+                kind,
+            } => {
+                let (source_offset, size, kind) = (*source_offset, *size, *kind);
+                let mut raw = [0; 4096];
+                let len = raw
+                    .len()
+                    .min((buf.remaining() + segment_offset % 2).div_ceil(2));
+                let mut input = ReadBuf::new(&mut raw[..len]);
+                let path = self.primary_path.clone();
+                let start = self.position;
+                std::task::ready!(self.poll_read_file_range(
+                    cx,
+                    &mut input,
+                    &path,
+                    source_offset,
+                    size,
+                    segment_offset / 2
+                ))?;
+                let count = (input.filled().len() * 2 - segment_offset % 2).min(buf.remaining());
+                kind.decode(
+                    input.filled(),
+                    segment_offset,
+                    buf.initialize_unfilled_to(count),
+                );
+                buf.advance(count);
+                self.position = start + count as u64;
+                Poll::Ready(Ok(()))
+            }
             SegmentedMuxSourceSegmentData::FileRange {
                 source_offset,
                 size,
@@ -952,6 +1027,7 @@ impl SegmentedAsyncMuxSource {
         size: u32,
         segment_offset: usize,
     ) -> Poll<io::Result<()>> {
+        std::task::ready!(self.poll_open(cx, path))?;
         let available =
             match usize::try_from(u64::from(size) - u64::try_from(segment_offset).unwrap()) {
                 Ok(value) => value,
@@ -1085,6 +1161,7 @@ struct ImportedMp4TrackCarry {
     source_had_empty_stts: bool,
     source_sync_samples: Option<Vec<bool>>,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
 }
 
@@ -1113,6 +1190,7 @@ impl PreservedAuthorityFlatVideoAlignment {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ImportedTrackHeaderPolicy {
+    layer: i16,
     tkhd_flags: u32,
     alternate_group: i16,
     volume: i16,
@@ -1135,6 +1213,7 @@ const DEFAULT_IMPORTED_TKHD_MATRIX: [i32; 9] =
 
 const fn default_imported_track_header_policy(kind: MuxTrackKind) -> ImportedTrackHeaderPolicy {
     ImportedTrackHeaderPolicy {
+        layer: 0,
         tkhd_flags: DEFAULT_IMPORTED_TKHD_FLAGS,
         alternate_group: match kind {
             MuxTrackKind::Audio => 1,
@@ -1194,6 +1273,9 @@ pub(in crate::mux) struct ImportedTrackMuxPolicy {
     flat_audio_profile_level_indication: Option<u8>,
     header_policy: Option<ImportedTrackHeaderPolicy>,
     strip_single_sample_dts_btrt: bool,
+    pub(in crate::mux) declared_max_bitrate: Option<u32>,
+    pub(in crate::mux) audio_role: Option<&'static str>,
+    unavailable_samples: usize,
 }
 
 impl ImportedTrackMuxPolicy {
@@ -1208,6 +1290,9 @@ impl ImportedTrackMuxPolicy {
         flat_audio_profile_level_indication: None,
         header_policy: None,
         strip_single_sample_dts_btrt: false,
+        declared_max_bitrate: None,
+        audio_role: None,
+        unavailable_samples: 0,
     };
 
     const fn with_preferred_track_id(mut self, preferred_track_id: u32) -> Self {
@@ -1542,7 +1627,6 @@ fn prepare_request_sync(
 
     finish_prepared_request(
         request,
-        output_path,
         imported_tracks,
         sources,
         authority_file_config,
@@ -1729,9 +1813,26 @@ async fn prepare_request_async(
         }
     }
 
+    if imported_tracks
+        .iter()
+        .map(|track| track.samples.len())
+        .sum::<usize>()
+        >= super::OFFLOAD_SAMPLES
+    {
+        let request = request.clone();
+        return crate::async_io::run_cpu_job(move || {
+            finish_prepared_request(
+                &request,
+                imported_tracks,
+                sources,
+                authority_file_config,
+                selected_mp4_track_carries,
+            )
+        })
+        .await?;
+    }
     finish_prepared_request(
         request,
-        output_path,
         imported_tracks,
         sources,
         authority_file_config,
@@ -1741,7 +1842,6 @@ async fn prepare_request_async(
 
 fn finish_prepared_request(
     request: &MuxRequest,
-    _output_path: &Path,
     mut imported_tracks: Vec<ImportedTrack>,
     sources: SourceCatalog,
     authority_file_config: Option<MuxFileConfig>,
@@ -1827,6 +1927,7 @@ fn finish_prepared_request(
         .filter(|track| track.kind.is_audio())
         .count();
     let mut staged_items = Vec::new();
+    let mut import_warnings = Vec::new();
     let mut track_configs = Vec::new();
     let mut coordination_directives = Vec::new();
     let assigned_track_ids = assign_imported_track_ids(
@@ -1867,6 +1968,12 @@ fn finish_prepared_request(
     {
         let imported_mp4_carry =
             imported_track_selected_mp4_carry(imported_track, &selected_mp4_track_carries);
+        if imported_track.mux_policy.unavailable_samples != 0 {
+            import_warnings.push(missing_samples_note(
+                track_id,
+                imported_track.mux_policy.unavailable_samples,
+            ));
+        }
         let mut preserved_flat_stbl_boxes = imported_mp4_carry
             .map(|carry| carry.preserved_flat_stbl_boxes.clone())
             .unwrap_or_default();
@@ -1889,12 +1996,21 @@ fn finish_prepared_request(
                 preserved_flat_trak_boxes,
             )?;
         }
-        preserved_flat_trak_boxes = filter_preserved_flat_trak_boxes_for_output(
+        let fragmented_edit = if request.output_layout() == MuxOutputLayout::Fragmented {
+            prepare_fragmented_edit(
+                imported_track,
+                &preserved_flat_trak_boxes,
+                super::mp4::flat_movie_header_timescale(&file_config),
+            )?
+        } else {
+            None
+        };
+        let rescaled_edit_duration = prepare_flat_edit_boxes(
             imported_track,
-            movie_timescale,
+            super::mp4::flat_movie_header_timescale(&file_config),
             request.output_layout(),
-            preserved_flat_trak_boxes,
-        );
+            &mut preserved_flat_trak_boxes,
+        )?;
         let normalized_sample_entry_box = normalize_imported_sample_entry_box(
             imported_track,
             imported_mp4_carry,
@@ -1937,13 +2053,26 @@ fn finish_prepared_request(
             movie_timescale,
             allow_inexact_movie_scaling,
         )?;
-        let duration_start_time_ticks = imported_timing_start_time_ticks(
+        let mut duration_start_time_ticks = imported_timing_start_time_ticks(
             track_id,
             imported_track,
             request.output_layout(),
             movie_timescale,
             allow_inexact_movie_scaling,
         )?;
+        if let Some(edit) = &fragmented_edit {
+            let delay = scale_track_time_to_movie(
+                track_id,
+                i64::try_from(edit.delay_movie)
+                    .map_err(|_| MuxError::LayoutOverflow("edit delay"))?,
+                super::mp4::flat_movie_header_timescale(&file_config),
+                movie_timescale,
+                true,
+            )?;
+            duration_start_time_ticks = duration_start_time_ticks
+                .checked_add(delay)
+                .ok_or(MuxError::LayoutOverflow("edit delay"))?;
+        }
         let mut fragmented_reference_group_fragment_counts = None;
         let mut preserved_flat_stsc_override = None::<Stsc>;
         let mut decode_time = fragmented_decode_time_offset;
@@ -2685,9 +2814,23 @@ fn finish_prepared_request(
         } else {
             config
         };
-        let config = config
+        let mut config = config
             .with_preserved_flat_stbl_boxes(preserved_flat_stbl_boxes)
             .with_preserved_flat_trak_boxes(preserved_flat_trak_boxes);
+        config.audio_role = imported_track.mux_policy.audio_role;
+        config.layer = imported_track
+            .mux_policy
+            .header_policy()
+            .map_or(0, |policy| policy.layer);
+        config.extended_language_box = imported_mp4_carry
+            .and_then(|carry| carry.extended_language_box.clone())
+            .or_else(|| {
+                let source = imported_track.samples.first()?.source_index;
+                let id = imported_track.mux_policy.header_policy()?.source_track_id?;
+                sources.dash_language_boxes.get(&(source, id)).cloned()
+            });
+        config.fragmented_edit = fragmented_edit;
+        config.rescaled_edit_duration = rescaled_edit_duration;
         track_configs.push(config);
     }
 
@@ -2710,6 +2853,7 @@ fn finish_prepared_request(
         coordination_directives,
     )?;
     Ok(PreparedMuxRequest {
+        import_warnings,
         output_layout: request.output_layout(),
         file_config,
         track_configs,
@@ -2736,6 +2880,7 @@ fn default_fragmented_reference_group_target_ticks(movie_timescale: u32) -> u64 
 struct SourceCatalog {
     specs: Vec<SourceSpec>,
     files: BTreeMap<PathBuf, usize>,
+    dash_language_boxes: BTreeMap<(usize, u32), Vec<u8>>,
     flat_source_encoding_metadata: BTreeMap<usize, String>,
     flat_source_encoder_metadata: BTreeMap<usize, String>,
     flat_chunk_sample_counts_by_source: BTreeMap<usize, Vec<u32>>,
@@ -2894,7 +3039,8 @@ fn materialize_parsed_dash_source(
     let mut authority_file_config_compatible = true;
     for period in parsed.periods {
         let mut period_tracks = Vec::new();
-        for spec in period.sources {
+        for source in period.sources {
+            let spec = source.spec;
             let source_index = sources.add_segmented(spec.clone())?;
             let mut reader = SyncMuxSource::open(&SourceSpec::Segmented(spec))?;
             let parsed = parse_mp4_source_sync(manifest_path, source_index, &mut reader)?;
@@ -2904,10 +3050,22 @@ fn materialize_parsed_dash_source(
                 &mut authority_file_config_compatible,
                 parsed.file_config.as_ref(),
             );
-            period_tracks.extend(parsed.tracks);
+            for mut track in parsed.tracks {
+                select_dash_window(manifest_path, &mut track, source.window)?;
+                apply_dash_language(
+                    manifest_path,
+                    sources,
+                    source_index,
+                    &mut track,
+                    source.language.as_deref(),
+                    &parsed.carries_by_track_id,
+                )?;
+                period_tracks.push(track);
+            }
         }
         merge_dash_period_tracks(
             manifest_path,
+            sources,
             &mut merged_tracks,
             period_tracks,
             period.start_millis,
@@ -2941,7 +3099,8 @@ async fn materialize_parsed_dash_source_async(
     let mut authority_file_config_compatible = true;
     for period in parsed.periods {
         let mut period_tracks = Vec::new();
-        for spec in period.sources {
+        for source in period.sources {
+            let spec = source.spec;
             let source_index = sources.add_segmented(spec.clone())?;
             let mut reader = AsyncMuxSource::open(&SourceSpec::Segmented(spec)).await?;
             let parsed = parse_mp4_source_async(manifest_path, source_index, &mut reader).await?;
@@ -2951,10 +3110,22 @@ async fn materialize_parsed_dash_source_async(
                 &mut authority_file_config_compatible,
                 parsed.file_config.as_ref(),
             );
-            period_tracks.extend(parsed.tracks);
+            for mut track in parsed.tracks {
+                select_dash_window(manifest_path, &mut track, source.window)?;
+                apply_dash_language(
+                    manifest_path,
+                    sources,
+                    source_index,
+                    &mut track,
+                    source.language.as_deref(),
+                    &parsed.carries_by_track_id,
+                )?;
+                period_tracks.push(track);
+            }
         }
         merge_dash_period_tracks(
             manifest_path,
+            sources,
             &mut merged_tracks,
             period_tracks,
             period.start_millis,
@@ -2973,6 +3144,130 @@ async fn materialize_parsed_dash_source_async(
         file_config: authority_file_config.map(normalize_local_dash_authority_file_config),
         tracks: merged_tracks,
     })
+}
+
+fn apply_dash_language(
+    path: &Path,
+    sources: &mut SourceCatalog,
+    source_index: usize,
+    track: &mut TrackCandidate,
+    language: Option<&str>,
+    carries: &BTreeMap<u32, ImportedMp4TrackCarry>,
+) -> Result<(), MuxError> {
+    let key = (source_index, track.track_id);
+    let Some(tag) = language.filter(|lang| !lang.is_empty() && *lang != "und") else {
+        if let Some(raw) = carries
+            .get(&track.track_id)
+            .and_then(|c| c.extended_language_box.as_ref())
+        {
+            sources.dash_language_boxes.insert(key, raw.clone());
+        }
+        return Ok(());
+    };
+    if !tag.split('-').enumerate().all(|(i, part)| {
+        (1..=8).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || (i != 0 && b.is_ascii_digit()))
+    }) {
+        return Err(MuxError::UnsupportedTrackImport {
+            spec: path.display().to_string(),
+            message: "invalid DASH language tag".into(),
+        });
+    }
+    let normalized = crate::language::normalize(tag);
+    let code = crate::language::media_code(&normalized);
+    track.language = code.unwrap_or(*b"und");
+    if code.is_none() || normalized.contains('-') {
+        let mut elng = crate::boxes::iso14496_12::Elng::default();
+        elng.extended_language = normalized;
+        sources
+            .dash_language_boxes
+            .insert(key, super::mp4::encode_typed_box(&elng, &[])?);
+    }
+    Ok(())
+}
+
+// Select by presentation timestamp, preserving decode order and the original
+// file offsets. A leading decoder priming sample belongs to the first period.
+fn select_dash_window(
+    path: &Path,
+    track: &mut TrackCandidate,
+    window: super::demux::DashWindow,
+) -> Result<(), MuxError> {
+    // Explicit segments already select the audio and video access units,
+    // including decoder preroll. Text cues can outlive those same periods.
+    let text = track.kind.is_textual();
+    if !window.single_file && !text {
+        return Ok(());
+    }
+    if window.offset == 0 && window.duration_us.is_none() && window.next_offset.is_none() {
+        return Ok(());
+    }
+    let scale = i128::from(track.timescale);
+    let ticks = |value: u64, rate: u64| {
+        (i128::from(value) * scale + i128::from(rate / 2)) / i128::from(rate)
+    };
+    let timescale = window.timescale.unwrap_or(1);
+    let start = ticks(window.offset, timescale);
+    let nominal_end = window
+        .duration_us
+        .map(|duration| start + ticks(duration, 1_000_000));
+    let mut end = nominal_end;
+    // Adjacent periods can round the same boundary differently. Prefer the
+    // next media offset when it identifies the same point to within one tick.
+    if let Some(next) = window.next_offset {
+        let next = ticks(next, timescale);
+        if end.is_none_or(|end| (end - next).abs() <= 1) {
+            end = Some(next);
+        }
+    }
+    let base = track
+        .mux_policy
+        .header_policy()
+        .and_then(|p| p.source_media_decode_time_offset)
+        .unwrap_or(0);
+    let trim = track.source_edit_media_time.unwrap_or(0);
+    let mut decode = i128::from(base) - i128::from(trim);
+    track.samples.retain_mut(|sample| {
+        let pts = decode + i128::from(sample.composition_time_offset);
+        decode += i128::from(sample.duration);
+        if end.is_some_and(|end| pts >= end) {
+            return false;
+        }
+        if text {
+            // A cue can span the whole boundary. Retain its visible interval
+            // in each period, even when it started before this window.
+            let finish = pts + i128::from(sample.duration);
+            let stop = end.map_or(finish, |end| end.min(finish));
+            let visible = stop - start.max(pts);
+            if visible <= 0 {
+                return false;
+            }
+            sample.duration = visible as u32;
+        } else if start > 0 && pts < start {
+            return false;
+        }
+        true
+    });
+    // Keep the text clock aligned with the declared presentation duration
+    // when the next media offset rounded a shared boundary by a tick.
+    if text
+        && let (Some(limit), Some(nominal), Some(last)) =
+            (end, nominal_end, track.samples.last_mut())
+        && nominal != limit
+        && limit <= decode
+    {
+        last.duration = u32::try_from(i128::from(last.duration) + nominal - limit)
+            .map_err(|_| MuxError::LayoutOverflow("DASH text duration"))?;
+    }
+    if track.samples.is_empty() {
+        return Err(MuxError::UnsupportedTrackImport {
+            spec: path.display().to_string(),
+            message: "DASH period does not intersect the media timeline".into(),
+        });
+    }
+    Ok(())
 }
 
 fn normalize_local_dash_authority_file_config(file_config: MuxFileConfig) -> MuxFileConfig {
@@ -3023,6 +3318,7 @@ fn merge_dash_file_config(
 
 fn merge_dash_period_tracks(
     manifest_path: &Path,
+    sources: &SourceCatalog,
     merged_tracks: &mut Vec<TrackCandidate>,
     period_tracks: Vec<TrackCandidate>,
     period_start_millis: u64,
@@ -3050,6 +3346,7 @@ fn merge_dash_period_tracks(
     {
         ensure_dash_period_track_compatible(
             manifest_path,
+            sources,
             track_index,
             merged_track,
             &period_track,
@@ -3070,16 +3367,30 @@ fn merge_dash_period_tracks(
 
 fn ensure_dash_period_track_compatible(
     manifest_path: &Path,
+    sources: &SourceCatalog,
     track_index: usize,
     merged_track: &TrackCandidate,
     period_track: &TrackCandidate,
 ) -> Result<(), MuxError> {
     let track_number = track_index + 1;
+    // The first fragment of each period normally has a different tfdt.
+    // Compare decoder and track metadata independently of that origin.
+    let shape = |mut policy: ImportedTrackMuxPolicy| {
+        if let Some(header) = &mut policy.header_policy {
+            header.source_media_decode_time_offset = None;
+        }
+        policy
+    };
+    let language_box = |track: &TrackCandidate| {
+        let source = track.samples.first()?.source_index;
+        sources.dash_language_boxes.get(&(source, track.track_id))
+    };
     let incompatible = merged_track.kind != period_track.kind
         || merged_track.timescale != period_track.timescale
         || merged_track.language != period_track.language
+        || language_box(merged_track) != language_box(period_track)
         || merged_track.handler_name != period_track.handler_name
-        || merged_track.mux_policy != period_track.mux_policy
+        || shape(merged_track.mux_policy) != shape(period_track.mux_policy)
         || merged_track.width != period_track.width
         || merged_track.height != period_track.height
         || merged_track.sample_entry_box != period_track.sample_entry_box
@@ -3294,8 +3605,12 @@ fn merge_flat_destination_append_tracks(
                     && imported_track_single_source_index(candidate)
                         == Some(destination_source_index))
                 .then(|| {
-                    flat_destination_append_mode(candidate, &imported_tracks[index])
-                        .map(|mode| (candidate_index, mode))
+                    flat_destination_append_mode(
+                        candidate,
+                        &imported_tracks[index],
+                        selected_carries,
+                    )
+                    .map(|mode| (candidate_index, mode))
                 })
                 .flatten()
             })
@@ -3353,13 +3668,24 @@ enum FlatDestinationAppendMode {
 fn flat_destination_append_mode(
     destination: &ImportedTrack,
     incoming: &ImportedTrack,
+    selected_carries: &SelectedImportedMp4CarryMap,
 ) -> Option<FlatDestinationAppendMode> {
+    let language_box = |track: &ImportedTrack| {
+        imported_track_selected_mp4_carry(track, selected_carries)
+            .and_then(|carry| carry.extended_language_box.as_deref())
+    };
     if incoming.kind.is_video() {
         return None;
     }
     if !(destination.kind == incoming.kind
         && destination.timescale == incoming.timescale
         && destination.language == incoming.language
+        && language_box(destination) == language_box(incoming)
+        && destination
+            .mux_policy
+            .header_policy()
+            .map_or(0, |p| p.layer)
+            == incoming.mux_policy.header_policy().map_or(0, |p| p.layer)
         && destination.width == incoming.width
         && destination.height == incoming.height
         && destination.source_edit_media_time.is_none()
@@ -4136,7 +4462,12 @@ where
     let mut file_config = probe_file_config_sync(reader)?;
     let mut source_movie_timescale = file_config.movie_timescale();
     let mut compressed_root_cursor = None::<Cursor<Vec<u8>>>;
-    let fragmented_hint = !extract_box(reader, None, BoxPath::from([MOOF]))?.is_empty();
+    let moof_infos = fragment_locations(crate::extract::extract_boxes(
+        reader,
+        None,
+        &fragment_paths(),
+    )?);
+    let fragmented_hint = !moof_infos.is_empty();
     let mut track_infos = match extract_box(reader, None, BoxPath::from([MOOV, TRAK])) {
         Ok(track_infos) => track_infos,
         Err(error) => {
@@ -4178,6 +4509,10 @@ where
     let mut carries_by_track_id = BTreeMap::new();
     let mut source_segments = Vec::<SegmentedMuxSourceSegment>::new();
     let mut uses_external_data_reference = false;
+    let mut offsets = Mp4ImportOffsets {
+        file_size: source_file_size,
+        next_external: source_file_size,
+    };
     if let Some(metadata_reader) = compressed_root_cursor.as_mut() {
         for trak_info in track_infos {
             if let Some(selector) = selector
@@ -4196,7 +4531,7 @@ where
                 source_index,
                 fragmented_hint,
                 source_movie_timescale,
-                source_file_size,
+                &mut offsets,
                 reader,
                 components,
             )? {
@@ -4218,7 +4553,7 @@ where
                 source_index,
                 fragmented_hint,
                 source_movie_timescale,
-                source_file_size,
+                &mut offsets,
                 reader,
                 &trak_info,
             )? {
@@ -4229,13 +4564,17 @@ where
             }
         }
     }
-    populate_empty_fragmented_track_samples_sync(
-        path,
-        source_index,
-        reader,
-        &mut tracks,
-        &mut carries_by_track_id,
-    )?;
+    if fragmented_hint {
+        append_fragmented_track_samples_sync(
+            path,
+            source_index,
+            reader,
+            &mut tracks,
+            &mut carries_by_track_id,
+            &moof_infos,
+            uses_external_data_reference.then_some(&mut source_segments),
+        )?;
+    }
     Ok(PathSourceMetadata {
         file_config: Some(file_config),
         tracks,
@@ -4272,6 +4611,7 @@ struct ParsedTrackCandidateComponents {
     sample_roll_distance: Option<i16>,
     emit_roll_sbgp: bool,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
     stts: Option<Stts>,
     ctts: Option<Ctts>,
@@ -4311,9 +4651,10 @@ where
     let mut file_config = probe_file_config_async(reader).await?;
     let mut source_movie_timescale = file_config.movie_timescale();
     let mut compressed_root_cursor = None::<Cursor<Vec<u8>>>;
-    let fragmented_hint = !extract_box_async(reader, None, BoxPath::from([MOOF]))
-        .await?
-        .is_empty();
+    let moof_infos = fragment_locations(
+        crate::extract::extract_boxes_async(reader, None, &fragment_paths()).await?,
+    );
+    let fragmented_hint = !moof_infos.is_empty();
     let mut track_infos = match extract_box_async(reader, None, BoxPath::from([MOOV, TRAK])).await {
         Ok(track_infos) => track_infos,
         Err(error) => {
@@ -4356,6 +4697,10 @@ where
     let mut carries_by_track_id = BTreeMap::new();
     let mut source_segments = Vec::<SegmentedMuxSourceSegment>::new();
     let mut uses_external_data_reference = false;
+    let mut offsets = Mp4ImportOffsets {
+        file_size: source_file_size,
+        next_external: source_file_size,
+    };
     if let Some(metadata_reader) = compressed_root_cursor.as_mut() {
         for trak_info in track_infos {
             if let Some(selector) = selector
@@ -4374,7 +4719,7 @@ where
                 source_index,
                 fragmented_hint,
                 source_movie_timescale,
-                source_file_size,
+                &mut offsets,
                 reader,
                 components,
             )
@@ -4398,7 +4743,7 @@ where
                 source_index,
                 fragmented_hint,
                 source_movie_timescale,
-                source_file_size,
+                &mut offsets,
                 reader,
                 &trak_info,
             )
@@ -4411,14 +4756,18 @@ where
             }
         }
     }
-    populate_empty_fragmented_track_samples_async(
-        path,
-        source_index,
-        reader,
-        &mut tracks,
-        &mut carries_by_track_id,
-    )
-    .await?;
+    if fragmented_hint {
+        append_fragmented_track_samples_async(
+            path,
+            source_index,
+            reader,
+            &mut tracks,
+            &mut carries_by_track_id,
+            &moof_infos,
+            uses_external_data_reference.then_some(&mut source_segments),
+        )
+        .await?;
+    }
     Ok(PathSourceMetadata {
         file_config: Some(file_config),
         tracks,
@@ -4529,31 +4878,25 @@ where
         .unwrap_or(true))
 }
 
-fn populate_empty_fragmented_track_samples_sync<R>(
+fn append_fragmented_track_samples_sync<R>(
     path: &Path,
     source_index: usize,
     reader: &mut R,
     tracks: &mut [TrackCandidate],
     carries_by_track_id: &mut BTreeMap<u32, ImportedMp4TrackCarry>,
+    moof_infos: &[FragmentLocation],
+    mut source_segments: Option<&mut Vec<SegmentedMuxSourceSegment>>,
 ) -> Result<(), MuxError>
 where
     R: Read + Seek,
 {
-    if tracks.iter().all(|track| !track.samples.is_empty()) {
-        return Ok(());
-    }
-
-    let moof_infos = extract_box(reader, None, BoxPath::from([MOOF]))?;
-    if moof_infos.is_empty() {
-        return Ok(());
-    }
     let trex_by_track_id =
         extract_box_as::<_, Trex>(reader, None, BoxPath::from([MOOV, MVEX, TREX]))?
             .into_iter()
             .map(|trex| (trex.track_id, trex))
             .collect::<BTreeMap<_, _>>();
 
-    for track in tracks.iter_mut().filter(|track| track.samples.is_empty()) {
+    for track in tracks {
         let reconcile_fragment_durations =
             sample_entry_box_type(&track.sample_entry_box) != Some(FourCc::from_bytes(*b"ac-3"));
         let fragment_samples = collect_fragment_candidate_samples_sync(
@@ -4561,23 +4904,121 @@ where
             source_index,
             reader,
             track.track_id,
-            &moof_infos,
-            trex_by_track_id.get(&track.track_id),
+            moof_infos,
+            &trex_by_track_id,
             reconcile_fragment_durations,
         )?;
         if !fragment_samples.samples.is_empty() {
-            if let Some(first_base_decode_time) = fragment_samples.first_base_decode_time
-                && let Some(mut header_policy) = track.mux_policy.header_policy()
-            {
-                header_policy.source_media_decode_time_offset = Some(first_base_decode_time);
-                track.mux_policy = track.mux_policy.with_header_policy(header_policy);
-            }
             let carry = carries_by_track_id.entry(track.track_id).or_default();
-            carry.sample_description_indices = Some(fragment_samples.sample_description_indices);
-            carry.fragmented_decode_time_gaps = fragment_samples.fragmented_decode_time_gaps;
-            track.samples = fragment_samples.samples;
+            append_fragment_samples(
+                path,
+                track,
+                carry,
+                fragment_samples,
+                source_segments.as_deref_mut(),
+            )?;
         }
     }
+    Ok(())
+}
+
+fn append_fragment_samples(
+    path: &Path,
+    track: &mut TrackCandidate,
+    carry: &mut ImportedMp4TrackCarry,
+    fragments: ImportedFragmentSamples,
+    source_segments: Option<&mut Vec<SegmentedMuxSourceSegment>>,
+) -> Result<(), MuxError> {
+    let prefix = track.samples.len();
+    if fragments.preroll != 0 {
+        if prefix != 0 {
+            return Err(MuxError::UnsupportedTrackImport {
+                spec: path.display().to_string(),
+                message: "fragment preroll overlaps the initial sample table".into(),
+            });
+        }
+        track.source_edit_media_time = Some(
+            track
+                .source_edit_media_time
+                .unwrap_or_default()
+                .checked_add(fragments.preroll)
+                .ok_or(MuxError::LayoutOverflow("fragment preroll"))?,
+        );
+    }
+    if let Some(base) = fragments.first_base_decode_time {
+        if prefix == 0 {
+            if let Some(mut policy) = track.mux_policy.header_policy() {
+                policy.source_media_decode_time_offset = Some(base);
+                track.mux_policy = track.mux_policy.with_header_policy(policy);
+            }
+        } else {
+            let end = track.samples.iter().try_fold(0_u64, |end, sample| {
+                end.checked_add(u64::from(sample.duration))
+                    .ok_or(MuxError::LayoutOverflow("initial sample timeline"))
+            })?;
+            let delta = base
+                .checked_sub(end)
+                .ok_or_else(|| MuxError::UnsupportedTrackImport {
+                    spec: path.display().to_string(),
+                    message: format!(
+                        "track {} fragments overlap the initial sample table",
+                        track.track_id
+                    ),
+                })?;
+            if delta != 0 {
+                carry
+                    .fragmented_decode_time_gaps
+                    .push(FragmentedDecodeTimeGap {
+                        sample_index: prefix,
+                        delta,
+                    });
+            }
+        }
+    }
+    if let Some(segments) = source_segments {
+        segments.extend(
+            fragments
+                .samples
+                .iter()
+                .filter(|s| s.data_size != 0)
+                .map(|s| SegmentedMuxSourceSegment {
+                    logical_offset: s.data_offset,
+                    data: SegmentedMuxSourceSegmentData::FileRange {
+                        source_offset: s.data_offset,
+                        size: s.data_size,
+                    },
+                }),
+        );
+    }
+    if prefix != 0 {
+        // The movie's chunk and sync tables describe only the initial samples.
+        if let Some(chunks) = &mut carry.flat_chunk_sample_counts {
+            for group in fragments.sample_description_indices.chunk_by(|a, b| a == b) {
+                chunks.push(
+                    u32::try_from(group.len())
+                        .map_err(|_| MuxError::LayoutOverflow("fragment sample count"))?,
+                );
+            }
+        }
+        carry.flat_stsc = None;
+        carry.preserved_flat_stbl_boxes.clear();
+        if let Some(sync) = &mut carry.source_sync_samples {
+            sync.extend(fragments.samples.iter().map(|sample| sample.is_sync_sample));
+        }
+        if let Some(policy) = track.mux_policy.header_policy.as_mut() {
+            policy.source_media_duration = None;
+            policy.source_stss_first_only = false;
+        }
+    }
+    for mut gap in fragments.fragmented_decode_time_gaps {
+        gap.sample_index += prefix;
+        carry.fragmented_decode_time_gaps.push(gap);
+    }
+    carry
+        .sample_description_indices
+        .get_or_insert_with(|| vec![1; prefix])
+        .extend(fragments.sample_description_indices);
+    track.samples.extend(fragments.samples);
     Ok(())
 }
 
@@ -4586,16 +5027,22 @@ fn collect_fragment_candidate_samples_sync<R>(
     source_index: usize,
     reader: &mut R,
     track_id: u32,
-    moof_infos: &[HeaderInfo],
-    trex: Option<&Trex>,
+    moof_infos: &[FragmentLocation],
+    defaults: &BTreeMap<u32, Trex>,
     reconcile_fragment_durations: bool,
 ) -> Result<ImportedFragmentSamples, MuxError>
 where
     R: Read + Seek,
 {
+    let mut preroll = 0_u64;
     let mut fragment_batches = Vec::<ImportedFragmentBatch>::new();
-    for moof_info in moof_infos {
+    for FragmentLocation {
+        moof: moof_info,
+        media,
+    } in moof_infos
+    {
         let traf_infos = extract_box(reader, Some(moof_info), BoxPath::from([TRAF]))?;
+        let mut headers = Vec::with_capacity(traf_infos.len());
         for traf_info in traf_infos {
             let tfhd = extract_required_single_as_sync::<_, Tfhd>(
                 reader,
@@ -4603,7 +5050,23 @@ where
                 BoxPath::from([TFHD]),
                 "tfhd",
             )?;
+            headers.push((traf_info, tfhd));
+        }
+        let mut previous_end = moof_info.offset();
+        for (traf_info, tfhd) in required_traf_headers(headers, track_id) {
+            let trex = defaults.get(&tfhd.track_id);
+            let truns = extract_box_as::<_, Trun>(reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+            let trun_infos = extract_box(reader, Some(&traf_info), BoxPath::from([TRUN]))?;
+            let base = crate::fragment::data_base(
+                &tfhd,
+                moof_info,
+                previous_end,
+                media.as_ref(),
+                truns.first(),
+                trex.map_or(0, |t| t.default_sample_size),
+            );
             if tfhd.track_id != track_id {
+                previous_end = fragment_data_end(path, base, &tfhd, trex, &truns, &trun_infos)?;
                 continue;
             }
             let tfdt = extract_optional_single_as_sync::<_, Tfdt>(
@@ -4611,9 +5074,13 @@ where
                 &traf_info,
                 BoxPath::from([FourCc::from_bytes(*b"tfdt")]),
             )?;
-            let truns = extract_box_as::<_, Trun>(reader, Some(&traf_info), BoxPath::from([TRUN]))?;
-            let trun_infos = extract_box(reader, Some(&traf_info), BoxPath::from([TRUN]))?;
-            if tfdt.is_none() && truns.iter().any(|trun| trun.sample_count != 0) {
+            let time = match tfdt {
+                Some(t) => Some(crate::fragment_time::FragmentTime::from_tfdt(
+                    t.base_media_decode_time(),
+                )),
+                None => crate::fragment_time::fallback(reader, &traf_info)?,
+            };
+            if time.is_none() && truns.iter().any(|trun| trun.sample_count != 0) {
                 return Err(MuxError::UnsupportedTrackImport {
                     spec: path.display().to_string(),
                     message: format!(
@@ -4625,12 +5092,12 @@ where
                 path,
                 source_index,
                 track_id,
-                moof_offset: moof_info.offset(),
+                base_data_offset: base,
                 trex,
             };
             let mut fragment_samples = Vec::new();
             let mut fragment_sample_description_indices = Vec::new();
-            collect_fragment_candidate_samples_from_runs(
+            previous_end = collect_fragment_candidate_samples_from_runs(
                 &context,
                 &tfhd,
                 &truns,
@@ -4639,8 +5106,17 @@ where
                 &mut fragment_sample_description_indices,
             )?;
             if !fragment_samples.is_empty() {
+                let time = time.ok_or(MuxError::LayoutOverflow("missing fragment timing"))?;
+                if fragment_batches.is_empty() {
+                    preroll = time.preroll;
+                }
+                let start = time
+                    .start
+                    .checked_add(preroll)
+                    .and_then(|v| v.checked_sub(time.preroll))
+                    .ok_or(MuxError::LayoutOverflow("fragment preroll"))?;
                 fragment_batches.push(ImportedFragmentBatch {
-                    base_decode_time: tfdt.as_ref().map(fragment_tfdt_base_decode_time),
+                    base_decode_time: Some(start),
                     samples: fragment_samples,
                     sample_description_indices: fragment_sample_description_indices,
                 });
@@ -4665,29 +5141,24 @@ where
         samples,
         sample_description_indices,
         first_base_decode_time,
+        preroll,
         fragmented_decode_time_gaps,
     })
 }
 
 #[cfg(feature = "async")]
-async fn populate_empty_fragmented_track_samples_async<R>(
+async fn append_fragmented_track_samples_async<R>(
     path: &Path,
     source_index: usize,
     reader: &mut R,
     tracks: &mut [TrackCandidate],
     carries_by_track_id: &mut BTreeMap<u32, ImportedMp4TrackCarry>,
+    moof_infos: &[FragmentLocation],
+    mut source_segments: Option<&mut Vec<SegmentedMuxSourceSegment>>,
 ) -> Result<(), MuxError>
 where
     R: AsyncReadSeek,
 {
-    if tracks.iter().all(|track| !track.samples.is_empty()) {
-        return Ok(());
-    }
-
-    let moof_infos = extract_box_async(reader, None, BoxPath::from([MOOF])).await?;
-    if moof_infos.is_empty() {
-        return Ok(());
-    }
     let trex_by_track_id =
         extract_box_as_async::<_, Trex>(reader, None, BoxPath::from([MOOV, MVEX, TREX]))
             .await?
@@ -4695,7 +5166,7 @@ where
             .map(|trex| (trex.track_id, trex))
             .collect::<BTreeMap<_, _>>();
 
-    for track in tracks.iter_mut().filter(|track| track.samples.is_empty()) {
+    for track in tracks {
         let reconcile_fragment_durations =
             sample_entry_box_type(&track.sample_entry_box) != Some(FourCc::from_bytes(*b"ac-3"));
         let fragment_samples = collect_fragment_candidate_samples_async(
@@ -4703,22 +5174,20 @@ where
             source_index,
             reader,
             track.track_id,
-            &moof_infos,
-            trex_by_track_id.get(&track.track_id),
+            moof_infos,
+            &trex_by_track_id,
             reconcile_fragment_durations,
         )
         .await?;
         if !fragment_samples.samples.is_empty() {
-            if let Some(first_base_decode_time) = fragment_samples.first_base_decode_time
-                && let Some(mut header_policy) = track.mux_policy.header_policy()
-            {
-                header_policy.source_media_decode_time_offset = Some(first_base_decode_time);
-                track.mux_policy = track.mux_policy.with_header_policy(header_policy);
-            }
             let carry = carries_by_track_id.entry(track.track_id).or_default();
-            carry.sample_description_indices = Some(fragment_samples.sample_description_indices);
-            carry.fragmented_decode_time_gaps = fragment_samples.fragmented_decode_time_gaps;
-            track.samples = fragment_samples.samples;
+            append_fragment_samples(
+                path,
+                track,
+                carry,
+                fragment_samples,
+                source_segments.as_deref_mut(),
+            )?;
         }
     }
     Ok(())
@@ -4730,16 +5199,22 @@ async fn collect_fragment_candidate_samples_async<R>(
     source_index: usize,
     reader: &mut R,
     track_id: u32,
-    moof_infos: &[HeaderInfo],
-    trex: Option<&Trex>,
+    moof_infos: &[FragmentLocation],
+    defaults: &BTreeMap<u32, Trex>,
     reconcile_fragment_durations: bool,
 ) -> Result<ImportedFragmentSamples, MuxError>
 where
     R: AsyncReadSeek,
 {
+    let mut preroll = 0_u64;
     let mut fragment_batches = Vec::<ImportedFragmentBatch>::new();
-    for moof_info in moof_infos {
+    for FragmentLocation {
+        moof: moof_info,
+        media,
+    } in moof_infos
+    {
         let traf_infos = extract_box_async(reader, Some(moof_info), BoxPath::from([TRAF])).await?;
+        let mut headers = Vec::with_capacity(traf_infos.len());
         for traf_info in traf_infos {
             let tfhd = extract_required_single_as_async::<_, Tfhd>(
                 reader,
@@ -4748,7 +5223,26 @@ where
                 "tfhd",
             )
             .await?;
+            headers.push((traf_info, tfhd));
+        }
+        let mut previous_end = moof_info.offset();
+        for (traf_info, tfhd) in required_traf_headers(headers, track_id) {
+            let trex = defaults.get(&tfhd.track_id);
+            let truns =
+                extract_box_as_async::<_, Trun>(reader, Some(&traf_info), BoxPath::from([TRUN]))
+                    .await?;
+            let trun_infos =
+                extract_box_async(reader, Some(&traf_info), BoxPath::from([TRUN])).await?;
+            let base = crate::fragment::data_base(
+                &tfhd,
+                moof_info,
+                previous_end,
+                media.as_ref(),
+                truns.first(),
+                trex.map_or(0, |t| t.default_sample_size),
+            );
             if tfhd.track_id != track_id {
+                previous_end = fragment_data_end(path, base, &tfhd, trex, &truns, &trun_infos)?;
                 continue;
             }
             let tfdt = extract_optional_single_as_async::<_, Tfdt>(
@@ -4757,12 +5251,13 @@ where
                 BoxPath::from([FourCc::from_bytes(*b"tfdt")]),
             )
             .await?;
-            let truns =
-                extract_box_as_async::<_, Trun>(reader, Some(&traf_info), BoxPath::from([TRUN]))
-                    .await?;
-            let trun_infos =
-                extract_box_async(reader, Some(&traf_info), BoxPath::from([TRUN])).await?;
-            if tfdt.is_none() && truns.iter().any(|trun| trun.sample_count != 0) {
+            let time = match tfdt {
+                Some(t) => Some(crate::fragment_time::FragmentTime::from_tfdt(
+                    t.base_media_decode_time(),
+                )),
+                None => crate::fragment_time::fallback_async(reader, &traf_info).await?,
+            };
+            if time.is_none() && truns.iter().any(|trun| trun.sample_count != 0) {
                 return Err(MuxError::UnsupportedTrackImport {
                     spec: path.display().to_string(),
                     message: format!(
@@ -4774,12 +5269,12 @@ where
                 path,
                 source_index,
                 track_id,
-                moof_offset: moof_info.offset(),
+                base_data_offset: base,
                 trex,
             };
             let mut fragment_samples = Vec::new();
             let mut fragment_sample_description_indices = Vec::new();
-            collect_fragment_candidate_samples_from_runs(
+            previous_end = collect_fragment_candidate_samples_from_runs(
                 &context,
                 &tfhd,
                 &truns,
@@ -4788,8 +5283,17 @@ where
                 &mut fragment_sample_description_indices,
             )?;
             if !fragment_samples.is_empty() {
+                let time = time.ok_or(MuxError::LayoutOverflow("missing fragment timing"))?;
+                if fragment_batches.is_empty() {
+                    preroll = time.preroll;
+                }
+                let start = time
+                    .start
+                    .checked_add(preroll)
+                    .and_then(|v| v.checked_sub(time.preroll))
+                    .ok_or(MuxError::LayoutOverflow("fragment preroll"))?;
                 fragment_batches.push(ImportedFragmentBatch {
-                    base_decode_time: tfdt.as_ref().map(fragment_tfdt_base_decode_time),
+                    base_decode_time: Some(start),
                     samples: fragment_samples,
                     sample_description_indices: fragment_sample_description_indices,
                 });
@@ -4814,16 +5318,9 @@ where
         samples,
         sample_description_indices,
         first_base_decode_time,
+        preroll,
         fragmented_decode_time_gaps,
     })
-}
-
-fn fragment_tfdt_base_decode_time(tfdt: &Tfdt) -> u64 {
-    if tfdt.version() == 1 {
-        tfdt.base_media_decode_time_v1
-    } else {
-        u64::from(tfdt.base_media_decode_time_v0)
-    }
 }
 
 fn collect_fragmented_decode_time_gaps(
@@ -4921,6 +5418,102 @@ fn reconcile_imported_fragment_sample_durations(
     Ok(())
 }
 
+// A selected traf can inherit its data base through a chain of preceding trafs.
+fn required_traf_headers(
+    mut headers: Vec<(HeaderInfo, Tfhd)>,
+    track_id: u32,
+) -> Vec<(HeaderInfo, Tfhd)> {
+    let mut inherited = false;
+    headers.reverse();
+    headers.retain(|(_, tfhd)| {
+        let needed = inherited || tfhd.track_id == track_id;
+        inherited = needed
+            && tfhd.flags() & (TFHD_BASE_DATA_OFFSET_PRESENT | TFHD_DEFAULT_BASE_IS_MOOF) == 0;
+        needed
+    });
+    headers.reverse();
+    headers
+}
+
+struct FragmentLocation {
+    moof: HeaderInfo,
+    media: Option<HeaderInfo>,
+}
+
+fn fragment_paths() -> [BoxPath; 2] {
+    [
+        BoxPath::from([MOOF]),
+        BoxPath::from([FourCc::from_bytes(*b"mdat")]),
+    ]
+}
+
+fn fragment_locations(boxes: Vec<HeaderInfo>) -> Vec<FragmentLocation> {
+    // Multiple media boxes may contain noncontiguous runs. Only a single
+    // paired payload can establish unambiguous bounds for the legacy layout.
+    boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, info)| {
+            if info.box_type() != MOOF {
+                return None;
+            }
+            let media = boxes
+                .get(i + 1)
+                .filter(|m| {
+                    m.box_type() != MOOF
+                        && boxes.get(i + 2).is_none_or(|next| next.box_type() == MOOF)
+                })
+                .copied();
+            Some(FragmentLocation { moof: *info, media })
+        })
+        .collect()
+}
+
+fn fragment_run_start(base: u64, previous_end: u64, trun: &Trun) -> Result<u64, MuxError> {
+    if trun.flags() & TRUN_DATA_OFFSET_PRESENT != 0 {
+        base.checked_add_signed(i64::from(trun.data_offset))
+            .ok_or(MuxError::LayoutOverflow("fragmented data offset"))
+    } else {
+        Ok(previous_end)
+    }
+}
+
+fn fragment_data_end(
+    path: &Path,
+    base: u64,
+    tfhd: &Tfhd,
+    trex: Option<&Trex>,
+    truns: &[Trun],
+    infos: &[HeaderInfo],
+) -> Result<u64, MuxError> {
+    let mut end = base;
+    for (run, info) in truns.iter().zip(infos) {
+        validate_fragment_trun_layout(path, tfhd.track_id, run, info, run.sample_count as usize)?;
+        let size = if run.flags() & TRUN_SAMPLE_SIZE_PRESENT != 0 {
+            run.entries
+                .iter()
+                .map(|entry| u64::from(entry.sample_size))
+                .sum()
+        } else if run.sample_count != 0 {
+            u64::from(effective_fragment_sample_size(
+                path,
+                tfhd.track_id,
+                tfhd,
+                trex,
+                run,
+                info,
+                0,
+            )?) * u64::from(run.sample_count)
+        } else {
+            0
+        };
+        end = fragment_run_start(base, end, run)?
+            .checked_add(size)
+            .ok_or(MuxError::LayoutOverflow("fragmented sample offset"))?;
+    }
+    Ok(end)
+}
+
 fn collect_fragment_candidate_samples_from_runs(
     context: &FragmentRunContext<'_>,
     tfhd: &Tfhd,
@@ -4928,7 +5521,7 @@ fn collect_fragment_candidate_samples_from_runs(
     trun_infos: &[HeaderInfo],
     output: &mut Vec<CandidateSample>,
     sample_description_indices: &mut Vec<u32>,
-) -> Result<(), MuxError> {
+) -> Result<u64, MuxError> {
     let path = context.path;
     let track_id = context.track_id;
     if truns.len() != trun_infos.len() {
@@ -4952,12 +5545,7 @@ fn collect_fragment_candidate_samples_from_runs(
         });
     }
 
-    let base_data_offset = if tfhd.flags() & TFHD_BASE_DATA_OFFSET_PRESENT != 0 {
-        tfhd.base_data_offset
-    } else {
-        context.moof_offset
-    };
-    let mut next_offset = None::<u64>;
+    let mut next_offset = context.base_data_offset;
 
     for (trun, trun_info) in truns.iter().zip(trun_infos.iter()) {
         let sample_count = usize::try_from(trun.sample_count).map_err(|_| {
@@ -4970,25 +5558,7 @@ fn collect_fragment_candidate_samples_from_runs(
         })?;
         validate_fragment_trun_layout(path, track_id, trun, trun_info, sample_count)?;
 
-        let mut current_offset = if trun.flags() & TRUN_DATA_OFFSET_PRESENT != 0 {
-            let absolute = i128::from(base_data_offset) + i128::from(trun.data_offset);
-            if absolute < 0 || absolute > i128::from(u64::MAX) {
-                return Err(MuxError::UnsupportedTrackImport {
-                    spec: path.display().to_string(),
-                    message: format!(
-                        "track {track_id} computed an invalid fragmented data offset at trun {}",
-                        trun_info.offset()
-                    ),
-                });
-            }
-            absolute as u64
-        } else if let Some(next_offset) = next_offset {
-            next_offset
-        } else if tfhd.flags() & TFHD_DEFAULT_BASE_IS_MOOF != 0 {
-            context.moof_offset
-        } else {
-            base_data_offset
-        };
+        let mut current_offset = fragment_run_start(context.base_data_offset, next_offset, trun)?;
 
         for sample_index in 0..sample_count {
             let sample_size = effective_fragment_sample_size(
@@ -5042,10 +5612,10 @@ fn collect_fragment_candidate_samples_from_runs(
                 .checked_add(u64::from(sample_size))
                 .ok_or(MuxError::LayoutOverflow("fragmented sample offset"))?;
         }
-        next_offset = Some(current_offset);
+        next_offset = current_offset;
     }
 
-    Ok(())
+    Ok(next_offset)
 }
 
 fn validate_fragment_trun_layout(
@@ -5369,7 +5939,7 @@ fn parse_track_candidate_sync<R>(
     source_index: usize,
     fragmented_hint: bool,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     reader: &mut R,
     trak_info: &HeaderInfo,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
@@ -5383,7 +5953,7 @@ where
         source_index,
         fragmented_hint,
         source_movie_timescale,
-        source_file_size,
+        offsets,
         reader,
         components,
     )
@@ -5395,7 +5965,7 @@ async fn parse_track_candidate_async<R>(
     source_index: usize,
     fragmented_hint: bool,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     reader: &mut R,
     trak_info: &HeaderInfo,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
@@ -5409,7 +5979,7 @@ where
         source_index,
         fragmented_hint,
         source_movie_timescale,
-        source_file_size,
+        offsets,
         reader,
         components,
     )
@@ -5486,6 +6056,13 @@ where
         BoxPath::from([MDIA, MINF, STBL, FourCc::from_bytes(*b"sbgp")]),
     )?;
     let preserved_flat_stbl_boxes = extract_preserved_flat_stbl_boxes_sync(reader, &stbl_info)?;
+    let extended_language_box = extract_box_bytes(
+        reader,
+        Some(trak_info),
+        BoxPath::from([MDIA, FourCc::from_bytes(*b"elng")]),
+    )?
+    .into_iter()
+    .next();
     let mut preserved_flat_trak_boxes =
         extract_box_bytes(reader, Some(trak_info), BoxPath::from([EDTS]))?;
     preserved_flat_trak_boxes.extend(extract_box_bytes(
@@ -5499,54 +6076,37 @@ where
         BoxPath::from([UDTA]),
     )?);
 
-    let (stts, ctts, stsc, sample_sizes, stco, co64, stss) = if fragmented_hint {
-        (None, None, None, None, None, None, None)
+    let stco = extract_optional_single_as_sync::<_, Stco>(
+        reader,
+        trak_info,
+        BoxPath::from([MDIA, MINF, STBL, STCO]),
+    )?;
+    let co64 = extract_optional_single_as_sync::<_, Co64>(
+        reader,
+        trak_info,
+        BoxPath::from([MDIA, MINF, STBL, CO64]),
+    )?;
+    // Fragment init segments may declare sample sizes without locating any movie samples.
+    let has_initial_chunks = stco
+        .as_ref()
+        .is_some_and(|table| !table.chunk_offset.is_empty())
+        || co64
+            .as_ref()
+            .is_some_and(|table| !table.chunk_offset.is_empty());
+    let (stts, ctts, stsc, sample_sizes, stss) = if fragmented_hint && !has_initial_chunks {
+        (None, None, None, None, None)
     } else {
         let stsz = extract_optional_single_as_sync::<_, Stsz>(
             reader,
             trak_info,
             BoxPath::from([MDIA, MINF, STBL, STSZ]),
         )?;
-        let stz2_boxes = extract_box_bytes(reader, Some(&stbl_info), BoxPath::from([STZ2]))?;
-        let sample_sizes = match (stsz, stz2_boxes.as_slice()) {
-            (Some(stsz), []) => expand_sample_sizes(&stsz, path, tkhd.track_id)?,
-            (None, [stz2_bytes]) => parse_compact_sample_sizes(stz2_bytes, path, tkhd.track_id)?,
-            (Some(_), [_]) => {
-                return Err(MuxError::UnsupportedTrackImport {
-                    spec: path.display().to_string(),
-                    message: format!(
-                        "track {} exposes both stsz and stz2 sample size tables",
-                        tkhd.track_id
-                    ),
-                });
-            }
-            (Some(_), stz2_boxes) => {
-                return Err(MuxError::UnsupportedTrackImport {
-                    spec: path.display().to_string(),
-                    message: format!(
-                        "track {} exposes stsz plus {} compact sample size tables",
-                        tkhd.track_id,
-                        stz2_boxes.len()
-                    ),
-                });
-            }
-            (None, []) => {
-                return Err(MuxError::UnsupportedTrackImport {
-                    spec: path.display().to_string(),
-                    message: format!("track {} is missing a sample size table", tkhd.track_id),
-                });
-            }
-            (None, stz2_boxes) => {
-                return Err(MuxError::UnsupportedTrackImport {
-                    spec: path.display().to_string(),
-                    message: format!(
-                        "track {} exposes {} compact sample size tables",
-                        tkhd.track_id,
-                        stz2_boxes.len()
-                    ),
-                });
-            }
-        };
+        let stz2_boxes = crate::extract::extract_box_payload_bytes(
+            reader,
+            Some(&stbl_info),
+            BoxPath::from([STZ2]),
+        )?;
+        let sample_sizes = initial_sample_sizes(path, tkhd.track_id, stsz, &stz2_boxes)?;
         (
             Some(extract_required_single_as_sync::<_, Stts>(
                 reader,
@@ -5566,16 +6126,6 @@ where
                 "stsc",
             )?),
             Some(sample_sizes),
-            extract_optional_single_as_sync::<_, Stco>(
-                reader,
-                trak_info,
-                BoxPath::from([MDIA, MINF, STBL, STCO]),
-            )?,
-            extract_optional_single_as_sync::<_, Co64>(
-                reader,
-                trak_info,
-                BoxPath::from([MDIA, MINF, STBL, CO64]),
-            )?,
             extract_optional_single_as_sync::<_, Stss>(
                 reader,
                 trak_info,
@@ -5597,6 +6147,7 @@ where
         sample_roll_distance: extracted_sample_roll_distance(sgpd.as_ref()),
         emit_roll_sbgp: extracted_roll_sbgp_present(sbgp.as_ref()),
         preserved_flat_stbl_boxes,
+        extended_language_box,
         preserved_flat_trak_boxes,
         stts,
         ctts,
@@ -5691,6 +6242,14 @@ where
     .await?;
     let preserved_flat_stbl_boxes =
         extract_preserved_flat_stbl_boxes_async(reader, &stbl_info).await?;
+    let extended_language_box = extract_box_bytes_async(
+        reader,
+        Some(trak_info),
+        BoxPath::from([MDIA, FourCc::from_bytes(*b"elng")]),
+    )
+    .await?
+    .into_iter()
+    .next();
     let mut preserved_flat_trak_boxes =
         extract_box_bytes_async(reader, Some(trak_info), BoxPath::from([EDTS])).await?;
     preserved_flat_trak_boxes
@@ -5698,8 +6257,27 @@ where
     preserved_flat_trak_boxes
         .extend(extract_box_bytes_async(reader, Some(trak_info), BoxPath::from([UDTA])).await?);
 
-    let (stts, ctts, stsc, sample_sizes, stco, co64, stss) = if fragmented_hint {
-        (None, None, None, None, None, None, None)
+    let stco = extract_optional_single_as_async::<_, Stco>(
+        reader,
+        trak_info,
+        BoxPath::from([MDIA, MINF, STBL, STCO]),
+    )
+    .await?;
+    let co64 = extract_optional_single_as_async::<_, Co64>(
+        reader,
+        trak_info,
+        BoxPath::from([MDIA, MINF, STBL, CO64]),
+    )
+    .await?;
+    // Fragment init segments may declare sample sizes without locating any movie samples.
+    let has_initial_chunks = stco
+        .as_ref()
+        .is_some_and(|table| !table.chunk_offset.is_empty())
+        || co64
+            .as_ref()
+            .is_some_and(|table| !table.chunk_offset.is_empty());
+    let (stts, ctts, stsc, sample_sizes, stss) = if fragmented_hint && !has_initial_chunks {
+        (None, None, None, None, None)
     } else {
         let stsz = extract_optional_single_as_async::<_, Stsz>(
             reader,
@@ -5707,47 +6285,13 @@ where
             BoxPath::from([MDIA, MINF, STBL, STSZ]),
         )
         .await?;
-        let stz2_boxes =
-            extract_box_bytes_async(reader, Some(&stbl_info), BoxPath::from([STZ2])).await?;
-        let sample_sizes = match (stsz, stz2_boxes.as_slice()) {
-            (Some(stsz), []) => expand_sample_sizes(&stsz, path, tkhd.track_id)?,
-            (None, [stz2_bytes]) => parse_compact_sample_sizes(stz2_bytes, path, tkhd.track_id)?,
-            (Some(_), [_]) => {
-                return Err(MuxError::UnsupportedTrackImport {
-                    spec: path.display().to_string(),
-                    message: format!(
-                        "track {} exposes both stsz and stz2 sample size tables",
-                        tkhd.track_id
-                    ),
-                });
-            }
-            (Some(_), stz2_boxes) => {
-                return Err(MuxError::UnsupportedTrackImport {
-                    spec: path.display().to_string(),
-                    message: format!(
-                        "track {} exposes stsz plus {} compact sample size tables",
-                        tkhd.track_id,
-                        stz2_boxes.len()
-                    ),
-                });
-            }
-            (None, []) => {
-                return Err(MuxError::UnsupportedTrackImport {
-                    spec: path.display().to_string(),
-                    message: format!("track {} is missing a sample size table", tkhd.track_id),
-                });
-            }
-            (None, stz2_boxes) => {
-                return Err(MuxError::UnsupportedTrackImport {
-                    spec: path.display().to_string(),
-                    message: format!(
-                        "track {} exposes {} compact sample size tables",
-                        tkhd.track_id,
-                        stz2_boxes.len()
-                    ),
-                });
-            }
-        };
+        let stz2_boxes = crate::extract::extract_box_payload_bytes_async(
+            reader,
+            Some(&stbl_info),
+            BoxPath::from([STZ2]),
+        )
+        .await?;
+        let sample_sizes = initial_sample_sizes(path, tkhd.track_id, stsz, &stz2_boxes)?;
         (
             Some(
                 extract_required_single_as_async::<_, Stts>(
@@ -5774,18 +6318,6 @@ where
                 .await?,
             ),
             Some(sample_sizes),
-            extract_optional_single_as_async::<_, Stco>(
-                reader,
-                trak_info,
-                BoxPath::from([MDIA, MINF, STBL, STCO]),
-            )
-            .await?,
-            extract_optional_single_as_async::<_, Co64>(
-                reader,
-                trak_info,
-                BoxPath::from([MDIA, MINF, STBL, CO64]),
-            )
-            .await?,
             extract_optional_single_as_async::<_, Stss>(
                 reader,
                 trak_info,
@@ -5808,6 +6340,7 @@ where
         sample_roll_distance: extracted_sample_roll_distance(sgpd.as_ref()),
         emit_roll_sbgp: extracted_roll_sbgp_present(sbgp.as_ref()),
         preserved_flat_stbl_boxes,
+        extended_language_box,
         preserved_flat_trak_boxes,
         stts,
         ctts,
@@ -5824,14 +6357,14 @@ fn finish_parsed_track_candidate_sync<R>(
     source_index: usize,
     fragmented_hint: bool,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     reader: &mut R,
     components: ParsedTrackCandidateComponents,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
 where
     R: Read + Seek,
 {
-    if fragmented_hint {
+    if fragmented_hint && components.sample_sizes.is_none() {
         return build_track_candidate_from_components(
             path,
             components.tkhd,
@@ -5852,6 +6385,7 @@ where
             None,
             None,
             components.preserved_flat_stbl_boxes,
+            components.extended_language_box,
             components.preserved_flat_trak_boxes,
             Vec::new(),
         );
@@ -5877,7 +6411,7 @@ where
         components.elst,
         components.elst_box_size,
         source_movie_timescale,
-        source_file_size,
+        offsets,
         components.sample_roll_distance,
         components.emit_roll_sbgp,
         components.stsc.ok_or(MuxError::UnsupportedTrackImport {
@@ -5894,6 +6428,7 @@ where
         components.co64,
         components.stss,
         components.preserved_flat_stbl_boxes,
+        components.extended_language_box,
         components.preserved_flat_trak_boxes,
     )
 }
@@ -5904,14 +6439,14 @@ async fn finish_parsed_track_candidate_async<R>(
     source_index: usize,
     fragmented_hint: bool,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     reader: &mut R,
     components: ParsedTrackCandidateComponents,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
 where
     R: AsyncReadSeek,
 {
-    if fragmented_hint {
+    if fragmented_hint && components.sample_sizes.is_none() {
         return build_track_candidate_from_components(
             path,
             components.tkhd,
@@ -5932,6 +6467,7 @@ where
             None,
             None,
             components.preserved_flat_stbl_boxes,
+            components.extended_language_box,
             components.preserved_flat_trak_boxes,
             Vec::new(),
         );
@@ -5957,7 +6493,7 @@ where
         components.elst,
         components.elst_box_size,
         source_movie_timescale,
-        source_file_size,
+        offsets,
         components.sample_roll_distance,
         components.emit_roll_sbgp,
         components.stsc.ok_or(MuxError::UnsupportedTrackImport {
@@ -5974,9 +6510,87 @@ where
         components.co64,
         components.stss,
         components.preserved_flat_stbl_boxes,
+        components.extended_language_box,
         components.preserved_flat_trak_boxes,
     )
     .await
+}
+
+struct FlatTables {
+    stts: Stts,
+    ctts: Option<Ctts>,
+    stsc: Stsc,
+    sample_sizes: Vec<u32>,
+    stco: Option<Stco>,
+    co64: Option<Co64>,
+    stss: Option<Stss>,
+}
+
+struct ExpandedTables {
+    sample_sizes: Vec<u32>,
+    sample_durations: Vec<u32>,
+    composition_offsets: Vec<i32>,
+    flat_chunk_sample_counts: Vec<u32>,
+    sample_offsets: Vec<u64>,
+    sample_description_indices: Vec<u32>,
+    sync_samples: Vec<bool>,
+    source_sync_samples: Option<Vec<bool>>,
+    stsc: Stsc,
+    stss: Option<Stss>,
+}
+
+impl FlatTables {
+    fn expand(
+        self,
+        path: &Path,
+        track_id: u32,
+        sample_entry_type: FourCc,
+    ) -> Result<ExpandedTables, MuxError> {
+        let Self {
+            stts,
+            ctts,
+            stsc,
+            sample_sizes,
+            stco,
+            co64,
+            stss,
+        } = self;
+        let sample_durations = expand_sample_durations(&stts, sample_sizes.len(), path, track_id)?;
+        let composition_offsets =
+            expand_composition_offsets(ctts.as_ref(), sample_sizes.len(), path, track_id)?;
+        let chunk_offsets = select_chunk_offsets(stco.as_ref(), co64.as_ref(), path, track_id)?;
+        let flat_chunk_sample_counts =
+            expand_chunk_sample_counts(&stsc, chunk_offsets.len(), path, track_id)?;
+        let (sample_offsets, sample_description_indices) =
+            expand_sample_offsets_and_description_indices(
+                &stsc,
+                &sample_sizes,
+                &chunk_offsets,
+                path,
+                track_id,
+            )?;
+        let sync_samples = expand_sync_samples(
+            stss.as_ref(),
+            sample_entry_type,
+            sample_sizes.len(),
+            path,
+            track_id,
+        )?;
+        let source_sync_samples = stss.as_ref().map(|_| sync_samples.clone());
+
+        Ok(ExpandedTables {
+            sample_sizes,
+            sample_durations,
+            composition_offsets,
+            flat_chunk_sample_counts,
+            sample_offsets,
+            sample_description_indices,
+            sync_samples,
+            source_sync_samples,
+            stsc,
+            stss,
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5996,44 +6610,44 @@ fn parse_track_candidate_from_components<R>(
     elst: Option<Elst>,
     elst_box_size: Option<u64>,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     sample_roll_distance: Option<i16>,
     emit_roll_sbgp: bool,
     stsc: Stsc,
-    mut sample_sizes: Vec<u32>,
+    sample_sizes: Vec<u32>,
     stco: Option<Stco>,
     co64: Option<Co64>,
     stss: Option<Stss>,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
 where
     R: Read + Seek,
 {
     let sample_entry_type = sample_entry.info.box_type();
-    let mut sample_durations =
-        expand_sample_durations(&stts, sample_sizes.len(), path, tkhd.track_id)?;
-    let mut composition_offsets =
-        expand_composition_offsets(ctts.as_ref(), sample_sizes.len(), path, tkhd.track_id)?;
-    let chunk_offsets = select_chunk_offsets(stco.as_ref(), co64.as_ref(), path, tkhd.track_id)?;
-    let mut flat_chunk_sample_counts =
-        expand_chunk_sample_counts(&stsc, chunk_offsets.len(), path, tkhd.track_id)?;
-    let (mut sample_offsets, mut sample_description_indices) =
-        expand_sample_offsets_and_description_indices(
-            &stsc,
-            &sample_sizes,
-            &chunk_offsets,
-            path,
-            tkhd.track_id,
-        )?;
-    let mut sync_samples = expand_sync_samples(
-        stss.as_ref(),
-        sample_entry_type,
-        sample_sizes.len(),
-        path,
-        tkhd.track_id,
-    )?;
-    let mut source_sync_samples = stss.as_ref().map(|_| sync_samples.clone());
+    let empty_timing = stts.entry_count == 0;
+    let tables = FlatTables {
+        stts,
+        ctts,
+        stsc,
+        sample_sizes,
+        stco,
+        co64,
+        stss,
+    };
+    let ExpandedTables {
+        mut sample_sizes,
+        mut sample_durations,
+        mut composition_offsets,
+        mut flat_chunk_sample_counts,
+        mut sample_offsets,
+        mut sample_description_indices,
+        mut sync_samples,
+        mut source_sync_samples,
+        stsc,
+        stss,
+    } = tables.expand(path, tkhd.track_id, sample_entry_type)?;
     let sample_data_references = sample_data_references_for_description_indices(
         path,
         tkhd.track_id,
@@ -6045,6 +6659,7 @@ where
         .iter()
         .any(|reference| matches!(reference, ImportedDataReference::LocalFile(_)));
 
+    let declared_count = sample_sizes.len();
     if uses_external_data_reference {
         validate_imported_sample_data_references(
             path,
@@ -6052,13 +6667,13 @@ where
             &sample_offsets,
             &sample_sizes,
             &sample_data_references,
-            source_file_size,
+            offsets.file_size,
         )?;
     } else {
         let available_sample_count = imported_sample_prefix_len_within_source_file(
             &sample_offsets,
             &sample_sizes,
-            source_file_size,
+            offsets.file_size,
         );
         if available_sample_count < sample_sizes.len() {
             sample_sizes.truncate(available_sample_count);
@@ -6079,7 +6694,7 @@ where
         if should_drop_truncated_terminal_imported_sample(
             sample_offsets.last().copied(),
             sample_sizes.last().copied(),
-            source_file_size,
+            offsets.file_size,
         ) {
             sample_sizes.pop();
             sample_durations.pop();
@@ -6099,6 +6714,7 @@ where
             }
         }
     }
+    let unavailable_samples = declared_count - sample_sizes.len();
     if !uses_external_data_reference {
         supplement_imported_mp4_avc_sync_samples_sync(
             reader,
@@ -6141,7 +6757,7 @@ where
         &sample_offsets,
         &sample_sizes,
         &sample_data_references,
-        source_file_size,
+        &mut offsets.next_external,
     )?;
     let source_segments = sample_source_segments(
         path,
@@ -6152,18 +6768,22 @@ where
         &sample_data_references,
     )?;
 
-    let mut samples = Vec::with_capacity(sample_sizes.len());
-    for index in 0..sample_sizes.len() {
-        samples.push(CandidateSample {
-            source_index,
-            data_offset: resolved_sample_offsets[index],
-            data_size: sample_sizes[index],
-            duration: sample_durations[index],
-            composition_time_offset: composition_offsets[index],
-            is_sync_sample: sync_samples[index],
-        });
-    }
+    let assemble = move || {
+        let mut samples = Vec::with_capacity(sample_sizes.len());
+        for index in 0..sample_sizes.len() {
+            samples.push(CandidateSample {
+                source_index,
+                data_offset: resolved_sample_offsets[index],
+                data_size: sample_sizes[index],
+                duration: sample_durations[index],
+                composition_time_offset: composition_offsets[index],
+                is_sync_sample: sync_samples[index],
+            });
+        }
 
+        samples
+    };
+    let samples = assemble();
     let mut parsed = build_track_candidate_from_components(
         path,
         tkhd,
@@ -6179,16 +6799,18 @@ where
         emit_roll_sbgp,
         stss.as_ref()
             .is_some_and(|stss| stss.entry_count == 1 && stss.sample_number.as_slice() == [1]),
-        stts.entry_count == 0,
+        empty_timing,
         Some(flat_chunk_sample_counts),
         Some(stsc),
         Some(sample_description_indices),
         source_sync_samples,
         preserved_flat_stbl_boxes,
+        extended_language_box,
         preserved_flat_trak_boxes,
         samples,
     )?;
     if let Some(parsed) = parsed.as_mut() {
+        parsed.track.mux_policy.unavailable_samples = unavailable_samples;
         parsed.source_segments = source_segments;
         parsed.uses_external_data_reference = uses_external_data_reference;
     }
@@ -6213,44 +6835,51 @@ async fn parse_track_candidate_from_components_async<R>(
     elst: Option<Elst>,
     elst_box_size: Option<u64>,
     source_movie_timescale: u32,
-    source_file_size: u64,
+    offsets: &mut Mp4ImportOffsets,
     sample_roll_distance: Option<i16>,
     emit_roll_sbgp: bool,
     stsc: Stsc,
-    mut sample_sizes: Vec<u32>,
+    sample_sizes: Vec<u32>,
     stco: Option<Stco>,
     co64: Option<Co64>,
     stss: Option<Stss>,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
 ) -> Result<Option<ParsedMp4Track>, MuxError>
 where
     R: AsyncReadSeek,
 {
     let sample_entry_type = sample_entry.info.box_type();
-    let mut sample_durations =
-        expand_sample_durations(&stts, sample_sizes.len(), path, tkhd.track_id)?;
-    let mut composition_offsets =
-        expand_composition_offsets(ctts.as_ref(), sample_sizes.len(), path, tkhd.track_id)?;
-    let chunk_offsets = select_chunk_offsets(stco.as_ref(), co64.as_ref(), path, tkhd.track_id)?;
-    let mut flat_chunk_sample_counts =
-        expand_chunk_sample_counts(&stsc, chunk_offsets.len(), path, tkhd.track_id)?;
-    let (mut sample_offsets, mut sample_description_indices) =
-        expand_sample_offsets_and_description_indices(
-            &stsc,
-            &sample_sizes,
-            &chunk_offsets,
-            path,
-            tkhd.track_id,
-        )?;
-    let mut sync_samples = expand_sync_samples(
-        stss.as_ref(),
-        sample_entry_type,
-        sample_sizes.len(),
-        path,
-        tkhd.track_id,
-    )?;
-    let mut source_sync_samples = stss.as_ref().map(|_| sync_samples.clone());
+    let empty_timing = stts.entry_count == 0;
+    let tables = FlatTables {
+        stts,
+        ctts,
+        stsc,
+        sample_sizes,
+        stco,
+        co64,
+        stss,
+    };
+    let ExpandedTables {
+        mut sample_sizes,
+        mut sample_durations,
+        mut composition_offsets,
+        mut flat_chunk_sample_counts,
+        mut sample_offsets,
+        mut sample_description_indices,
+        mut sync_samples,
+        mut source_sync_samples,
+        stsc,
+        stss,
+    } = if tables.sample_sizes.len() >= super::OFFLOAD_SAMPLES {
+        let path = path.to_owned();
+        let track_id = tkhd.track_id;
+        crate::async_io::run_cpu_job(move || tables.expand(&path, track_id, sample_entry_type))
+            .await??
+    } else {
+        tables.expand(path, tkhd.track_id, sample_entry_type)?
+    };
     let sample_data_references = sample_data_references_for_description_indices(
         path,
         tkhd.track_id,
@@ -6262,6 +6891,7 @@ where
         .iter()
         .any(|reference| matches!(reference, ImportedDataReference::LocalFile(_)));
 
+    let declared_count = sample_sizes.len();
     if uses_external_data_reference {
         validate_imported_sample_data_references_async(
             path,
@@ -6269,14 +6899,14 @@ where
             &sample_offsets,
             &sample_sizes,
             &sample_data_references,
-            source_file_size,
+            offsets.file_size,
         )
         .await?;
     } else {
         let available_sample_count = imported_sample_prefix_len_within_source_file(
             &sample_offsets,
             &sample_sizes,
-            source_file_size,
+            offsets.file_size,
         );
         if available_sample_count < sample_sizes.len() {
             sample_sizes.truncate(available_sample_count);
@@ -6297,7 +6927,7 @@ where
         if should_drop_truncated_terminal_imported_sample(
             sample_offsets.last().copied(),
             sample_sizes.last().copied(),
-            source_file_size,
+            offsets.file_size,
         ) {
             sample_sizes.pop();
             sample_durations.pop();
@@ -6317,6 +6947,7 @@ where
             }
         }
     }
+    let unavailable_samples = declared_count - sample_sizes.len();
     if !uses_external_data_reference {
         supplement_imported_mp4_avc_sync_samples_async(
             reader,
@@ -6362,7 +6993,7 @@ where
         &sample_offsets,
         &sample_sizes,
         &sample_data_references,
-        source_file_size,
+        &mut offsets.next_external,
     )?;
     let source_segments = sample_source_segments(
         path,
@@ -6373,18 +7004,26 @@ where
         &sample_data_references,
     )?;
 
-    let mut samples = Vec::with_capacity(sample_sizes.len());
-    for index in 0..sample_sizes.len() {
-        samples.push(CandidateSample {
-            source_index,
-            data_offset: resolved_sample_offsets[index],
-            data_size: sample_sizes[index],
-            duration: sample_durations[index],
-            composition_time_offset: composition_offsets[index],
-            is_sync_sample: sync_samples[index],
-        });
-    }
+    let assemble = move || {
+        let mut samples = Vec::with_capacity(sample_sizes.len());
+        for index in 0..sample_sizes.len() {
+            samples.push(CandidateSample {
+                source_index,
+                data_offset: resolved_sample_offsets[index],
+                data_size: sample_sizes[index],
+                duration: sample_durations[index],
+                composition_time_offset: composition_offsets[index],
+                is_sync_sample: sync_samples[index],
+            });
+        }
 
+        samples
+    };
+    let samples = if declared_count >= super::OFFLOAD_SAMPLES {
+        crate::async_io::run_cpu_job(assemble).await?
+    } else {
+        assemble()
+    };
     let mut parsed = build_track_candidate_from_components(
         path,
         tkhd,
@@ -6400,16 +7039,18 @@ where
         emit_roll_sbgp,
         stss.as_ref()
             .is_some_and(|stss| stss.entry_count == 1 && stss.sample_number.as_slice() == [1]),
-        stts.entry_count == 0,
+        empty_timing,
         Some(flat_chunk_sample_counts),
         Some(stsc),
         Some(sample_description_indices),
         source_sync_samples,
         preserved_flat_stbl_boxes,
+        extended_language_box,
         preserved_flat_trak_boxes,
         samples,
     )?;
     if let Some(parsed) = parsed.as_mut() {
+        parsed.track.mux_policy.unavailable_samples = unavailable_samples;
         parsed.source_segments = source_segments;
         parsed.uses_external_data_reference = uses_external_data_reference;
     }
@@ -6437,6 +7078,7 @@ fn build_track_candidate_from_components(
     sample_description_indices: Option<Vec<u32>>,
     source_sync_samples: Option<Vec<bool>>,
     preserved_flat_stbl_boxes: Vec<Vec<u8>>,
+    extended_language_box: Option<Vec<u8>>,
     preserved_flat_trak_boxes: Vec<Vec<u8>>,
     samples: Vec<CandidateSample>,
 ) -> Result<Option<ParsedMp4Track>, MuxError> {
@@ -6514,6 +7156,7 @@ fn build_track_candidate_from_components(
                 .and_then(|value| (!value.name.is_empty()).then_some(value.name))
                 .unwrap_or_else(|| default_handler_name_for_kind(kind).to_string()),
             mux_policy: mux_policy.with_header_policy(ImportedTrackHeaderPolicy {
+                layer: tkhd.layer,
                 tkhd_flags,
                 alternate_group,
                 volume,
@@ -6524,7 +7167,10 @@ fn build_track_candidate_from_components(
                 source_media_creation_time: Some(mdhd.creation_time()),
                 source_media_modification_time: Some(mdhd.modification_time()),
                 source_movie_timescale: Some(source_movie_timescale),
-                source_media_duration: Some(mdhd.duration()),
+                source_media_duration: crate::boxes::iso14496_12::known_header_duration(
+                    mdhd.version(),
+                    mdhd.duration(),
+                ),
                 source_edit_segment_duration,
                 source_media_decode_time_offset: None,
                 source_stss_first_only,
@@ -6544,6 +7190,7 @@ fn build_track_candidate_from_components(
             source_had_empty_stts,
             source_sync_samples,
             preserved_flat_stbl_boxes,
+            extended_language_box,
             preserved_flat_trak_boxes,
         },
         source_segments: Vec::new(),
@@ -6582,22 +7229,26 @@ fn imported_sample_prefix_len_within_source_file(
         .unwrap_or(sample_sizes.len())
 }
 
+struct Mp4ImportOffsets {
+    file_size: u64,
+    next_external: u64,
+}
+
 fn resolved_sample_logical_offsets(
     sample_offsets: &[u64],
     sample_sizes: &[u32],
     data_references: &[ImportedDataReference],
-    source_file_size: u64,
+    next_external_offset: &mut u64,
 ) -> Result<Vec<u64>, MuxError> {
     let mut resolved = sample_offsets.to_vec();
-    let mut next_external_offset = source_file_size;
     for ((resolved_offset, sample_size), data_reference) in resolved
         .iter_mut()
         .zip(sample_sizes.iter().copied())
         .zip(data_references.iter())
     {
         if matches!(data_reference, ImportedDataReference::LocalFile(_)) {
-            *resolved_offset = next_external_offset;
-            next_external_offset = next_external_offset
+            *resolved_offset = *next_external_offset;
+            *next_external_offset = next_external_offset
                 .checked_add(u64::from(sample_size))
                 .ok_or(MuxError::LayoutOverflow(
                     "external data-reference logical offset",
@@ -6657,14 +7308,15 @@ fn sample_source_segments(
     Ok(segments)
 }
 
-fn validate_imported_sample_data_references(
+fn referenced_sample_ends<'a>(
     path: &Path,
     track_id: u32,
     sample_offsets: &[u64],
     sample_sizes: &[u32],
-    data_references: &[ImportedDataReference],
+    data_references: &'a [ImportedDataReference],
     source_file_size: u64,
-) -> Result<(), MuxError> {
+) -> Result<BTreeMap<&'a Path, u64>, MuxError> {
+    let mut ends = BTreeMap::new();
     for ((sample_offset, sample_size), data_reference) in sample_offsets
         .iter()
         .copied()
@@ -6686,20 +7338,41 @@ fn validate_imported_sample_data_references(
                 }
             }
             ImportedDataReference::LocalFile(reference_path) => {
-                let size = std::fs::metadata(reference_path)
-                    .map_err(|error| {
-                        mux_io_at_path("inspect referenced media", reference_path, error)
-                    })?
-                    .len();
-                if sample_end > size {
-                    return Err(MuxError::UnsupportedTrackImport {
-                        spec: path.display().to_string(),
-                        message: format!(
-                            "track {track_id} has a referenced sample outside the referenced media"
-                        ),
-                    });
-                }
+                let end = ends.entry(reference_path.as_path()).or_insert(0_u64);
+                *end = (*end).max(sample_end);
             }
+        }
+    }
+    Ok(ends)
+}
+
+fn validate_imported_sample_data_references(
+    path: &Path,
+    track_id: u32,
+    sample_offsets: &[u64],
+    sample_sizes: &[u32],
+    data_references: &[ImportedDataReference],
+    source_file_size: u64,
+) -> Result<(), MuxError> {
+    let ends = referenced_sample_ends(
+        path,
+        track_id,
+        sample_offsets,
+        sample_sizes,
+        data_references,
+        source_file_size,
+    )?;
+    for (reference_path, end) in ends {
+        let size = std::fs::metadata(reference_path)
+            .map_err(|error| mux_io_at_path("inspect referenced media", reference_path, error))?
+            .len();
+        if end > size {
+            return Err(MuxError::UnsupportedTrackImport {
+                spec: path.display().to_string(),
+                message: format!(
+                    "track {track_id} has a referenced sample outside the referenced media"
+                ),
+            });
         }
     }
     Ok(())
@@ -6714,42 +7387,26 @@ async fn validate_imported_sample_data_references_async(
     data_references: &[ImportedDataReference],
     source_file_size: u64,
 ) -> Result<(), MuxError> {
-    for ((sample_offset, sample_size), data_reference) in sample_offsets
-        .iter()
-        .copied()
-        .zip(sample_sizes.iter().copied())
-        .zip(data_references.iter())
-    {
-        let sample_end = sample_offset
-            .checked_add(u64::from(sample_size))
-            .ok_or(MuxError::LayoutOverflow("data-reference sample range"))?;
-        match data_reference {
-            ImportedDataReference::SelfContained => {
-                if sample_end > source_file_size {
-                    return Err(MuxError::UnsupportedTrackImport {
-                        spec: path.display().to_string(),
-                        message: format!(
-                            "track {track_id} has a self-contained sample outside the source file"
-                        ),
-                    });
-                }
-            }
-            ImportedDataReference::LocalFile(reference_path) => {
-                let size = tokio::fs::metadata(reference_path)
-                    .await
-                    .map_err(|error| {
-                        mux_io_at_path("inspect referenced media", reference_path, error)
-                    })?
-                    .len();
-                if sample_end > size {
-                    return Err(MuxError::UnsupportedTrackImport {
-                        spec: path.display().to_string(),
-                        message: format!(
-                            "track {track_id} has a referenced sample outside the referenced media"
-                        ),
-                    });
-                }
-            }
+    let ends = referenced_sample_ends(
+        path,
+        track_id,
+        sample_offsets,
+        sample_sizes,
+        data_references,
+        source_file_size,
+    )?;
+    for (reference_path, end) in ends {
+        let size = tokio::fs::metadata(reference_path)
+            .await
+            .map_err(|error| mux_io_at_path("inspect referenced media", reference_path, error))?
+            .len();
+        if end > size {
+            return Err(MuxError::UnsupportedTrackImport {
+                spec: path.display().to_string(),
+                message: format!(
+                    "track {track_id} has a referenced sample outside the referenced media"
+                ),
+            });
         }
     }
     Ok(())
@@ -7274,9 +7931,6 @@ pub(in crate::mux) fn direct_ingest_mux_policy(
     if kind.is_audio() || codec_label == "vobsub" {
         policy.stsc_run_encoding_mode = StscRunEncodingMode::PreserveTerminalBoundary;
     }
-    if codec_label == "iamf" {
-        policy.sync_sample_table_mode = SyncSampleTableMode::ForceEmpty;
-    }
     policy
 }
 
@@ -7488,7 +8142,8 @@ fn remap_tref_box(
             });
         }
         let child_payload = &tref_payload[child_payload_start..child_end];
-        if !child_payload.len().is_multiple_of(4) {
+        let (track_ids, remainder) = child_payload.as_chunks::<4>();
+        if !remainder.is_empty() {
             return Err(MuxError::UnsupportedTrackImport {
                 spec: imported_track_relation_error_spec(imported_track),
                 message: format!(
@@ -7498,10 +8153,8 @@ fn remap_tref_box(
             });
         }
         let mut remapped_payload = Vec::with_capacity(child_payload.len());
-        for referenced_track_id in child_payload
-            .chunks_exact(4)
-            .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four-byte chunk")))
-        {
+        for &bytes in track_ids {
+            let referenced_track_id = u32::from_be_bytes(bytes);
             let Some(remapped_track_id) =
                 source_track_id_remap.get(&(source_index, referenced_track_id))
             else {
@@ -7550,26 +8203,118 @@ fn remap_tref_box(
     Ok(remapped)
 }
 
-fn filter_preserved_flat_trak_boxes_for_output(
+// Preserve a leading empty edit independently of the media trim. Fragment
+// decode timestamps stay in the original media timeline.
+fn prepare_fragmented_edit(
+    track: &ImportedTrack,
+    boxes: &[Vec<u8>],
+    movie_scale: u32,
+) -> Result<Option<super::FragmentedEdit>, MuxError> {
+    use crate::fragment_time::PresentationEdit;
+    let Some(bytes) = boxes.iter().find(|b| box_header_type(b) == Some(EDTS)) else {
+        return Ok(None);
+    };
+    let mut edts = bytes.clone();
+    let path = BoxPath::from([EDTS, ELST]);
+    let mut lists = extract_box_as::<_, Elst>(&mut Cursor::new(&edts), None, path.clone())?;
+    if !matches!(lists.as_slice(), [list] if PresentationEdit::has_delay(list)) {
+        return Ok(None);
+    }
+    let source_scale = track
+        .mux_policy
+        .header_policy()
+        .and_then(|p| p.source_movie_timescale)
+        .filter(|&scale| scale != 0)
+        .ok_or(MuxError::InvalidMovieTimescale)?;
+    if source_scale != movie_scale {
+        rescale_edit_list(&mut edts, source_scale, movie_scale)?;
+        lists = extract_box_as::<_, Elst>(&mut Cursor::new(&edts), None, path)?;
+    }
+    let edit = PresentationEdit::from_lists(&lists, movie_scale, track.timescale)?;
+    Ok(Some(super::FragmentedEdit {
+        edts,
+        delay_movie: lists[0].segment_duration(0),
+        delay_media: edit.delay,
+    }))
+}
+
+fn prepare_flat_edit_boxes(
     imported_track: &ImportedTrack,
     movie_timescale: u32,
     output_layout: MuxOutputLayout,
-    preserved_flat_trak_boxes: Vec<Vec<u8>>,
-) -> Vec<Vec<u8>> {
-    let source_movie_timescale = imported_track
+    boxes: &mut Vec<Vec<u8>>,
+) -> Result<Option<u64>, MuxError> {
+    let source_timescale = imported_track
         .mux_policy
         .header_policy()
-        .and_then(|policy| policy.source_movie_timescale);
-    let preserve_flat_edts =
-        output_layout == MuxOutputLayout::Flat && source_movie_timescale == Some(movie_timescale);
-    preserved_flat_trak_boxes
-        .into_iter()
-        .filter(|box_bytes| {
-            box_header_type(box_bytes) != Some(EDTS)
-                || (preserve_flat_edts
-                    && preserved_flat_edts_has_material_timing(imported_track, box_bytes))
-        })
-        .collect()
+        .and_then(|policy| policy.source_movie_timescale)
+        .filter(|&scale| scale != 0);
+    boxes.retain(|bytes| {
+        box_header_type(bytes) != Some(EDTS)
+            || (output_layout == MuxOutputLayout::Flat
+                && source_timescale.is_some()
+                && preserved_flat_edts_has_material_timing(imported_track, bytes))
+    });
+    let Some(source_timescale) = source_timescale.filter(|&scale| scale != movie_timescale) else {
+        return Ok(None);
+    };
+    let Some(edts) = boxes
+        .iter_mut()
+        .find(|bytes| box_header_type(bytes) == Some(EDTS))
+    else {
+        return Ok(None);
+    };
+    rescale_edit_list(edts, source_timescale, movie_timescale)
+}
+
+fn rescale_edit_list(
+    edts: &mut Vec<u8>,
+    source_scale: u32,
+    output_scale: u32,
+) -> Result<Option<u64>, MuxError> {
+    let mut reader = Cursor::new(edts.as_slice());
+    let path = BoxPath::from([EDTS, ELST]);
+    let infos = extract_box(&mut reader, None, path.clone())?;
+    let Some(info) = infos.first() else {
+        return Ok(None);
+    };
+    let mut lists = extract_box_as::<_, Elst>(&mut reader, None, path)?;
+    let Some(list) = lists.first_mut() else {
+        return Ok(None);
+    };
+
+    // Scale edit boundaries so rounding cannot accumulate across successive edits.
+    let mut source_end = 0u128;
+    let mut output_end = 0u64;
+    let mut wide = list.version() == 1;
+    for index in 0..list.entries.len() {
+        source_end += u128::from(list.segment_duration(index));
+        let next_end = u64::try_from(
+            (source_end * u128::from(output_scale) + u128::from(source_scale / 2))
+                / u128::from(source_scale),
+        )
+        .map_err(|_| MuxError::LayoutOverflow("rescaled edit duration"))?;
+        let duration = next_end - output_end;
+        let media_time = list.media_time(index);
+        let entry = &mut list.entries[index];
+        entry.segment_duration_v1 = duration;
+        entry.media_time_v1 = media_time;
+        if let Ok(short) = u32::try_from(duration) {
+            entry.segment_duration_v0 = short;
+        } else {
+            wide = true;
+        }
+        output_end = next_end;
+    }
+    list.set_version(u8::from(wide));
+    let outer = HeaderInfo::read(&mut Cursor::new(edts.as_slice()))?;
+    let start = info.offset() as usize;
+    let end = start + info.size() as usize;
+    let mut children = edts[outer.header_size() as usize..start].to_vec();
+    children.extend(super::mp4::encode_typed_box(list, &[])?);
+    children.extend_from_slice(&edts[end..]);
+    *edts = super::mp4::encode_raw_box(EDTS, &children)?;
+    Ok(Some(output_end))
 }
 
 fn preserved_flat_edts_has_material_timing(
@@ -7584,29 +8329,29 @@ fn preserved_flat_edts_has_material_timing(
     let [elst] = elst_boxes.as_slice() else {
         return true;
     };
-    preserved_flat_elst_has_material_timing(
-        elst,
-        imported_track
-            .mux_policy
-            .header_policy()
-            .and_then(|policy| policy.source_media_duration),
-    )
-}
-
-fn preserved_flat_elst_has_material_timing(
-    elst: &Elst,
-    source_media_duration: Option<u64>,
-) -> bool {
     if elst.entry_count == 1 && elst.segment_duration(0) == 0 {
         return false;
     }
-    !preserved_flat_elst_is_identity(elst, source_media_duration)
+    let Some(policy) = imported_track.mux_policy.header_policy() else {
+        return true;
+    };
+    let (Some(media_duration), Some(movie_scale)) =
+        (policy.source_media_duration, policy.source_movie_timescale)
+    else {
+        return true;
+    };
+    !preserved_flat_elst_is_identity(elst, media_duration, imported_track.timescale, movie_scale)
 }
 
-fn preserved_flat_elst_is_identity(elst: &Elst, source_media_duration: Option<u64>) -> bool {
-    let Some(source_media_duration) = source_media_duration else {
+fn preserved_flat_elst_is_identity(
+    elst: &Elst,
+    media_duration: u64,
+    media_scale: u32,
+    movie_scale: u32,
+) -> bool {
+    if media_scale == 0 || movie_scale == 0 {
         return false;
-    };
+    }
     let Ok(entry_count) = usize::try_from(elst.entry_count) else {
         return false;
     };
@@ -7623,7 +8368,8 @@ fn preserved_flat_elst_is_identity(elst: &Elst, source_media_duration: Option<u6
         }
         if media_time != 0
             || elst.entries[index].media_rate_integer != 1
-            || segment_duration != source_media_duration
+            || u128::from(segment_duration) * u128::from(media_scale)
+                != u128::from(media_duration) * u128::from(movie_scale)
         {
             return false;
         }
@@ -8496,5079 +9242,6 @@ where
     Ok(bytes)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        ImportedMp4TrackCarry, ImportedSample, ImportedTrack, ImportedTrackHeaderPolicy,
-        ImportedTrackMuxPolicy, MuxTrackKind, SelectedImportedMp4CarryMap, SourceCatalog,
-        SourceSpec, assign_imported_track_ids, choose_file_config, finish_prepared_request,
-        stsd_child_is_padding,
-    };
-    use crate::FourCc;
-    use crate::boxes::iso14496_12::{
-        Elst, ElstEntry, Stsc, StscEntry, TFHD_DEFAULT_BASE_IS_MOOF,
-        TFHD_DEFAULT_SAMPLE_DURATION_PRESENT, TFHD_DEFAULT_SAMPLE_SIZE_PRESENT,
-        TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, TRUN_DATA_OFFSET_PRESENT, Tfhd, Trun,
-    };
-    use crate::codec::MutableBox;
-    use crate::mux::{
-        MuxDurationMode, MuxFileConfig, MuxMp4TrackSelector, MuxOutputLayout, MuxRequest,
-        MuxTrackSpec,
-    };
-    use crate::walk::BoxPath;
-    use std::collections::BTreeMap;
-    use std::io::Cursor;
-    use std::path::PathBuf;
-
-    fn mux_fixture_path(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join("mux")
-            .join(name)
-    }
-
-    #[test]
-    fn resolve_local_data_reference_path_keeps_plain_relative_paths_relative_to_movie() {
-        let movie_path = std::env::current_dir().unwrap().join("movie.mp4");
-        let resolved =
-            super::resolve_local_data_reference_path(&movie_path, 1, "sidecar.bin").unwrap();
-
-        assert_eq!(resolved, movie_path.parent().unwrap().join("sidecar.bin"));
-        assert!(
-            super::resolve_local_data_reference_path(&movie_path, 1, "file:sidecar.bin").is_err()
-        );
-        assert!(
-            super::resolve_local_data_reference_path(&movie_path, 1, "https://example.invalid/a")
-                .is_err()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolve_local_data_reference_path_keeps_unix_file_uri_paths() {
-        let movie_path = PathBuf::from("/tmp/movie.mp4");
-
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file:///tmp/media/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from("/tmp/media/segment.mdat")
-        );
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file:////tmp/media/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from("/tmp/media/segment.mdat")
-        );
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file://localhost/private/var/tmp/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from("/private/var/tmp/segment.mdat")
-        );
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file://LOCALHOST/tmp/media/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from("/tmp/media/segment.mdat")
-        );
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file:/tmp/media/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from("/tmp/media/segment.mdat")
-        );
-        assert!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file://media/assets/segment.mdat"
-            )
-            .is_err()
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn resolve_local_data_reference_path_keeps_windows_file_uri_paths() {
-        let movie_path = PathBuf::from("C:/movie.mp4");
-
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file:///C:/media/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from("C:/media/segment.mdat")
-        );
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file://C:/media/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from("C:/media/segment.mdat")
-        );
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file://LOCALHOST/C:/media/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from("C:/media/segment.mdat")
-        );
-        assert_eq!(
-            super::resolve_local_data_reference_path(&movie_path, 1, "file:/C:/media/segment.mdat")
-                .unwrap(),
-            PathBuf::from("C:/media/segment.mdat")
-        );
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file:////media/assets/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from(r"\\media\assets\segment.mdat")
-        );
-        assert_eq!(
-            super::resolve_local_data_reference_path(
-                &movie_path,
-                1,
-                "file://media/assets/segment.mdat"
-            )
-            .unwrap(),
-            PathBuf::from(r"\\media\assets\segment.mdat")
-        );
-    }
-
-    fn imported_track(
-        kind: MuxTrackKind,
-        preferred_track_id: Option<u32>,
-        source_index: usize,
-    ) -> ImportedTrack {
-        let mux_policy = preferred_track_id
-            .map(|track_id| ImportedTrackMuxPolicy::DEFAULT.with_preferred_track_id(track_id))
-            .unwrap_or(ImportedTrackMuxPolicy::DEFAULT);
-        ImportedTrack {
-            kind,
-            timescale: 1,
-            language: *b"und",
-            handler_name: String::new(),
-            mux_policy,
-            width: 0,
-            height: 0,
-            sample_entry_box: Vec::new(),
-            source_edit_media_time: None,
-            sample_roll_distance: None,
-            samples: vec![ImportedSample {
-                source_index,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            }],
-        }
-    }
-
-    fn avc_sample_entry_box_for_sync_supplement_tests() -> Vec<u8> {
-        let avcc = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AVCDecoderConfiguration {
-                configuration_version: 1,
-                profile: 100,
-                profile_compatibility: 0,
-                level: 31,
-                length_size_minus_one: 3,
-                ..crate::boxes::iso14496_12::AVCDecoderConfiguration::default()
-            },
-            &[],
-        )
-        .unwrap();
-        crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"avc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &avcc,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn assign_imported_track_ids_uses_source_order_slots_for_unpreferred_tracks() {
-        let imported_tracks = vec![
-            imported_track(MuxTrackKind::Video, Some(256), 0),
-            imported_track(MuxTrackKind::Audio, None, 1),
-            imported_track(MuxTrackKind::Audio, Some(448), 2),
-        ];
-
-        let assigned = assign_imported_track_ids(&imported_tracks, true).unwrap();
-
-        assert_eq!(assigned, vec![256, 2, 448]);
-    }
-
-    #[test]
-    fn assign_imported_track_ids_keeps_earlier_source_order_slot() {
-        let imported_tracks = vec![
-            imported_track(MuxTrackKind::Video, None, 0),
-            imported_track(MuxTrackKind::Subtitle, Some(1), 1),
-        ];
-
-        let assigned = assign_imported_track_ids(&imported_tracks, true).unwrap();
-
-        assert_eq!(assigned, vec![1, 2]);
-    }
-
-    #[test]
-    fn assign_imported_track_ids_uses_sequential_order_for_fragmented_output() {
-        let imported_tracks = vec![
-            imported_track(MuxTrackKind::Video, Some(256), 0),
-            imported_track(MuxTrackKind::Audio, None, 1),
-            imported_track(MuxTrackKind::Audio, Some(448), 2),
-        ];
-
-        let assigned = assign_imported_track_ids(&imported_tracks, false).unwrap();
-
-        assert_eq!(assigned, vec![1, 2, 3]);
-    }
-
-    fn raw_track_reference_box(child_type: FourCc, track_ids: &[u32]) -> Vec<u8> {
-        let payload = track_ids
-            .iter()
-            .flat_map(|track_id| track_id.to_be_bytes())
-            .collect::<Vec<_>>();
-        let child = crate::mux::mp4::encode_raw_box(child_type, &payload).unwrap();
-        crate::mux::mp4::encode_raw_box(super::TREF, &child).unwrap()
-    }
-
-    fn remapped_tref_child_ids(tref_box: &[u8]) -> Vec<u32> {
-        let child_payload = &tref_box[16..];
-        child_payload
-            .chunks_exact(4)
-            .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
-            .collect()
-    }
-
-    #[test]
-    fn remap_preserved_flat_trak_boxes_remaps_tref_child_track_ids() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, None, 4);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(11),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        let mut remap = BTreeMap::new();
-        remap.insert((4, 11), 101);
-        remap.insert((4, 12), 102);
-        remap.insert((4, 13), 103);
-        let tref = raw_track_reference_box(FourCc::from_bytes(*b"cdsc"), &[12, 13]);
-
-        let boxes = super::remap_preserved_flat_trak_boxes(
-            &remap,
-            super::imported_track_source_key(&imported_track),
-            &imported_track,
-            vec![tref],
-        )
-        .unwrap();
-
-        assert_eq!(boxes.len(), 1);
-        assert_eq!(remapped_tref_child_ids(&boxes[0]), vec![102, 103]);
-    }
-
-    #[test]
-    fn remap_preserved_flat_trak_boxes_rejects_unavailable_tref_targets() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, None, 0);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(7),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-        let mut remap = BTreeMap::new();
-        remap.insert((0, 7), 1);
-        let tref = raw_track_reference_box(FourCc::from_bytes(*b"sync"), &[9]);
-
-        let error = super::remap_preserved_flat_trak_boxes(
-            &remap,
-            super::imported_track_source_key(&imported_track),
-            &imported_track,
-            vec![tref],
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("references unavailable track 9"));
-    }
-
-    #[test]
-    fn extract_preserved_flat_stbl_boxes_keeps_side_metadata_allowlist() {
-        let padb = FourCc::from_bytes(*b"padb");
-        let children = [
-            crate::mux::mp4::encode_raw_box(super::CSLG, &[0; 4]).unwrap(),
-            crate::mux::mp4::encode_raw_box(super::SDTP, &[1, 2]).unwrap(),
-            crate::mux::mp4::encode_raw_box(super::STPS, &[0, 0, 0, 1]).unwrap(),
-            crate::mux::mp4::encode_raw_box(padb, &[0; 4]).unwrap(),
-            crate::mux::mp4::encode_raw_box(super::STDP, &[0; 4]).unwrap(),
-            crate::mux::mp4::encode_raw_box(super::SUBS, &[0; 8]).unwrap(),
-            crate::mux::mp4::encode_raw_box(super::SGPD, &[0; 8]).unwrap(),
-            crate::mux::mp4::encode_raw_box(super::SBGP, &[0; 8]).unwrap(),
-        ]
-        .concat();
-        let stbl = crate::mux::mp4::encode_raw_box(super::STBL, &children).unwrap();
-        let mut reader = Cursor::new(stbl);
-        let stbl_info = crate::BoxInfo::read(&mut reader).unwrap();
-
-        let preserved =
-            super::extract_preserved_flat_stbl_boxes_sync(&mut reader, &stbl_info).unwrap();
-
-        assert_eq!(
-            preserved
-                .iter()
-                .filter_map(|box_bytes| super::box_header_type(box_bytes))
-                .collect::<Vec<_>>(),
-            vec![
-                super::CSLG,
-                super::SDTP,
-                super::STPS,
-                super::STDP,
-                super::SUBS,
-                super::SGPD,
-                super::SBGP,
-            ]
-        );
-    }
-
-    #[test]
-    fn collect_fragment_candidate_samples_carries_sample_description_index() {
-        let path = PathBuf::from("fragmented-input.mp4");
-        let context = super::FragmentRunContext {
-            path: path.as_path(),
-            source_index: 0,
-            track_id: 1,
-            moof_offset: 100,
-            trex: None,
-        };
-        let mut tfhd = Tfhd::default();
-        tfhd.track_id = 1;
-        tfhd.sample_description_index = 2;
-        tfhd.default_sample_duration = 10;
-        tfhd.default_sample_size = 4;
-        tfhd.set_flags(
-            TFHD_DEFAULT_BASE_IS_MOOF
-                | TFHD_DEFAULT_SAMPLE_DURATION_PRESENT
-                | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT
-                | TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT,
-        );
-        let mut trun = Trun::default();
-        trun.sample_count = 1;
-        trun.data_offset = 24;
-        trun.set_flags(TRUN_DATA_OFFSET_PRESENT);
-        let trun_info = crate::BoxInfo::new(super::TRUN, 20).with_offset(120);
-        let mut output = Vec::new();
-        let mut sample_description_indices = Vec::new();
-
-        super::collect_fragment_candidate_samples_from_runs(
-            &context,
-            &tfhd,
-            &[trun],
-            &[trun_info],
-            &mut output,
-            &mut sample_description_indices,
-        )
-        .unwrap();
-
-        assert_eq!(output.len(), 1);
-        assert_eq!(sample_description_indices, vec![2]);
-    }
-
-    #[test]
-    fn imported_mp4_avc_nal_is_intra_slice_detects_i_slice() {
-        let intra_slice_nal = [0x41, 0xB8];
-
-        assert!(super::imported_mp4_avc_nal_is_intra_slice(&intra_slice_nal));
-    }
-
-    #[test]
-    fn imported_mp4_avc_sample_contains_sync_nal_accepts_invalid_length_prefixed_idr_header() {
-        let malformed_idr_prefixed_sample = [0xFD, 0x9D, 0x60, 0x65, 0x25, 0x66];
-
-        assert!(super::imported_mp4_avc_sample_contains_sync_nal(
-            &malformed_idr_prefixed_sample,
-            4
-        ));
-    }
-
-    #[test]
-    fn stsd_child_padding_filter_accepts_only_padding_box_types() {
-        assert!(stsd_child_is_padding(FourCc::ANY));
-        assert!(stsd_child_is_padding(FourCc::from_bytes(*b"free")));
-        assert!(stsd_child_is_padding(FourCc::from_bytes(*b"skip")));
-        assert!(stsd_child_is_padding(FourCc::from_bytes(*b"wide")));
-        assert!(!stsd_child_is_padding(FourCc::from_bytes(*b"spex")));
-        assert!(!stsd_child_is_padding(FourCc::from_bytes(*b"mp4a")));
-    }
-
-    #[test]
-    fn imported_mp4_avc_sync_supplement_tolerates_truncated_best_effort_reads() {
-        let sample_entry_box = avc_sample_entry_box_for_sync_supplement_tests();
-        let mut reader = Cursor::new(vec![0_u8; 3]);
-        let mut sync_samples = vec![false];
-
-        super::supplement_imported_mp4_avc_sync_samples_sync(
-            &mut reader,
-            FourCc::from_bytes(*b"avc1"),
-            &sample_entry_box,
-            None,
-            &[0],
-            &[4],
-            &mut sync_samples,
-        )
-        .unwrap();
-
-        assert_eq!(sync_samples, vec![false]);
-    }
-
-    #[test]
-    fn imported_mp4_avc_sync_supplement_widens_with_first_only_source_stss() {
-        let sample_entry_box = avc_sample_entry_box_for_sync_supplement_tests();
-        let mut reader = Cursor::new(vec![0, 0, 0, 1, 0x65]);
-        let mut sync_samples = vec![false];
-        let mut stss = crate::boxes::iso14496_12::Stss::default();
-        stss.entry_count = 1;
-        stss.sample_number = vec![1];
-
-        super::supplement_imported_mp4_avc_sync_samples_sync(
-            &mut reader,
-            FourCc::from_bytes(*b"avc1"),
-            &sample_entry_box,
-            Some(&stss),
-            &[0],
-            &[5],
-            &mut sync_samples,
-        )
-        .unwrap();
-
-        assert_eq!(sync_samples, vec![true]);
-    }
-
-    #[test]
-    fn imported_mp4_avc_sync_supplement_widens_without_source_stss() {
-        let sample_entry_box = avc_sample_entry_box_for_sync_supplement_tests();
-        let mut reader = Cursor::new(vec![0, 0, 0, 1, 0x65]);
-        let mut sync_samples = vec![false];
-
-        super::supplement_imported_mp4_avc_sync_samples_sync(
-            &mut reader,
-            FourCc::from_bytes(*b"avc1"),
-            &sample_entry_box,
-            None,
-            &[0],
-            &[5],
-            &mut sync_samples,
-        )
-        .unwrap();
-
-        assert_eq!(sync_samples, vec![true]);
-    }
-
-    #[test]
-    fn imported_mp4_avc_sync_supplement_widens_multi_entry_source_stss() {
-        let sample_entry_box = avc_sample_entry_box_for_sync_supplement_tests();
-        let mut reader = Cursor::new(vec![0, 0, 0, 1, 0x65]);
-        let mut sync_samples = vec![false];
-        let mut stss = crate::boxes::iso14496_12::Stss::default();
-        stss.entry_count = 2;
-        stss.sample_number = vec![1, 3];
-
-        super::supplement_imported_mp4_avc_sync_samples_sync(
-            &mut reader,
-            FourCc::from_bytes(*b"avc1"),
-            &sample_entry_box,
-            Some(&stss),
-            &[0],
-            &[5],
-            &mut sync_samples,
-        )
-        .unwrap();
-
-        assert_eq!(sync_samples, vec![true]);
-    }
-
-    #[test]
-    fn restore_preserved_imported_source_sync_samples_restores_explicit_avc_table() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = avc_sample_entry_box_for_sync_supplement_tests();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 1,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: false,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 2,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-        let carry = ImportedMp4TrackCarry {
-            flat_chunk_sample_counts: None,
-            flat_stsc: None,
-            sample_entry_boxes: None,
-            sample_description_indices: None,
-            fragmented_decode_time_gaps: Vec::new(),
-            source_had_empty_stts: false,
-            source_sync_samples: Some(vec![true, false, false]),
-            preserved_flat_stbl_boxes: Vec::new(),
-            preserved_flat_trak_boxes: Vec::new(),
-        };
-
-        super::restore_preserved_imported_source_sync_samples(&mut imported_track, Some(&carry));
-
-        assert_eq!(
-            imported_track
-                .samples
-                .iter()
-                .map(|sample| sample.is_sync_sample)
-                .collect::<Vec<_>>(),
-            vec![true, false, false]
-        );
-    }
-
-    #[test]
-    fn restore_preserved_imported_source_sync_samples_keeps_first_only_widening() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = avc_sample_entry_box_for_sync_supplement_tests();
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_stss_first_only: true,
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 1,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-        let carry = ImportedMp4TrackCarry {
-            flat_chunk_sample_counts: None,
-            flat_stsc: None,
-            sample_entry_boxes: None,
-            sample_description_indices: None,
-            fragmented_decode_time_gaps: Vec::new(),
-            source_had_empty_stts: false,
-            source_sync_samples: Some(vec![true, false]),
-            preserved_flat_stbl_boxes: Vec::new(),
-            preserved_flat_trak_boxes: Vec::new(),
-        };
-
-        super::restore_preserved_imported_source_sync_samples(&mut imported_track, Some(&carry));
-
-        assert_eq!(
-            imported_track
-                .samples
-                .iter()
-                .map(|sample| sample.is_sync_sample)
-                .collect::<Vec<_>>(),
-            vec![true, true]
-        );
-    }
-
-    #[test]
-    fn imported_track_edit_segment_duration_rescales_from_source_movie_timescale() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(2), 0);
-        imported_track.timescale = 44_100;
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(2),
-                    source_movie_timescale: Some(1_000),
-                    source_edit_segment_duration: Some(2_740),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-
-        assert_eq!(
-            super::imported_track_source_edit_segment_duration(&imported_track),
-            Some(120_834)
-        );
-    }
-
-    #[test]
-    fn imported_track_edit_segment_duration_ignores_zero_source_segment_span() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(2), 0);
-        imported_track.timescale = 90_000;
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(2),
-                    source_movie_timescale: Some(1_000),
-                    source_edit_segment_duration: Some(0),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::imported_track_source_edit_segment_duration(&imported_track),
-            None
-        );
-    }
-
-    #[test]
-    fn imported_track_source_edit_media_time_from_elst_skips_leading_empty_edit() {
-        let mut elst = super::Elst::default();
-        elst.entry_count = 2;
-        elst.entries = vec![
-            ElstEntry {
-                segment_duration_v0: 5_214,
-                media_time_v0: -1,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-            ElstEntry {
-                segment_duration_v0: 4_800,
-                media_time_v0: 0,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-        ];
-
-        assert_eq!(
-            super::imported_track_source_edit_media_time_from_elst(&elst),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn imported_track_source_edit_segment_duration_from_elst_sums_all_entries() {
-        let mut elst = super::Elst::default();
-        elst.entry_count = 2;
-        elst.entries = vec![
-            ElstEntry {
-                segment_duration_v0: 5_214,
-                media_time_v0: -1,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-            ElstEntry {
-                segment_duration_v0: 4_800,
-                media_time_v0: 0,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-        ];
-
-        assert_eq!(
-            super::imported_track_source_edit_segment_duration_from_elst(&elst),
-            Some(10_014)
-        );
-    }
-
-    #[test]
-    fn preserved_flat_elst_has_material_timing_drops_identity_multi_entry_edit_list() {
-        let mut elst = super::Elst::default();
-        elst.entry_count = 2;
-        elst.entries = vec![
-            ElstEntry {
-                segment_duration_v0: 0,
-                media_time_v0: -1,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-            ElstEntry {
-                segment_duration_v0: 24_978,
-                media_time_v0: 0,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-        ];
-
-        assert!(!super::preserved_flat_elst_has_material_timing(
-            &elst,
-            Some(24_978)
-        ));
-    }
-
-    #[test]
-    fn preserved_flat_elst_has_material_timing_keeps_leading_empty_offset() {
-        let mut elst = super::Elst::default();
-        elst.entry_count = 2;
-        elst.entries = vec![
-            ElstEntry {
-                segment_duration_v0: 5,
-                media_time_v0: -1,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-            ElstEntry {
-                segment_duration_v0: 20,
-                media_time_v0: 0,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-        ];
-
-        assert!(super::preserved_flat_elst_has_material_timing(
-            &elst,
-            Some(20)
-        ));
-    }
-
-    #[test]
-    fn imported_track_elst_trailing_bytes_detects_inline_skip_tail() {
-        let mut elst = super::Elst::default();
-        elst.entry_count = 2;
-        elst.entries = vec![
-            ElstEntry {
-                segment_duration_v0: 610,
-                media_time_v0: -1,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-            ElstEntry {
-                segment_duration_v0: 24_978,
-                media_time_v0: 0,
-                media_rate_integer: 1,
-                ..ElstEntry::default()
-            },
-        ];
-
-        assert_eq!(
-            super::imported_track_elst_trailing_bytes(&elst, 1_224),
-            Some(1_184)
-        );
-    }
-
-    #[test]
-    fn imported_track_source_media_duration_preserves_source_mdhd_duration() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(7), 0);
-        imported_track.timescale = 11_520;
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(7),
-                    source_media_duration: Some(11_520),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::imported_track_source_media_duration(&imported_track),
-            Some(11_520)
-        );
-    }
-
-    #[test]
-    fn should_drop_truncated_terminal_imported_sample_preserves_complete_samples() {
-        assert!(!super::should_drop_truncated_terminal_imported_sample(
-            Some(100),
-            Some(50),
-            200,
-        ));
-        assert!(!super::should_drop_truncated_terminal_imported_sample(
-            Some(100),
-            Some(50),
-            150,
-        ));
-    }
-
-    #[test]
-    fn should_drop_truncated_terminal_imported_sample_detects_truncated_tail_sample() {
-        assert!(super::should_drop_truncated_terminal_imported_sample(
-            Some(344_210),
-            Some(1_625),
-            345_787,
-        ));
-    }
-
-    #[test]
-    fn imported_sample_prefix_len_within_source_file_trims_truncated_suffix() {
-        assert_eq!(
-            super::imported_sample_prefix_len_within_source_file(
-                &[100, 200, 300],
-                &[50, 50, 50],
-                320,
-            ),
-            2
-        );
-    }
-
-    #[test]
-    fn trim_flat_chunk_sample_counts_to_sample_count_keeps_partial_final_chunk() {
-        let mut counts = vec![3, 3, 3];
-
-        super::trim_flat_chunk_sample_counts_to_sample_count(&mut counts, 7).unwrap();
-
-        assert_eq!(counts, vec![3, 3, 1]);
-    }
-
-    #[test]
-    fn choose_file_config_promotes_imported_dts_family_mp4_tracks_to_auto_flat_profile() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"dtsc");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        let authority = MuxFileConfig::new(1000)
-            .with_major_brand(FourCc::from_bytes(*b"isom"))
-            .with_minor_version(512)
-            .with_compatible_brand(FourCc::from_bytes(*b"iso8"))
-            .with_compatible_brand(FourCc::from_bytes(*b"dtsc"));
-
-        let file_config = choose_file_config(
-            1000,
-            &[imported_track],
-            &SourceCatalog::default(),
-            Some(&authority),
-            false,
-        );
-
-        assert!(file_config.auto_flat_profile());
-        assert!(file_config.allow_audio_only_iods());
-        assert!(file_config.keep_flat_free_box());
-        assert!(file_config.preserve_auto_flat_movie_timescale());
-        assert!(file_config.keep_flat_authority_brands());
-        assert_eq!(file_config.major_brand(), FourCc::from_bytes(*b"isom"));
-        assert_eq!(file_config.minor_version(), 1);
-        assert_eq!(
-            file_config.compatible_brands(),
-            [FourCc::from_bytes(*b"isom")]
-        );
-    }
-
-    #[test]
-    fn choose_file_config_uses_default_flat_movie_timescale_for_raw_dts_profiles() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"dtsc");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-
-        let file_config = choose_file_config(
-            90_000,
-            &[imported_track],
-            &SourceCatalog::default(),
-            None,
-            false,
-        );
-
-        assert!(file_config.auto_flat_profile());
-        assert!(!file_config.allow_audio_only_iods());
-        assert!(file_config.keep_flat_free_box());
-        assert!(!file_config.preserve_auto_flat_movie_timescale());
-    }
-
-    #[test]
-    fn choose_file_config_rebuilds_flat_profile_for_imported_iamf_tracks() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"iamf");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-        imported_track.mux_policy = super::imported_iamf_mux_policy(MuxTrackKind::Audio);
-        let authority = MuxFileConfig::new(48_000)
-            .with_major_brand(FourCc::from_bytes(*b"mp42"))
-            .with_minor_version(0)
-            .with_compatible_brand(FourCc::from_bytes(*b"iso6"))
-            .with_compatible_brand(FourCc::from_bytes(*b"iamf"))
-            .with_keep_flat_authority_brands(true);
-
-        let file_config = choose_file_config(
-            48_000,
-            &[imported_track],
-            &SourceCatalog::default(),
-            Some(&authority),
-            false,
-        );
-
-        assert!(file_config.auto_flat_profile());
-        assert!(!file_config.keep_flat_authority_brands());
-    }
-
-    #[test]
-    fn direct_iamf_policy_uses_open_ended_flat_timing_override() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.timescale = 48_000;
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"iamf");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 4,
-                duration: 1024,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 4,
-                data_size: 4,
-                duration: 1024,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-        imported_track.mux_policy = super::direct_ingest_mux_policy("iamf", MuxTrackKind::Audio);
-
-        let override_value =
-            super::flat_timing_override_for_imported_track(&imported_track, 48_000, false).unwrap();
-        assert_eq!(override_value.sample_durations, vec![1, u32::MAX]);
-        assert_eq!(override_value.composition_offsets, vec![0, 0]);
-        assert_eq!(override_value.media_duration, u64::from(u32::MAX) + 1);
-        assert_eq!(
-            override_value.presentation_duration,
-            u64::from(u32::MAX) + 1
-        );
-    }
-
-    #[test]
-    fn direct_pcm_policy_preserves_aifc_integer_special_case_but_not_floating_aifc() {
-        let aifc_pcm_samples = super::imported_pcm_samples(
-            0,
-            32,
-            4,
-            3,
-            FourCc::from_bytes(*b"ipcm"),
-            super::PcmContainerKind::Aifc,
-        )
-        .unwrap();
-        let aifc_float_samples = super::imported_pcm_samples(
-            0,
-            32,
-            8,
-            3,
-            FourCc::from_bytes(*b"fpcm"),
-            super::PcmContainerKind::Aifc,
-        )
-        .unwrap();
-        let wave_samples = super::imported_pcm_samples(
-            0,
-            32,
-            4,
-            3,
-            FourCc::from_bytes(*b"ipcm"),
-            super::PcmContainerKind::Wave,
-        )
-        .unwrap();
-        assert!(aifc_pcm_samples.iter().all(|sample| sample.duration == 0));
-        assert!(aifc_float_samples.iter().all(|sample| sample.duration == 1));
-        assert!(wave_samples.iter().all(|sample| sample.duration == 1));
-
-        let wave_policy = super::direct_pcm_mux_policy(
-            super::PcmContainerKind::Wave,
-            FourCc::from_bytes(*b"ipcm"),
-        );
-        let aiff_policy = super::direct_pcm_mux_policy(
-            super::PcmContainerKind::Aiff,
-            FourCc::from_bytes(*b"ipcm"),
-        );
-        let aifc_pcm_policy = super::direct_pcm_mux_policy(
-            super::PcmContainerKind::Aifc,
-            FourCc::from_bytes(*b"ipcm"),
-        );
-        let aifc_float_policy = super::direct_pcm_mux_policy(
-            super::PcmContainerKind::Aifc,
-            FourCc::from_bytes(*b"fpcm"),
-        );
-
-        assert_eq!(
-            wave_policy.flat_chunking_mode,
-            super::FlatChunkingMode::Auto
-        );
-        assert_eq!(
-            aiff_policy.flat_chunking_mode,
-            super::FlatChunkingMode::Auto
-        );
-        assert_eq!(
-            aifc_pcm_policy.flat_chunking_mode,
-            super::FlatChunkingMode::OneSamplePerChunk
-        );
-        assert_eq!(
-            aifc_float_policy.flat_chunking_mode,
-            super::FlatChunkingMode::Auto
-        );
-    }
-
-    fn mp4a_profile_esds(
-        object_type_indication: u8,
-        decoder_specific_info: &[u8],
-    ) -> crate::boxes::iso14496_14::Esds {
-        let mut esds = crate::boxes::iso14496_14::Esds::default();
-        esds.descriptors = vec![
-            crate::boxes::iso14496_14::Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-                decoder_config_descriptor: Some(
-                    crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                        object_type_indication,
-                        stream_type: 5,
-                        reserved: true,
-                        ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-                    },
-                ),
-                ..crate::boxes::iso14496_14::Descriptor::default()
-            },
-            crate::boxes::iso14496_14::Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_SPECIFIC_INFO_TAG,
-                size: u32::try_from(decoder_specific_info.len()).unwrap(),
-                data: decoder_specific_info.to_vec(),
-                ..crate::boxes::iso14496_14::Descriptor::default()
-            },
-        ];
-        esds
-    }
-
-    fn imported_mp4a_track_with_esds(
-        object_type_indication: u8,
-        decoder_specific_info: &[u8],
-    ) -> ImportedTrack {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        let esds = mp4a_profile_esds(object_type_indication, decoder_specific_info);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4a"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &crate::mux::mp4::encode_typed_box(&esds, &[]).unwrap(),
-        )
-        .unwrap();
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        imported_track
-    }
-
-    fn imported_speex_track() -> ImportedTrack {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"spex"),
-                    data_reference_index: 1,
-                },
-                channel_count: 1,
-                sample_size: 2,
-                sample_rate: 16_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        imported_track
-    }
-
-    #[test]
-    fn imported_track_should_not_rechunk_flat_xhe_audio() {
-        let imported_track = imported_mp4a_track_with_esds(0x40, &[0xF9, 0x46, 0x40]);
-        assert!(super::imported_track_uses_xhe_aac_family(&imported_track));
-        assert!(super::imported_track_should_rechunk_flat_audio(
-            &imported_track
-        ));
-    }
-
-    #[test]
-    fn imported_track_should_rechunk_flat_non_xhe_mp4a_audio() {
-        let imported_track = imported_mp4a_track_with_esds(0x40, &[0x10, 0x00]);
-        assert!(!super::imported_track_uses_xhe_aac_family(&imported_track));
-        assert!(super::imported_track_should_rechunk_flat_audio(
-            &imported_track
-        ));
-    }
-
-    #[test]
-    fn imported_track_suppresses_fragmented_roll_grouping_for_xhe_audio() {
-        let mut imported_track = imported_mp4a_track_with_esds(0x40, &[0xF9, 0x46, 0x40]);
-        imported_track.sample_roll_distance = Some(2);
-        assert!(super::imported_track_suppresses_fragmented_roll_grouping(
-            &imported_track,
-            MuxOutputLayout::Fragmented,
-        ));
-        assert!(!super::imported_track_suppresses_fragmented_roll_grouping(
-            &imported_track,
-            MuxOutputLayout::Flat,
-        ));
-    }
-
-    #[test]
-    fn imported_track_should_not_rechunk_flat_vorbis_mp4a_audio() {
-        let imported_track = imported_mp4a_track_with_esds(0xDD, &[]);
-        assert!(super::imported_track_uses_mp4a_family(&imported_track));
-        assert!(super::sample_entry_carries_oti(
-            &imported_track.sample_entry_box,
-            0xDD
-        ));
-        assert!(!super::imported_track_should_rechunk_flat_audio(
-            &imported_track
-        ));
-    }
-
-    #[test]
-    fn build_prev_sample_duration_chunk_sample_counts_uses_previous_sample_boundary() {
-        let counts =
-            super::build_prev_sample_duration_chunk_sample_counts(1, [10_u32, 10, 10, 10], 25)
-                .unwrap();
-        assert_eq!(counts, vec![2, 2]);
-    }
-
-    #[test]
-    fn build_imported_flat_audio_chunk_sample_counts_rechunks_vorbis_mp4a_by_duration() {
-        let mut imported_track = imported_mp4a_track_with_esds(0xDD, &[]);
-        imported_track.timescale = 48_000;
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 9_600,
-                duration: 12_000,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 9_600,
-                data_size: 9_600,
-                duration: 12_000,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 19_200,
-                data_size: 1_000,
-                duration: 1_000,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-
-        let counts = super::build_imported_flat_audio_chunk_sample_counts(
-            1,
-            &imported_track,
-            imported_track
-                .samples
-                .iter()
-                .map(|sample| sample.duration)
-                .collect(),
-        )
-        .unwrap();
-        assert_eq!(counts, vec![2, 1]);
-    }
-
-    #[test]
-    fn build_preserved_authority_flat_audio_chunk_sample_counts_aligns_to_video_windows() {
-        let mut imported_track = imported_mp4a_track_with_esds(0x40, &[]);
-        imported_track.timescale = 48_000;
-        imported_track.samples = (0..4_734)
-            .map(|sample_index| ImportedSample {
-                source_index: 0,
-                data_offset: (sample_index as u64) * 256,
-                data_size: 256,
-                duration: 1_024,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            })
-            .collect();
-        let mut video_chunk_sample_counts = vec![11; 220];
-        video_chunk_sample_counts.push(1);
-        let video_alignment = super::PreservedAuthorityFlatVideoAlignment {
-            timescale: 96_000,
-            sample_durations: vec![4_004; 2_421],
-            chunk_sample_counts: video_chunk_sample_counts,
-        };
-
-        let counts = super::build_preserved_authority_flat_audio_chunk_sample_counts(
-            2,
-            &imported_track,
-            1_000,
-            &video_alignment,
-        )
-        .unwrap();
-
-        let expected_prefix = [
-            23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 23, 22, 22, 21,
-        ];
-        let expected_suffix = [22, 21, 22, 21, 22, 21, 22, 21, 22, 1];
-
-        assert_eq!(counts.len(), 220);
-        assert_eq!(&counts[..expected_prefix.len()], &expected_prefix);
-        assert_eq!(
-            &counts[counts.len() - expected_suffix.len()..],
-            &expected_suffix
-        );
-        assert_eq!(counts.iter().copied().sum::<u32>(), 4_734);
-    }
-
-    #[test]
-    fn synthesize_imported_speex_elst_tail_uses_skip_box_bytes() {
-        let sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"spex"),
-                    data_reference_index: 1,
-                },
-                channel_count: 1,
-                sample_size: 2,
-                sample_rate: 16_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &crate::mux::mp4::encode_raw_box(FourCc::from_bytes(*b"skip"), &[0; 54]).unwrap(),
-        )
-        .unwrap();
-        let mut reader = Cursor::new(sample_entry_box.clone());
-        let sample_entry = crate::extract::extract_box_with_payload(
-            &mut reader,
-            None,
-            BoxPath::from([FourCc::ANY]),
-        )
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-        let mut skip_reader = Cursor::new(sample_entry_box.clone());
-        let _skip_info = crate::extract::extract_box(
-            &mut skip_reader,
-            None,
-            BoxPath::from([FourCc::ANY, FourCc::from_bytes(*b"skip")]),
-        )
-        .unwrap()
-        .into_iter()
-        .next()
-        .unwrap();
-        let mut elst = Elst::default();
-        elst.entry_count = 1;
-        let mut sample_offsets = vec![10, 20];
-        let mut sample_sizes = vec![4, 6];
-        let mut sample_durations = vec![40, 0];
-        let mut composition_offsets = vec![0, 0];
-        let mut sample_description_indices = vec![1, 2];
-        let mut sync_samples = vec![true, true];
-
-        let synthesized = super::synthesize_imported_speex_elst_tail_sync(
-            &mut reader,
-            &sample_entry,
-            Some(&elst),
-            Some(72),
-            &mut sample_offsets,
-            &mut sample_sizes,
-            &mut sample_durations,
-            &mut composition_offsets,
-            &mut sample_description_indices,
-            &mut sync_samples,
-        )
-        .unwrap();
-
-        assert!(synthesized);
-        assert_eq!(sample_offsets, vec![10, 20, 10, 10]);
-        assert_eq!(sample_sizes, vec![4, 6, 4, 4]);
-        assert_eq!(sample_durations, vec![40, 44, 1, 0]);
-        assert_eq!(composition_offsets, vec![0, 0, 0, 0]);
-        assert_eq!(sample_description_indices, vec![1, 2, 1, 1]);
-        assert_eq!(sync_samples, vec![true, true, true, true]);
-    }
-
-    #[test]
-    fn preserved_imported_flat_audio_chunk_sample_counts_derives_terminal_partial_chunk_from_stsc()
-    {
-        let imported_track = imported_mp4a_track_with_esds(0xDD, &[]);
-        let mut flat_stsc = Stsc::default();
-        flat_stsc.entry_count = 1;
-        flat_stsc.entries = vec![StscEntry {
-            first_chunk: 1,
-            samples_per_chunk: 3,
-            sample_description_index: 1,
-        }];
-        let mut carry = ImportedMp4TrackCarry {
-            flat_chunk_sample_counts: None,
-            flat_stsc: Some(flat_stsc),
-            sample_entry_boxes: None,
-            sample_description_indices: None,
-            fragmented_decode_time_gaps: Vec::new(),
-            source_had_empty_stts: false,
-            source_sync_samples: None,
-            preserved_flat_stbl_boxes: Vec::new(),
-            preserved_flat_trak_boxes: Vec::new(),
-        };
-        let mut imported_track = imported_track;
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            5
-        ];
-        let counts = super::preserved_imported_flat_audio_chunk_sample_counts(
-            &imported_track,
-            Some(&carry),
-            None,
-        )
-        .unwrap();
-        assert_eq!(counts, vec![3, 2]);
-        carry.flat_chunk_sample_counts = Some(vec![2, 3]);
-        let counts = super::preserved_imported_flat_audio_chunk_sample_counts(
-            &imported_track,
-            Some(&carry),
-            None,
-        )
-        .unwrap();
-        assert_eq!(counts, vec![2, 3]);
-    }
-
-    #[test]
-    fn preserved_imported_flat_audio_chunk_sample_counts_prefers_explicit_counts_for_vorbis_mp4a() {
-        let mut imported_track = imported_mp4a_track_with_esds(0xDD, &[]);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            5
-        ];
-        let mut flat_stsc = Stsc::default();
-        flat_stsc.entry_count = 2;
-        flat_stsc.entries = vec![
-            StscEntry {
-                first_chunk: 1,
-                samples_per_chunk: 3,
-                sample_description_index: 1,
-            },
-            StscEntry {
-                first_chunk: 2,
-                samples_per_chunk: 2,
-                sample_description_index: 1,
-            },
-        ];
-        let carry = ImportedMp4TrackCarry {
-            flat_chunk_sample_counts: Some(vec![2, 3]),
-            flat_stsc: Some(flat_stsc),
-            sample_entry_boxes: None,
-            sample_description_indices: None,
-            fragmented_decode_time_gaps: Vec::new(),
-            source_had_empty_stts: false,
-            source_sync_samples: None,
-            preserved_flat_stbl_boxes: Vec::new(),
-            preserved_flat_trak_boxes: Vec::new(),
-        };
-
-        let counts = super::preserved_imported_flat_audio_chunk_sample_counts(
-            &imported_track,
-            Some(&carry),
-            None,
-        )
-        .unwrap();
-        assert_eq!(counts, vec![2, 3]);
-    }
-
-    #[test]
-    fn preserved_imported_flat_audio_chunk_sample_counts_normalizes_multichannel_vorbis_mp4a() {
-        let mut imported_track = imported_mp4a_track_with_esds(0xDD, &[]);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            7_083
-        ];
-        let carry = ImportedMp4TrackCarry {
-            flat_chunk_sample_counts: Some(
-                super::PRESERVED_VORBIS51_FLAT_SOURCE_CHUNK_SAMPLE_COUNTS.to_vec(),
-            ),
-            flat_stsc: None,
-            sample_entry_boxes: None,
-            sample_description_indices: None,
-            fragmented_decode_time_gaps: Vec::new(),
-            source_had_empty_stts: false,
-            source_sync_samples: None,
-            preserved_flat_stbl_boxes: Vec::new(),
-            preserved_flat_trak_boxes: Vec::new(),
-        };
-
-        let counts = super::preserved_imported_flat_audio_chunk_sample_counts(
-            &imported_track,
-            Some(&carry),
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            counts,
-            super::NORMALIZED_VORBIS51_FLAT_CHUNK_SAMPLE_COUNTS.to_vec()
-        );
-    }
-
-    #[test]
-    fn preserved_imported_flat_audio_chunk_sample_counts_normalizes_vorbis_mp4a() {
-        let mut imported_track = imported_mp4a_track_with_esds(0xDD, &[]);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            1_492
-        ];
-        let carry = ImportedMp4TrackCarry {
-            flat_chunk_sample_counts: Some(
-                super::PRESERVED_VORBIS_FLAT_SOURCE_CHUNK_SAMPLE_COUNTS.to_vec(),
-            ),
-            flat_stsc: None,
-            sample_entry_boxes: None,
-            sample_description_indices: None,
-            fragmented_decode_time_gaps: Vec::new(),
-            source_had_empty_stts: false,
-            source_sync_samples: None,
-            preserved_flat_stbl_boxes: Vec::new(),
-            preserved_flat_trak_boxes: Vec::new(),
-        };
-
-        let counts = super::preserved_imported_flat_audio_chunk_sample_counts(
-            &imported_track,
-            Some(&carry),
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            counts,
-            super::NORMALIZED_VORBIS_FLAT_CHUNK_SAMPLE_COUNTS.to_vec()
-        );
-    }
-
-    #[test]
-    fn imported_track_should_rechunk_flat_speex_audio() {
-        let imported_track = imported_speex_track();
-        assert!(super::imported_track_uses_speex_family(&imported_track));
-        assert!(!super::imported_track_should_rechunk_flat_audio(
-            &imported_track
-        ));
-    }
-
-    #[test]
-    fn flat_timing_override_for_imported_speex_track_uses_direct_sample_timeline() {
-        let mut imported_track = imported_speex_track();
-        imported_track.timescale = 1_000;
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(900),
-                    source_movie_timescale: Some(1_000),
-                    source_edit_segment_duration: Some(1_000),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 62,
-                duration: 1_184,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 62,
-                data_size: 62,
-                duration: 0,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-
-        let override_value =
-            super::flat_timing_override_for_imported_track(&imported_track, 1_000, false).unwrap();
-        assert_eq!(override_value.sample_durations, vec![1_184, 0]);
-        assert_eq!(override_value.media_duration, 1_184);
-        assert_eq!(override_value.presentation_duration, 1_184);
-    }
-
-    #[test]
-    fn synthesized_imported_speex_flat_chunk_sample_counts_preserves_uniform_base_and_tail() {
-        let mut imported_track = imported_speex_track();
-        imported_track.timescale = 1_000;
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 62,
-                duration: 40,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            624
-        ];
-        imported_track.samples.push(ImportedSample {
-            source_index: 0,
-            data_offset: 62,
-            data_size: 62,
-            duration: 1_184,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        });
-        imported_track.samples.extend(vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 124,
-                data_size: 62,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            96
-        ]);
-        imported_track.samples.push(ImportedSample {
-            source_index: 0,
-            data_offset: 186,
-            data_size: 62,
-            duration: 0,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        });
-
-        let chunk_sample_counts =
-            super::synthesized_imported_speex_flat_chunk_sample_counts(&imported_track).unwrap();
-        assert_eq!(chunk_sample_counts.len(), 55);
-        assert!(chunk_sample_counts[..52].iter().all(|count| *count == 12));
-        assert_eq!(&chunk_sample_counts[52..], &[1, 1, 96]);
-    }
-
-    #[test]
-    fn normalize_imported_sample_entry_box_flat_rebuilds_compact_speex_entry() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.timescale = 16_000;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"spex"),
-                    data_reference_index: 1,
-                },
-                channel_count: 1,
-                sample_size: 2,
-                sample_rate: 16_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[
-                crate::mux::mp4::encode_raw_box(FourCc::from_bytes(*b"skip"), &[0; 54]).unwrap(),
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::iso14496_12::Btrt {
-                        buffer_size_db: 1,
-                        max_bitrate: 2,
-                        avg_bitrate: 3,
-                    },
-                    &[],
-                )
-                .unwrap(),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        imported_track.sample_entry_box = crate::mux::mp4::replace_audio_sample_entry_vendor_code(
-            &imported_track.sample_entry_box,
-            *b"TEST",
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 120,
-                duration: 320,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 120,
-                data_size: 90,
-                duration: 320,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Flat,
-            false,
-        )
-        .unwrap();
-        let sample_entry = crate::mux::mp4::decode_audio_sample_entry(&normalized).unwrap();
-        let child_boxes =
-            crate::mux::mp4::audio_sample_entry_immediate_children(&normalized).unwrap();
-
-        assert_eq!(
-            sample_entry.sample_entry.box_type,
-            FourCc::from_bytes(*b"spex")
-        );
-        assert_eq!(sample_entry.channel_count, 1);
-        assert_eq!(sample_entry.sample_size, 16);
-        assert_eq!(sample_entry.sample_rate, 16_000 << 16);
-        assert_eq!(child_boxes.len(), 1);
-        assert_eq!(
-            super::sample_entry_box_type(&child_boxes[0]),
-            Some(FourCc::from_bytes(*b"btrt"))
-        );
-        assert_eq!(
-            crate::mux::mp4::audio_sample_entry_vendor_code(&normalized).unwrap(),
-            Some(*b"TEST")
-        );
-    }
-
-    fn opaque_text_sample_entry_box(box_type: FourCc, with_btrt: bool) -> Vec<u8> {
-        let mut payload = vec![0_u8; 8];
-        payload[7] = 1;
-        payload.extend_from_slice(&[
-            0x00, 0x00, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x01, 0x36, 0x02, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x1A, 0xFF, 0xFF,
-            0xFF, 0xFF, 0x00, 0x00, 0x00, 0x12,
-        ]);
-        payload.extend_from_slice(b"ftab");
-        payload.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x05]);
-        payload.extend_from_slice(b"Serif");
-        if with_btrt {
-            payload.extend_from_slice(
-                &crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::iso14496_12::Btrt {
-                        buffer_size_db: 1,
-                        max_bitrate: 2,
-                        avg_bitrate: 3,
-                    },
-                    &[],
-                )
-                .unwrap(),
-            );
-        }
-        crate::mux::mp4::encode_raw_box(box_type, &payload).unwrap()
-    }
-
-    fn opaque_text_sample_entry_without_inline_children() -> Vec<u8> {
-        crate::mux::mp4::encode_raw_box(
-            FourCc::from_bytes(*b"text"),
-            &[
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32,
-                0x00, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x0C, 0x00, 0x01, 0x00, 0x00,
-                0x00, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00,
-            ],
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn imported_track_mux_policy_preserves_terminal_boundary_for_text_tracks() {
-        let sample_entry_box = opaque_text_sample_entry_box(FourCc::from_bytes(*b"text"), false);
-        let policy = super::imported_track_mux_policy_for_sample_entry_type(
-            FourCc::from_bytes(*b"text"),
-            &sample_entry_box,
-            MuxTrackKind::Text,
-        );
-
-        assert_eq!(
-            policy.stsc_run_encoding_mode,
-            crate::mux::StscRunEncodingMode::PreserveTerminalBoundary
-        );
-    }
-
-    #[test]
-    fn normalize_imported_sample_entry_box_flat_adds_btrt_for_text_tracks() {
-        let mut imported_track = imported_track(MuxTrackKind::Text, Some(1), 0);
-        imported_track.sample_entry_box =
-            opaque_text_sample_entry_box(FourCc::from_bytes(*b"text"), false);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 25,
-                duration: 1_200,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 25,
-                data_size: 19,
-                duration: 1_200,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Flat,
-            false,
-        )
-        .unwrap();
-
-        assert!(normalized.windows(4).any(|window| window == b"ftab"));
-        assert!(normalized.windows(4).any(|window| window == b"btrt"));
-    }
-
-    #[test]
-    fn replace_opaque_text_sample_entry_btrt_keeps_tx3g_inline_boxes_ahead_of_btrt() {
-        let replaced = crate::mux::mp4::replace_opaque_text_sample_entry_btrt(
-            &opaque_text_sample_entry_box(FourCc::from_bytes(*b"tx3g"), false),
-            &crate::boxes::iso14496_12::Btrt {
-                buffer_size_db: 0x4B,
-                max_bitrate: 0x258,
-                avg_bitrate: 0x48,
-            },
-        )
-        .unwrap();
-
-        let ftab_offset = replaced
-            .windows(8)
-            .position(|window| window == [0x00, 0x00, 0x00, 0x12, b'f', b't', b'a', b'b'])
-            .unwrap();
-        let btrt_offset = replaced
-            .windows(8)
-            .position(|window| window == [0x00, 0x00, 0x00, 0x14, b'b', b't', b'r', b't'])
-            .unwrap();
-
-        assert!(ftab_offset < btrt_offset);
-    }
-
-    #[test]
-    fn replace_opaque_text_sample_entry_btrt_appends_btrt_after_full_payload_without_children() {
-        let original = opaque_text_sample_entry_without_inline_children();
-        let replaced = crate::mux::mp4::replace_opaque_text_sample_entry_btrt(
-            &original,
-            &crate::boxes::iso14496_12::Btrt {
-                buffer_size_db: 0x1F,
-                max_bitrate: 0x160,
-                avg_bitrate: 0x60,
-            },
-        )
-        .unwrap();
-
-        let original_payload = &original[8..];
-        let replaced_payload = &replaced[8..];
-
-        assert!(replaced_payload.starts_with(original_payload));
-        assert_eq!(
-            &replaced_payload[original_payload.len()..],
-            crate::mux::mp4::encode_typed_box(
-                &crate::boxes::iso14496_12::Btrt {
-                    buffer_size_db: 0x1F,
-                    max_bitrate: 0x160,
-                    avg_bitrate: 0x60,
-                },
-                &[],
-            )
-            .unwrap()
-        );
-    }
-
-    #[test]
-    fn split_terminal_short_audio_chunk_sample_counts_splits_last_sample() {
-        let mut chunk_sample_counts = vec![11, 11];
-        super::split_terminal_short_audio_chunk_sample_counts(
-            &[2048, 2048, 2048, 1024],
-            &mut chunk_sample_counts,
-        );
-        assert_eq!(chunk_sample_counts, vec![11, 10, 1]);
-    }
-
-    #[test]
-    fn choose_file_config_preserves_authority_timing_for_imported_mpegh_family_mp4_tracks() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"mhm1");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-        let authority = MuxFileConfig::new(48_000)
-            .with_major_brand(FourCc::from_bytes(*b"mp42"))
-            .with_minor_version(0)
-            .with_compatible_brand(FourCc::from_bytes(*b"isom"));
-
-        let file_config = choose_file_config(
-            48_000,
-            &[imported_track],
-            &SourceCatalog::default(),
-            Some(&authority),
-            false,
-        );
-
-        assert!(file_config.auto_flat_profile());
-        assert!(file_config.preserve_auto_flat_movie_timescale());
-    }
-
-    #[test]
-    fn choose_file_config_uses_default_flat_movie_timescale_for_raw_mpegh_profiles() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, None, 0);
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"mhm1");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-
-        let file_config = choose_file_config(
-            48_000,
-            &[imported_track],
-            &SourceCatalog::default(),
-            None,
-            false,
-        );
-
-        assert!(file_config.auto_flat_profile());
-        assert!(!file_config.preserve_auto_flat_movie_timescale());
-    }
-
-    #[test]
-    fn choose_file_config_preserves_authority_timing_for_local_dash_profiles() {
-        let imported_tracks = vec![imported_track(MuxTrackKind::Audio, Some(1), 0)];
-        let authority = MuxFileConfig::new(1000)
-            .with_auto_flat_profile(true)
-            .with_keep_flat_authority_brands(true)
-            .with_preserve_auto_flat_movie_timescale(true);
-
-        let file_config = choose_file_config(
-            1000,
-            &imported_tracks,
-            &SourceCatalog::default(),
-            Some(&authority),
-            false,
-        );
-
-        assert!(file_config.auto_flat_profile());
-        assert!(file_config.keep_flat_authority_brands());
-        assert!(file_config.preserve_auto_flat_movie_timescale());
-        assert_eq!(
-            file_config.flat_source_encoding_metadata(),
-            Some(super::LOCAL_DASH_FLAT_TOOL_METADATA_VALUE)
-        );
-        assert!(!file_config.allow_audio_only_iods());
-    }
-
-    #[test]
-    fn choose_file_config_preserves_auto_flat_movie_timescale_for_prores_imports() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"apch");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-
-        let file_config = choose_file_config(
-            2_500,
-            &[imported_track],
-            &SourceCatalog::default(),
-            None,
-            false,
-        );
-
-        assert!(file_config.auto_flat_profile());
-        assert!(file_config.preserve_auto_flat_movie_timescale());
-    }
-
-    #[test]
-    fn choose_file_config_carries_source_encoding_metadata() {
-        let imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        let mut sources = SourceCatalog::default();
-        sources
-            .specs
-            .push(SourceSpec::File(PathBuf::from("source-with-metadata.ogg")));
-        sources
-            .flat_source_encoding_metadata
-            .insert(0, "SourceEncoder 1.0".to_string());
-
-        let file_config = choose_file_config(48_000, &[imported_track], &sources, None, false);
-
-        assert_eq!(
-            file_config.flat_source_encoding_metadata(),
-            Some("SourceEncoder 1.0")
-        );
-    }
-
-    #[test]
-    fn choose_file_config_carries_source_encoder_metadata() {
-        let imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        let mut sources = SourceCatalog::default();
-        sources
-            .specs
-            .push(SourceSpec::File(PathBuf::from("source-with-encoder.ogg")));
-        sources.set_flat_source_encoder_metadata(0, "Lavc61.2.100 libopus".to_string());
-
-        let file_config = choose_file_config(48_000, &[imported_track], &sources, None, false);
-
-        assert_eq!(
-            file_config.flat_source_encoder_metadata(),
-            Some("Lavc61.2.100 libopus")
-        );
-    }
-
-    #[test]
-    fn choose_file_config_disables_default_flat_tool_metadata_for_authority_imports() {
-        let imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        let authority = MuxFileConfig::new(48_000).with_auto_flat_profile(true);
-
-        let file_config = choose_file_config(
-            48_000,
-            &[imported_track],
-            &SourceCatalog::default(),
-            Some(&authority),
-            false,
-        );
-
-        assert!(!file_config.emit_default_flat_tool_metadata());
-        assert_eq!(file_config.flat_source_encoding_metadata(), None);
-    }
-
-    #[test]
-    fn choose_file_config_keeps_default_flat_tool_metadata_for_imported_speex_authority_tracks() {
-        let imported_track = imported_speex_track();
-        let authority = MuxFileConfig::new(16_000).with_auto_flat_profile(true);
-
-        let file_config = choose_file_config(
-            16_000,
-            &[imported_track],
-            &SourceCatalog::default(),
-            Some(&authority),
-            false,
-        );
-
-        assert!(file_config.emit_default_flat_tool_metadata());
-        assert!(!file_config.preserve_auto_flat_movie_timescale());
-    }
-
-    #[test]
-    fn choose_file_config_keeps_default_flat_tool_metadata_for_direct_ingest() {
-        let imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-
-        let file_config = choose_file_config(
-            48_000,
-            &[imported_track],
-            &SourceCatalog::default(),
-            None,
-            false,
-        );
-
-        assert!(file_config.emit_default_flat_tool_metadata());
-    }
-
-    #[test]
-    fn finish_prepared_request_caps_single_track_flat_video_chunking_by_half_second() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 90_000;
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 3_003,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            82
-        ];
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::path("synthetic.ts#video")])
-            .with_output_layout(MuxOutputLayout::Flat);
-        let prepared = finish_prepared_request(
-            &request,
-            PathBuf::from("out.mp4").as_path(),
-            vec![imported_track],
-            SourceCatalog::default(),
-            None,
-            SelectedImportedMp4CarryMap::new(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            prepared.plan.chunk_sample_counts(1).unwrap(),
-            &[14, 14, 14, 14, 14, 12]
-        );
-    }
-
-    #[test]
-    fn finish_prepared_request_keeps_transport_h264_flat_video_chunking() {
-        let transport_path = mux_fixture_path("transport_h264.ts");
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            transport_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let track_id = prepared.track_configs[0].track_id();
-
-        assert_eq!(
-            prepared.plan.chunk_sample_counts(track_id).unwrap(),
-            &[14, 14, 14, 14, 14, 12]
-        );
-    }
-
-    #[test]
-    fn finish_prepared_request_preserves_transport_h264_flat_pasp_box() {
-        let transport_path = mux_fixture_path("transport_h264.ts");
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            transport_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let sample_entry_children = crate::mux::mp4::visual_sample_entry_immediate_children(
-            prepared.track_configs[0].sample_entry_box(),
-        )
-        .unwrap();
-
-        assert!(sample_entry_children.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"pasp"))
-        }));
-    }
-
-    #[test]
-    fn finish_prepared_request_omits_transport_h264_flat_colr_box_when_source_lacks_it() {
-        let transport_path = mux_fixture_path("transport_h264.ts");
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            transport_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let sample_entry_children = crate::mux::mp4::visual_sample_entry_immediate_children(
-            prepared.track_configs[0].sample_entry_box(),
-        )
-        .unwrap();
-
-        assert!(!sample_entry_children.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"colr"))
-        }));
-    }
-
-    #[test]
-    fn finish_prepared_request_preserves_transport_hevc_flat_pasp_box() {
-        let transport_path = mux_fixture_path("transport_hevc.ts");
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            transport_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let sample_entry_children = crate::mux::mp4::visual_sample_entry_immediate_children(
-            prepared.track_configs[0].sample_entry_box(),
-        )
-        .unwrap();
-
-        assert!(sample_entry_children.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"pasp"))
-        }));
-    }
-
-    #[test]
-    fn finish_prepared_request_preserves_imported_hevc_hdr10_flat_pasp_box() {
-        let input_path = mux_fixture_path("imported_hevc_hdr10.mp4");
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            input_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let sample_entry_children = crate::mux::mp4::visual_sample_entry_immediate_children(
-            prepared.track_configs[0].sample_entry_box(),
-        )
-        .unwrap();
-
-        assert!(sample_entry_children.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"pasp"))
-        }));
-    }
-
-    #[test]
-    fn finish_prepared_request_preserves_transport_h264_flat_colr_box() {
-        let transport_path = mux_fixture_path("transport_h264_wrap_colr.ts");
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            transport_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let sample_entry_children = crate::mux::mp4::visual_sample_entry_immediate_children(
-            prepared.track_configs[0].sample_entry_box(),
-        )
-        .unwrap();
-
-        assert!(sample_entry_children.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"colr"))
-        }));
-    }
-
-    #[test]
-    fn generated_flat_stbl_boxes_for_imported_ac3_track_with_empty_stts_adds_zero_sdtp_when_missing()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"ac-3");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            3
-        ];
-
-        let generated = super::generated_flat_stbl_boxes_for_imported_track(
-            &imported_track,
-            Some(&super::ImportedMp4TrackCarry {
-                flat_chunk_sample_counts: None,
-                flat_stsc: None,
-                sample_entry_boxes: None,
-                sample_description_indices: None,
-                fragmented_decode_time_gaps: Vec::new(),
-                source_had_empty_stts: true,
-                source_sync_samples: None,
-                preserved_flat_stbl_boxes: Vec::new(),
-                preserved_flat_trak_boxes: Vec::new(),
-            }),
-            &[],
-            false,
-        )
-        .unwrap();
-
-        assert!(generated.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"sdtp"))
-        }));
-    }
-
-    #[test]
-    fn generated_flat_stbl_boxes_for_imported_mha1_track_with_empty_stts_adds_zero_sdtp_when_missing()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"mha1");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            3
-        ];
-
-        let generated = super::generated_flat_stbl_boxes_for_imported_track(
-            &imported_track,
-            Some(&super::ImportedMp4TrackCarry {
-                flat_chunk_sample_counts: None,
-                flat_stsc: None,
-                sample_entry_boxes: None,
-                sample_description_indices: None,
-                fragmented_decode_time_gaps: Vec::new(),
-                source_had_empty_stts: true,
-                source_sync_samples: None,
-                preserved_flat_stbl_boxes: Vec::new(),
-                preserved_flat_trak_boxes: Vec::new(),
-            }),
-            &[],
-            false,
-        )
-        .unwrap();
-
-        assert!(generated.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"sdtp"))
-        }));
-    }
-
-    #[test]
-    fn generated_flat_stbl_boxes_for_imported_mha1_track_with_nonempty_stts_skips_zero_sdtp() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.sample_entry_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&16_u32.to_be_bytes());
-            bytes.extend_from_slice(b"mha1");
-            bytes.extend_from_slice(&[0_u8; 8]);
-            bytes
-        };
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            3
-        ];
-
-        let generated = super::generated_flat_stbl_boxes_for_imported_track(
-            &imported_track,
-            Some(&super::ImportedMp4TrackCarry {
-                flat_chunk_sample_counts: None,
-                flat_stsc: None,
-                sample_entry_boxes: None,
-                sample_description_indices: None,
-                fragmented_decode_time_gaps: Vec::new(),
-                source_had_empty_stts: false,
-                source_sync_samples: None,
-                preserved_flat_stbl_boxes: Vec::new(),
-                preserved_flat_trak_boxes: Vec::new(),
-            }),
-            &[],
-            false,
-        )
-        .unwrap();
-
-        assert!(!generated.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"sdtp"))
-        }));
-    }
-
-    #[test]
-    fn generated_flat_stbl_boxes_for_imported_vp08_track_adds_zero_sdtp_when_missing() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"vp08"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            3
-        ];
-
-        let generated = super::generated_flat_stbl_boxes_for_imported_track(
-            &imported_track,
-            Some(&super::ImportedMp4TrackCarry {
-                flat_chunk_sample_counts: None,
-                flat_stsc: None,
-                sample_entry_boxes: None,
-                sample_description_indices: None,
-                fragmented_decode_time_gaps: Vec::new(),
-                source_had_empty_stts: false,
-                source_sync_samples: None,
-                preserved_flat_stbl_boxes: Vec::new(),
-                preserved_flat_trak_boxes: Vec::new(),
-            }),
-            &[],
-            false,
-        )
-        .unwrap();
-
-        assert!(generated.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"sdtp"))
-        }));
-    }
-
-    #[test]
-    fn generated_flat_stbl_boxes_for_imported_hev1_track_adds_zero_sdtp_when_missing() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hev1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            3
-        ];
-
-        let generated = super::generated_flat_stbl_boxes_for_imported_track(
-            &imported_track,
-            Some(&super::ImportedMp4TrackCarry {
-                flat_chunk_sample_counts: None,
-                flat_stsc: None,
-                sample_entry_boxes: None,
-                sample_description_indices: None,
-                fragmented_decode_time_gaps: Vec::new(),
-                source_had_empty_stts: false,
-                source_sync_samples: None,
-                preserved_flat_stbl_boxes: Vec::new(),
-                preserved_flat_trak_boxes: Vec::new(),
-            }),
-            &[],
-            false,
-        )
-        .unwrap();
-
-        assert!(generated.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"sdtp"))
-        }));
-    }
-
-    #[test]
-    fn generated_flat_stbl_boxes_for_imported_hev1_track_with_fiel_skips_zero_sdtp() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        let fiel_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::Fiel {
-                field_count: 2,
-                field_ordering: 6,
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hev1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &fiel_box,
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            3
-        ];
-
-        let generated = super::generated_flat_stbl_boxes_for_imported_track(
-            &imported_track,
-            Some(&super::ImportedMp4TrackCarry {
-                flat_chunk_sample_counts: None,
-                flat_stsc: None,
-                sample_entry_boxes: None,
-                sample_description_indices: None,
-                fragmented_decode_time_gaps: Vec::new(),
-                source_had_empty_stts: false,
-                source_sync_samples: None,
-                preserved_flat_stbl_boxes: Vec::new(),
-                preserved_flat_trak_boxes: Vec::new(),
-            }),
-            &[],
-            false,
-        )
-        .unwrap();
-
-        assert!(!generated.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"sdtp"))
-        }));
-    }
-
-    #[test]
-    fn finish_prepared_request_uses_fragmented_imported_vp08_flat_chunk_plan() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 1_000;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"vp08"),
-                    data_reference_index: 1,
-                },
-                width: 640,
-                height: 360,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(9),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-        imported_track.samples = (0..82_usize)
-            .map(|sample_index| ImportedSample {
-                source_index: 0,
-                data_offset: u64::try_from(sample_index).unwrap(),
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: matches!(sample_index + 1, 1 | 16 | 31 | 46 | 61 | 76),
-            })
-            .collect();
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            "synthetic.mp4",
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let mut selected_carries = SelectedImportedMp4CarryMap::new();
-        selected_carries.insert(
-            (0, 9),
-            super::ImportedMp4TrackCarry {
-                flat_chunk_sample_counts: None,
-                flat_stsc: None,
-                sample_entry_boxes: None,
-                sample_description_indices: None,
-                fragmented_decode_time_gaps: Vec::new(),
-                source_had_empty_stts: false,
-                source_sync_samples: None,
-                preserved_flat_stbl_boxes: Vec::new(),
-                preserved_flat_trak_boxes: Vec::new(),
-            },
-        );
-
-        let prepared = finish_prepared_request(
-            &request,
-            PathBuf::from("out.mp4").as_path(),
-            vec![imported_track],
-            SourceCatalog::default(),
-            None,
-            selected_carries,
-        )
-        .unwrap();
-
-        let chunk_sample_counts = prepared.plan.chunk_sample_counts(1).unwrap();
-        assert_eq!(chunk_sample_counts.len(), 68);
-        assert_eq!(chunk_sample_counts[0], 15);
-        assert!(chunk_sample_counts[1..].iter().all(|count| *count == 1));
-    }
-
-    #[test]
-    fn finish_prepared_request_applies_source_fragmented_decode_time_gaps() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(9), 0);
-        imported_track.timescale = 1_000;
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(9),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 10,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 1,
-                data_size: 1,
-                duration: 10,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            "synthetic.mp4",
-            MuxMp4TrackSelector::Audio { occurrence: 1 },
-        )])
-        .with_output_layout(MuxOutputLayout::Fragmented);
-        let mut sources = SourceCatalog::default();
-        sources.set_fragmented_decode_time_gaps(
-            0,
-            9,
-            vec![super::FragmentedDecodeTimeGap {
-                sample_index: 1,
-                delta: 5,
-            }],
-        );
-
-        let prepared = finish_prepared_request(
-            &request,
-            PathBuf::from("out.mp4").as_path(),
-            vec![imported_track],
-            sources,
-            None,
-            SelectedImportedMp4CarryMap::new(),
-        )
-        .unwrap();
-        let decode_times = prepared
-            .plan
-            .planned_items()
-            .iter()
-            .map(|item| item.staged().decode_time())
-            .collect::<Vec<_>>();
-
-        assert_eq!(decode_times, vec![0, 15]);
-    }
-
-    #[test]
-    fn finish_prepared_request_aligns_audio_segment_duration_to_partial_sync_samples() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(9), 0);
-        imported_track.timescale = 1_000;
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(9),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        imported_track.samples = (0..12_usize)
-            .map(|sample_index| ImportedSample {
-                source_index: 0,
-                data_offset: u64::try_from(sample_index).unwrap(),
-                data_size: 1,
-                duration: 250,
-                composition_time_offset: 0,
-                is_sync_sample: matches!(sample_index, 0 | 5 | 9),
-            })
-            .collect();
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            "synthetic.mp4",
-            MuxMp4TrackSelector::Audio { occurrence: 1 },
-        )])
-        .with_output_layout(MuxOutputLayout::Fragmented)
-        .with_duration_mode(MuxDurationMode::Segment { seconds: 1.0 });
-
-        let prepared = finish_prepared_request(
-            &request,
-            PathBuf::from("out.mp4").as_path(),
-            vec![imported_track],
-            SourceCatalog::default(),
-            None,
-            SelectedImportedMp4CarryMap::new(),
-        )
-        .unwrap();
-
-        assert_eq!(prepared.plan.chunk_sample_counts(1).unwrap(), &[5, 4, 3]);
-    }
-
-    #[test]
-    fn collect_fragmented_decode_time_gaps_records_positive_tfdt_gap() {
-        let batches = vec![
-            super::ImportedFragmentBatch {
-                base_decode_time: Some(10),
-                samples: vec![super::CandidateSample {
-                    source_index: 0,
-                    data_offset: 0,
-                    data_size: 1,
-                    duration: 4,
-                    composition_time_offset: 0,
-                    is_sync_sample: true,
-                }],
-                sample_description_indices: vec![1],
-            },
-            super::ImportedFragmentBatch {
-                base_decode_time: Some(15),
-                samples: vec![super::CandidateSample {
-                    source_index: 0,
-                    data_offset: 1,
-                    data_size: 1,
-                    duration: 4,
-                    composition_time_offset: 0,
-                    is_sync_sample: true,
-                }],
-                sample_description_indices: vec![1],
-            },
-        ];
-
-        let gaps = super::collect_fragmented_decode_time_gaps(
-            std::path::Path::new("source.mp4"),
-            1,
-            &batches,
-        )
-        .unwrap();
-
-        assert_eq!(
-            gaps,
-            vec![super::FragmentedDecodeTimeGap {
-                sample_index: 1,
-                delta: 1,
-            }]
-        );
-    }
-
-    #[test]
-    fn imported_track_mux_policy_for_vp08_preserves_terminal_stsc_boundary() {
-        let policy = super::imported_track_mux_policy_for_sample_entry_type(
-            FourCc::from_bytes(*b"vp08"),
-            &[],
-            MuxTrackKind::Video,
-        );
-        assert_eq!(
-            policy.stsc_run_encoding_mode,
-            crate::mux::StscRunEncodingMode::PreserveTerminalBoundary
-        );
-    }
-
-    #[test]
-    fn imported_track_mux_policy_for_wvtt_preserves_terminal_stsc_boundary() {
-        let policy = super::imported_track_mux_policy_for_sample_entry_type(
-            FourCc::from_bytes(*b"wvtt"),
-            &[],
-            MuxTrackKind::Text,
-        );
-        assert_eq!(
-            policy.stsc_run_encoding_mode,
-            crate::mux::StscRunEncodingMode::PreserveTerminalBoundary
-        );
-    }
-
-    #[test]
-    fn imported_track_mux_policy_for_mha1_preserves_terminal_stsc_boundary() {
-        let policy = super::imported_track_mux_policy_for_sample_entry_type(
-            FourCc::from_bytes(*b"mha1"),
-            &[],
-            MuxTrackKind::Audio,
-        );
-        assert_eq!(
-            policy.stsc_run_encoding_mode,
-            crate::mux::StscRunEncodingMode::PreserveTerminalBoundary
-        );
-    }
-
-    #[test]
-    fn normalize_imported_sample_entry_box_flat_adds_btrt_for_vvc1_tracks() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 24;
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"vvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1280,
-                height: 720,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[12, 0, 0, 0, b'v', b'v', b'c', b'C', 0xFF, 0x00, 0x65, 0x5F],
-        )
-        .unwrap();
-        imported_track.samples = vec![ImportedSample {
-            source_index: 0,
-            data_offset: 0,
-            data_size: 1_017,
-            duration: 24,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        }];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Flat,
-            false,
-        )
-        .unwrap();
-        let child_boxes =
-            crate::mux::mp4::visual_sample_entry_immediate_children(&normalized).unwrap();
-
-        assert!(child_boxes.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"btrt"))
-        }));
-    }
-
-    #[test]
-    fn normalize_imported_sample_entry_box_flat_skips_btrt_for_direct_vvc1_tracks() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, None, 0);
-        imported_track.timescale = 24;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"vvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1280,
-                height: 720,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[12, 0, 0, 0, b'v', b'v', b'c', b'C', 0xFF, 0x00, 0x65, 0x5F],
-        )
-        .unwrap();
-        imported_track.samples = vec![ImportedSample {
-            source_index: 0,
-            data_offset: 0,
-            data_size: 1_017,
-            duration: 24,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        }];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Flat,
-            false,
-        )
-        .unwrap();
-        let child_boxes =
-            crate::mux::mp4::visual_sample_entry_immediate_children(&normalized).unwrap();
-
-        assert!(!child_boxes.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"btrt"))
-        }));
-    }
-
-    #[test]
-    fn normalize_imported_flat_dolby_audio_sample_entry_box_strips_trailing_bytes() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.timescale = 48_000;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"ec-3"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::etsi_ts_102_366::Dec3 {
-                        data_rate: 31,
-                        num_ind_sub: 0,
-                        ec3_substreams: vec![crate::boxes::etsi_ts_102_366::Ec3Substream {
-                            fscod: 0,
-                            bsid: 16,
-                            asvc: 0,
-                            bsmod: 0,
-                            acmod: 7,
-                            lfe_on: 1,
-                            num_dep_sub: 0,
-                            chan_loc: 0,
-                        }],
-                        reserved: vec![],
-                    },
-                    &[],
-                )
-                .unwrap(),
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::iso14496_12::Btrt {
-                        buffer_size_db: 1,
-                        max_bitrate: 2,
-                        avg_bitrate: 3,
-                    },
-                    &[],
-                )
-                .unwrap(),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        imported_track.sample_entry_box.extend_from_slice(&[0; 8]);
-        imported_track.samples = vec![ImportedSample {
-            source_index: 0,
-            data_offset: 0,
-            data_size: 2_048,
-            duration: 1_536,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        }];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Flat,
-            false,
-        )
-        .unwrap();
-        let child_boxes =
-            crate::mux::mp4::audio_sample_entry_immediate_children(&normalized).unwrap();
-        let dec3_box = child_boxes
-            .iter()
-            .find(|child_box| {
-                super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"dec3"))
-            })
-            .unwrap();
-        let dec3 =
-            crate::mux::mp4::decode_typed_box::<crate::boxes::etsi_ts_102_366::Dec3>(dec3_box)
-                .unwrap();
-
-        assert!(dec3.reserved.is_empty());
-        assert_ne!(normalized[normalized.len() - 8..], [0; 8]);
-    }
-
-    #[test]
-    fn normalize_imported_flat_dolby_audio_sample_entry_box_strips_trailing_bytes_for_ac3() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.timescale = 48_000;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"ac-3"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::etsi_ts_102_366::Dac3 {
-                        fscod: 0,
-                        bsid: 8,
-                        bsmod: 0,
-                        acmod: 7,
-                        lfe_on: 1,
-                        bit_rate_code: 15,
-                    },
-                    &[],
-                )
-                .unwrap(),
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::iso14496_12::Btrt {
-                        buffer_size_db: 1,
-                        max_bitrate: 2,
-                        avg_bitrate: 3,
-                    },
-                    &[],
-                )
-                .unwrap(),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        imported_track.sample_entry_box.extend_from_slice(&[0; 8]);
-        imported_track.samples = vec![ImportedSample {
-            source_index: 0,
-            data_offset: 0,
-            data_size: 2_048,
-            duration: 1_536,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        }];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Flat,
-            false,
-        )
-        .unwrap();
-        let child_boxes =
-            crate::mux::mp4::audio_sample_entry_immediate_children(&normalized).unwrap();
-
-        assert_eq!(child_boxes.len(), 2);
-        assert_eq!(
-            super::sample_entry_box_type(&child_boxes[0]),
-            Some(FourCc::from_bytes(*b"dac3"))
-        );
-        assert_eq!(
-            super::sample_entry_box_type(&child_boxes[1]),
-            Some(FourCc::from_bytes(*b"btrt"))
-        );
-        assert_ne!(normalized[normalized.len() - 8..], [0; 8]);
-    }
-
-    #[test]
-    fn normalize_imported_fragmented_mp4a_sample_entry_box_strips_btrt() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.timescale = 48_000;
-        let mut esds = crate::boxes::iso14496_14::Esds::default();
-        esds.descriptors = vec![crate::boxes::iso14496_14::Descriptor {
-            tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-            decoder_config_descriptor: Some(crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                object_type_indication: 0x6b,
-                stream_type: 5,
-                reserved: true,
-                ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-            }),
-            ..crate::boxes::iso14496_14::Descriptor::default()
-        }];
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4a"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[
-                crate::mux::mp4::encode_typed_box(&esds, &[]).unwrap(),
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::iso14496_12::Btrt {
-                        buffer_size_db: 1,
-                        max_bitrate: 2,
-                        avg_bitrate: 3,
-                    },
-                    &[],
-                )
-                .unwrap(),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        imported_track.samples = vec![ImportedSample {
-            source_index: 0,
-            data_offset: 0,
-            data_size: 2_048,
-            duration: 1_024,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        }];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Fragmented,
-            false,
-        )
-        .unwrap();
-        let child_boxes =
-            crate::mux::mp4::audio_sample_entry_immediate_children(&normalized).unwrap();
-
-        assert_eq!(child_boxes.len(), 1);
-        assert_eq!(
-            super::sample_entry_box_type(&child_boxes[0]),
-            Some(FourCc::from_bytes(*b"esds"))
-        );
-    }
-
-    #[test]
-    fn normalize_imported_fragmented_mp4a_sample_entry_box_preserves_imported_decoder_bitrates() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.timescale = 48_000;
-        let mut esds = mp4a_profile_esds(0x40, &[0x12, 0x10]);
-        for descriptor in &mut esds.descriptors {
-            if descriptor.tag == crate::boxes::iso14496_14::ES_DESCRIPTOR_TAG
-                && let Some(es_descriptor) = descriptor.es_descriptor.as_mut()
-            {
-                es_descriptor.es_id = 9;
-            }
-            if descriptor.tag == crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG
-                && let Some(config) = descriptor.decoder_config_descriptor.as_mut()
-            {
-                config.buffer_size_db = 17;
-                config.max_bitrate = 128_000;
-                config.avg_bitrate = 121_839;
-            }
-        }
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4a"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[
-                crate::mux::mp4::encode_typed_box(&esds, &[]).unwrap(),
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::iso14496_12::Btrt {
-                        buffer_size_db: 4_096,
-                        max_bitrate: 133_952,
-                        avg_bitrate: 121_832,
-                    },
-                    &[],
-                )
-                .unwrap(),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 512,
-                duration: 1_024,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 512,
-                data_size: 1_536,
-                duration: 1_024,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Fragmented,
-            false,
-        )
-        .unwrap();
-        let child_boxes =
-            crate::mux::mp4::audio_sample_entry_immediate_children(&normalized).unwrap();
-        let normalized_esds =
-            crate::mux::mp4::decode_typed_box::<crate::boxes::iso14496_14::Esds>(&child_boxes[0])
-                .unwrap();
-
-        let mut normalized_decoder_config = None;
-        for descriptor in normalized_esds.descriptors {
-            if descriptor.tag == crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG {
-                normalized_decoder_config = descriptor.decoder_config_descriptor;
-            }
-        }
-        let normalized_decoder_config = normalized_decoder_config.unwrap();
-
-        assert_eq!(child_boxes.len(), 1);
-        assert_eq!(normalized_decoder_config.buffer_size_db, 0);
-        assert_eq!(normalized_decoder_config.max_bitrate, 128_000);
-        assert_eq!(normalized_decoder_config.avg_bitrate, 121_839);
-    }
-
-    #[test]
-    fn normalize_imported_flat_mp4a_sample_entry_box_rebuilds_decoder_bitrates_for_preserved_authority_rechunked_audio()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.timescale = 48_000;
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        let mut esds = mp4a_profile_esds(0x40, &[0x12, 0x10]);
-        for descriptor in &mut esds.descriptors {
-            if descriptor.tag == crate::boxes::iso14496_14::ES_DESCRIPTOR_TAG
-                && let Some(es_descriptor) = descriptor.es_descriptor.as_mut()
-            {
-                es_descriptor.es_id = 9;
-            }
-            if descriptor.tag == crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG
-                && let Some(config) = descriptor.decoder_config_descriptor.as_mut()
-            {
-                config.buffer_size_db = 17;
-                config.max_bitrate = 128_000;
-                config.avg_bitrate = 121_839;
-            }
-        }
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4a"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[
-                crate::mux::mp4::encode_typed_box(&esds, &[]).unwrap(),
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::iso14496_12::Btrt {
-                        buffer_size_db: 4_096,
-                        max_bitrate: 133_952,
-                        avg_bitrate: 121_832,
-                    },
-                    &[],
-                )
-                .unwrap(),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 512,
-                duration: 1_024,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 512,
-                data_size: 1_536,
-                duration: 1_024,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Flat,
-            true,
-        )
-        .unwrap();
-        let child_boxes =
-            crate::mux::mp4::audio_sample_entry_immediate_children(&normalized).unwrap();
-        let normalized_esds =
-            crate::mux::mp4::decode_typed_box::<crate::boxes::iso14496_14::Esds>(&child_boxes[0])
-                .unwrap();
-
-        let mut normalized_decoder_config = None;
-        for descriptor in normalized_esds.descriptors {
-            if descriptor.tag == crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG {
-                normalized_decoder_config = descriptor.decoder_config_descriptor;
-            }
-        }
-        let normalized_decoder_config = normalized_decoder_config.unwrap();
-        let expected_btrt = super::build_btrt_from_sample_sizes(
-            imported_track
-                .samples
-                .iter()
-                .map(|sample| (sample.data_size, sample.duration)),
-            imported_track.timescale,
-        )
-        .unwrap();
-
-        assert_eq!(child_boxes.len(), 2);
-        assert_eq!(
-            super::sample_entry_box_type(&child_boxes[0]),
-            Some(FourCc::from_bytes(*b"esds"))
-        );
-        assert_eq!(
-            normalized_decoder_config.buffer_size_db,
-            expected_btrt.buffer_size_db
-        );
-        assert_eq!(
-            normalized_decoder_config.max_bitrate,
-            expected_btrt.max_bitrate
-        );
-        assert_eq!(
-            normalized_decoder_config.avg_bitrate,
-            expected_btrt.avg_bitrate
-        );
-    }
-
-    #[test]
-    fn normalize_imported_flat_mp4a_sample_entry_box_preserves_imported_decoder_bitrates_without_authority_headers()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, None, 0);
-        imported_track.timescale = 48_000;
-        let mut esds = mp4a_profile_esds(0x40, &[0x12, 0x10]);
-        for descriptor in &mut esds.descriptors {
-            if descriptor.tag == crate::boxes::iso14496_14::ES_DESCRIPTOR_TAG
-                && let Some(es_descriptor) = descriptor.es_descriptor.as_mut()
-            {
-                es_descriptor.es_id = 9;
-            }
-            if descriptor.tag == crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG
-                && let Some(config) = descriptor.decoder_config_descriptor.as_mut()
-            {
-                config.buffer_size_db = 17;
-                config.max_bitrate = 128_000;
-                config.avg_bitrate = 121_839;
-            }
-        }
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4a"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[
-                crate::mux::mp4::encode_typed_box(&esds, &[]).unwrap(),
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::iso14496_12::Btrt {
-                        buffer_size_db: 4_096,
-                        max_bitrate: 133_952,
-                        avg_bitrate: 121_832,
-                    },
-                    &[],
-                )
-                .unwrap(),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 512,
-                duration: 1_024,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 512,
-                data_size: 1_536,
-                duration: 1_024,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Flat,
-            true,
-        )
-        .unwrap();
-        let child_boxes =
-            crate::mux::mp4::audio_sample_entry_immediate_children(&normalized).unwrap();
-        let normalized_esds =
-            crate::mux::mp4::decode_typed_box::<crate::boxes::iso14496_14::Esds>(&child_boxes[0])
-                .unwrap();
-
-        let mut normalized_decoder_config = None;
-        for descriptor in normalized_esds.descriptors {
-            if descriptor.tag == crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG {
-                normalized_decoder_config = descriptor.decoder_config_descriptor;
-            }
-        }
-        let normalized_decoder_config = normalized_decoder_config.unwrap();
-
-        assert_eq!(normalized_decoder_config.buffer_size_db, 17);
-        assert_eq!(normalized_decoder_config.max_bitrate, 128_000);
-        assert_eq!(normalized_decoder_config.avg_bitrate, 121_839);
-    }
-
-    #[test]
-    fn normalize_imported_fragmented_dolby_audio_sample_entry_box_strips_zero_typed_child_for_ac3()
-    {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.timescale = 48_000;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"ac-3"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[
-                crate::mux::mp4::encode_typed_box(
-                    &crate::boxes::etsi_ts_102_366::Dac3 {
-                        fscod: 0,
-                        bsid: 8,
-                        bsmod: 0,
-                        acmod: 7,
-                        lfe_on: 1,
-                        bit_rate_code: 15,
-                    },
-                    &[],
-                )
-                .unwrap(),
-                crate::mux::mp4::encode_raw_box(FourCc::from_u32(0), &[]).unwrap(),
-            ]
-            .concat(),
-        )
-        .unwrap();
-        imported_track.samples = vec![ImportedSample {
-            source_index: 0,
-            data_offset: 0,
-            data_size: 2_048,
-            duration: 1_536,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        }];
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Fragmented,
-            false,
-        )
-        .unwrap();
-        let child_boxes =
-            crate::mux::mp4::audio_sample_entry_immediate_children(&normalized).unwrap();
-
-        assert_eq!(child_boxes.len(), 1);
-        assert_eq!(
-            super::sample_entry_box_type(&child_boxes[0]),
-            Some(FourCc::from_bytes(*b"dac3"))
-        );
-    }
-
-    #[test]
-    fn normalize_imported_flat_h264_sample_entry_box_preserves_source_compressorname() {
-        let transport_path = mux_fixture_path("transport_h264.ts");
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            transport_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let source_sample_entry = crate::mux::mp4::decode_typed_box::<
-            crate::boxes::iso14496_12::VisualSampleEntry,
-        >(prepared.track_configs[0].sample_entry_box())
-        .unwrap();
-        let child_boxes = crate::mux::mp4::visual_sample_entry_immediate_children(
-            prepared.track_configs[0].sample_entry_box(),
-        )
-        .unwrap();
-        let sample_entry_box = super::build_visual_sample_entry_box_with_compressor_name(
-            FourCc::from_bytes(*b"avc3"),
-            source_sample_entry.width,
-            source_sample_entry.height,
-            b"AVC Coding",
-            &child_boxes,
-        )
-        .unwrap();
-
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = sample_entry_box;
-        imported_track.samples = vec![ImportedSample {
-            source_index: 0,
-            data_offset: 0,
-            data_size: 1,
-            duration: 1,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        }];
-
-        let normalized =
-            super::normalize_imported_flat_h264_sample_entry_box(&imported_track, false, false)
-                .unwrap();
-        let normalized_sample_entry = crate::mux::mp4::decode_typed_box::<
-            crate::boxes::iso14496_12::VisualSampleEntry,
-        >(&normalized)
-        .unwrap();
-        let visible_len = usize::from(normalized_sample_entry.compressorname[0]).min(31);
-        assert_eq!(
-            &normalized_sample_entry.compressorname[1..1 + visible_len],
-            b"AVC Coding"
-        );
-    }
-
-    #[test]
-    fn normalize_imported_flat_h264_sample_entry_box_preserves_source_btrt_for_preserved_authority_layout()
-     {
-        let transport_path = mux_fixture_path("transport_h264.ts");
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            transport_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let sample_entry_box = crate::mux::mp4::replace_visual_sample_entry_btrt(
-            prepared.track_configs[0].sample_entry_box(),
-            &crate::boxes::iso14496_12::Btrt {
-                buffer_size_db: 0,
-                max_bitrate: 8_838_640,
-                avg_bitrate: 8_838_640,
-            },
-        )
-        .unwrap();
-
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = sample_entry_box;
-        imported_track.timescale = 96_000;
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 120_000,
-                duration: 4_000,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 120_000,
-                data_size: 120_000,
-                duration: 4_000,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-
-        let normalized =
-            super::normalize_imported_flat_h264_sample_entry_box(&imported_track, false, true)
-                .unwrap();
-        let child_boxes =
-            crate::mux::mp4::visual_sample_entry_immediate_children(&normalized).unwrap();
-        let btrt_box = child_boxes
-            .iter()
-            .find(|child_box| {
-                super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"btrt"))
-            })
-            .unwrap();
-        let btrt =
-            crate::mux::mp4::decode_typed_box::<crate::boxes::iso14496_12::Btrt>(btrt_box).unwrap();
-
-        assert_eq!(btrt.buffer_size_db, 0);
-        assert_eq!(btrt.max_bitrate, 8_838_640);
-        assert_eq!(btrt.avg_bitrate, 8_838_640);
-    }
-
-    #[test]
-    fn normalize_imported_flat_h264_sample_entry_box_orders_pasp_ahead_of_colr() {
-        let transport_path = mux_fixture_path("transport_h264_wrap_colr.ts");
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            transport_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = prepared.track_configs[0].sample_entry_box().to_vec();
-        imported_track.samples = vec![ImportedSample {
-            source_index: 0,
-            data_offset: 0,
-            data_size: 1,
-            duration: 1,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        }];
-
-        let normalized =
-            super::normalize_imported_flat_h264_sample_entry_box(&imported_track, false, false)
-                .unwrap();
-        let child_types = crate::mux::mp4::visual_sample_entry_immediate_children(&normalized)
-            .unwrap()
-            .iter()
-            .filter_map(|child_box| super::sample_entry_box_type(child_box))
-            .collect::<Vec<_>>();
-
-        let pasp_index = child_types
-            .iter()
-            .position(|box_type| *box_type == FourCc::from_bytes(*b"pasp"))
-            .unwrap();
-        let colr_index = child_types
-            .iter()
-            .position(|box_type| *box_type == FourCc::from_bytes(*b"colr"))
-            .unwrap();
-
-        assert!(pasp_index < colr_index);
-    }
-
-    #[test]
-    fn normalize_imported_flat_h264_sample_entry_box_preserves_source_colr_before_pasp_for_authority_layout()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        let transport_path = mux_fixture_path("transport_h264_wrap_colr.ts");
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            transport_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let fixture_child_boxes = crate::mux::mp4::visual_sample_entry_immediate_children(
-            prepared.track_configs[0].sample_entry_box(),
-        )
-        .unwrap();
-        let avcc = fixture_child_boxes
-            .iter()
-            .find(|child_box| {
-                super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"avcC"))
-            })
-            .unwrap()
-            .clone();
-        let colr = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::Colr {
-                colour_type: FourCc::from_bytes(*b"nclx"),
-                colour_primaries: 1,
-                transfer_characteristics: 1,
-                matrix_coefficients: 1,
-                full_range_flag: false,
-                reserved: 0,
-                profile: Vec::new(),
-                unknown: Vec::new(),
-            },
-            &[],
-        )
-        .unwrap();
-        let pasp = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::Pasp {
-                h_spacing: 4,
-                v_spacing: 3,
-            },
-            &[],
-        )
-        .unwrap();
-        let btrt = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::Btrt {
-                buffer_size_db: 0,
-                max_bitrate: 1_000,
-                avg_bitrate: 1_000,
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"avc1"),
-                    data_reference_index: 1,
-                },
-                width: 640,
-                height: 360,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[avcc, colr, pasp, btrt].concat(),
-        )
-        .unwrap();
-        imported_track.samples = vec![ImportedSample {
-            source_index: 0,
-            data_offset: 0,
-            data_size: 1,
-            duration: 1,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        }];
-
-        let normalized =
-            super::normalize_imported_flat_h264_sample_entry_box(&imported_track, false, true)
-                .unwrap();
-        let child_types = crate::mux::mp4::visual_sample_entry_immediate_children(&normalized)
-            .unwrap()
-            .iter()
-            .filter_map(|child_box| super::sample_entry_box_type(child_box))
-            .collect::<Vec<_>>();
-
-        let pasp_index = child_types
-            .iter()
-            .position(|box_type| *box_type == FourCc::from_bytes(*b"pasp"))
-            .unwrap();
-        let colr_index = child_types
-            .iter()
-            .position(|box_type| *box_type == FourCc::from_bytes(*b"colr"))
-            .unwrap();
-
-        assert!(colr_index < pasp_index);
-    }
-
-    #[test]
-    fn generated_flat_stbl_boxes_for_imported_hevc_track_adds_cslg_from_source_duration() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 11_520;
-        let layered_config_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&8_u32.to_be_bytes());
-            bytes.extend_from_slice(b"lhvC");
-            bytes
-        };
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &layered_config_box,
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 1,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 384,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 2,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: -256,
-                is_sync_sample: true,
-            },
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(11_520),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        let generated =
-            super::generated_flat_stbl_boxes_for_imported_track(&imported_track, None, &[], false)
-                .unwrap();
-        let cslg_box = generated
-            .iter()
-            .find(|child_box| {
-                super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"cslg"))
-            })
-            .unwrap();
-        let cslg =
-            crate::mux::mp4::decode_typed_box::<crate::boxes::iso14496_12::Cslg>(cslg_box).unwrap();
-
-        assert_eq!(cslg.least_decode_to_display_delta(), -256);
-        assert_eq!(cslg.greatest_decode_to_display_delta(), 384);
-        assert_eq!(cslg.composition_start_time(), 0);
-        assert_eq!(cslg.composition_end_time(), 11_520);
-    }
-
-    #[test]
-    fn generated_flat_stbl_boxes_for_imported_non_layered_hevc_track_omit_generated_cslg() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 11_520;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 1,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 384,
-                is_sync_sample: true,
-            },
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(11_520),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        let generated =
-            super::generated_flat_stbl_boxes_for_imported_track(&imported_track, None, &[], false)
-                .unwrap();
-
-        assert!(!generated.iter().any(|child_box| {
-            super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"cslg"))
-        }));
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_uses_timescale_for_short_layered_hevc() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 11_520;
-        let layered_config_box = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(&8_u32.to_be_bytes());
-            bytes.extend_from_slice(b"lhvC");
-            bytes
-        };
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &layered_config_box,
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            5
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(640),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(11_520)
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_includes_edit_media_time() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(82_082),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-        imported_track.source_edit_media_time = Some(2_002);
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(84_084)
-        );
-    }
-
-    #[test]
-    fn preserved_imported_timing_override_uses_derived_video_media_duration_for_edit_lists() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 1,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 1_001,
-                is_sync_sample: true,
-            },
-        ];
-        imported_track.source_edit_media_time = Some(2_002);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    source_movie_timescale: Some(1_000),
-                    source_media_duration: Some(2_002),
-                    source_edit_segment_duration: Some(3_003),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::preserved_imported_timing_override(&imported_track, false)
-                .expect("timing override")
-                .media_duration,
-            3_003
-        );
-    }
-
-    #[test]
-    fn preserved_imported_timing_override_uses_trailing_video_presentation_end_for_edit_lists() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 1_001,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 1,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 2_002,
-                is_sync_sample: false,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 2,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 0,
-                is_sync_sample: false,
-            },
-        ];
-        imported_track.source_edit_media_time = Some(1_001);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    source_movie_timescale: Some(1_000),
-                    source_media_duration: Some(3_003),
-                    source_edit_segment_duration: Some(3_003),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::preserved_imported_timing_override(&imported_track, true)
-                .expect("timing override")
-                .media_duration,
-            3_003
-        );
-    }
-
-    #[test]
-    fn preserved_imported_timing_override_uses_scaled_edit_segment_duration_for_zero_offset_avc_video_with_rescaled_movie_edit()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 11_520;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"avc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            5
-        ];
-        imported_track.source_edit_media_time = Some(0);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    source_movie_timescale: Some(640),
-                    source_media_duration: Some(640),
-                    source_edit_segment_duration: Some(640),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::preserved_imported_timing_override(&imported_track, false)
-                .expect("timing override")
-                .media_duration,
-            11_520
-        );
-    }
-
-    #[test]
-    fn preserved_imported_timing_override_preserves_source_media_duration_for_zero_offset_non_avc_hevc_video()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 11_520;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"vp09"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 130,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            5
-        ];
-        imported_track.source_edit_media_time = Some(0);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    source_movie_timescale: Some(11_520),
-                    source_media_duration: Some(640),
-                    source_edit_segment_duration: Some(650),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::preserved_imported_timing_override(&imported_track, false)
-                .expect("timing override")
-                .media_duration,
-            640
-        );
-    }
-
-    #[test]
-    fn preserved_imported_timing_override_preserves_source_media_duration_for_zero_offset_non_layered_hevc_video()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 11_520;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 130,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            5
-        ];
-        imported_track.source_edit_media_time = Some(0);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    source_movie_timescale: Some(11_520),
-                    source_media_duration: Some(640),
-                    source_edit_segment_duration: Some(650),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::preserved_imported_timing_override(&imported_track, false)
-                .expect("timing override")
-                .media_duration,
-            640
-        );
-    }
-
-    #[test]
-    fn preserved_imported_timing_override_keeps_scaled_edit_segment_duration_for_zero_offset_avc_video()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 11_520;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"avc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 130,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            5
-        ];
-        imported_track.source_edit_media_time = Some(0);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    source_movie_timescale: Some(11_520),
-                    source_media_duration: Some(640),
-                    source_edit_segment_duration: Some(650),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::preserved_imported_timing_override(&imported_track, true)
-                .expect("timing override")
-                .media_duration,
-            650
-        );
-    }
-
-    #[test]
-    fn preserved_imported_timing_override_uses_one_second_floor_for_layered_hevc_zero_offset_video()
-    {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 11_520;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &opaque_fragmented_child_box(*b"lhvC"),
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            5
-        ];
-        imported_track.source_edit_media_time = Some(0);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_track_id: Some(1),
-                    source_movie_timescale: Some(11_520),
-                    source_media_duration: Some(640),
-                    source_edit_segment_duration: Some(640),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::preserved_imported_timing_override(&imported_track, false)
-                .expect("timing override")
-                .media_duration,
-            11_520
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_falls_back_from_zero_source_duration() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            82
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(0),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(82_082)
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_falls_back_from_zero_source_duration_for_audio()
-    {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            82
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(0),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(82_082)
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_preserves_source_duration_for_audio_edit_list()
-    {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(131_518),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        imported_track.source_edit_media_time = Some(312);
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(131_518)
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_uses_imported_duration_for_speex_audio() {
-        let mut imported_track = imported_speex_track();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1_184,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 1,
-                data_size: 1,
-                duration: 0,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(900),
-                    source_edit_segment_duration: Some(1_000),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(1_184)
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_uses_imported_duration_for_mp3_audio_without_edit_list()
-     {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        let mut esds = crate::boxes::iso14496_14::Esds::default();
-        esds.descriptors = vec![crate::boxes::iso14496_14::Descriptor {
-            tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-            decoder_config_descriptor: Some(crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                object_type_indication: 0x6b,
-                stream_type: 5,
-                reserved: true,
-                ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-            }),
-            ..crate::boxes::iso14496_14::Descriptor::default()
-        }];
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4a"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &crate::mux::mp4::encode_typed_box(&esds, &[]).unwrap(),
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            82
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(65_755_008),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(82_082)
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_includes_edit_media_time_for_iamf_audio() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::AudioSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"iamf"),
-                    data_reference_index: 1,
-                },
-                ..crate::boxes::iso14496_12::AudioSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(131_518),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-        imported_track.source_edit_media_time = Some(312);
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(131_830)
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_extends_no_edit_video_tail() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            82
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(82_082),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(82_082)
-        );
-    }
-
-    #[test]
-    fn flat_timing_override_for_imported_zero_duration_audio_preserves_imported_media_duration() {
-        let mut imported_track = imported_track(MuxTrackKind::Audio, Some(1), 0);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            82
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(0),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Audio)
-                });
-
-        let override_timing =
-            super::flat_timing_override_for_imported_track(&imported_track, 90_000, false)
-                .expect("expected preserved timing override");
-        assert_eq!(override_timing.media_duration, 82_082);
-        assert_eq!(override_timing.presentation_duration, 82_082);
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_extends_truncated_no_edit_video_tail() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1_001,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            81
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(82_082),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(82_082)
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_does_not_extend_no_edit_vvc1_video_tail() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"vvc1"),
-                    data_reference_index: 1,
-                },
-                width: 640,
-                height: 360,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            3
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(2),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn imported_track_flat_authority_media_duration_ignores_edit_media_time_for_vvc1_video() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 1);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"vvc1"),
-                    data_reference_index: 1,
-                },
-                width: 640,
-                height: 360,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 1,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            2
-        ];
-        imported_track.mux_policy =
-            imported_track
-                .mux_policy
-                .with_header_policy(ImportedTrackHeaderPolicy {
-                    source_media_duration: Some(2),
-                    ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-                });
-
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(&imported_track),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn infer_imported_mp4_authority_flat_ftyp_profile_uses_iso4_only_for_layered_hevc() {
-        let mut standard_hevc_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        standard_hevc_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        let layered_hevc_track = {
-            let layered_config_box = {
-                let mut bytes = Vec::new();
-                bytes.extend_from_slice(&8_u32.to_be_bytes());
-                bytes.extend_from_slice(b"lhvC");
-                bytes
-            };
-            let mut track = imported_track(MuxTrackKind::Video, Some(1), 0);
-            track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-                &crate::boxes::iso14496_12::VisualSampleEntry {
-                    sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                        box_type: FourCc::from_bytes(*b"hvc1"),
-                        data_reference_index: 1,
-                    },
-                    width: 1,
-                    height: 1,
-                    ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-                },
-                &layered_config_box,
-            )
-            .unwrap();
-            track
-        };
-
-        assert_eq!(
-            super::infer_imported_mp4_authority_flat_ftyp_profile(&[standard_hevc_track]),
-            (
-                FourCc::from_bytes(*b"isom"),
-                1,
-                vec![FourCc::from_bytes(*b"isom")],
-            )
-        );
-        assert_eq!(
-            super::infer_imported_mp4_authority_flat_ftyp_profile(&[layered_hevc_track]),
-            (
-                FourCc::from_bytes(*b"isom"),
-                1,
-                vec![FourCc::from_bytes(*b"isom"), FourCc::from_bytes(*b"iso4")],
-            )
-        );
-    }
-
-    #[test]
-    fn sync_sample_table_mode_for_imported_track_uses_auto_for_fragmented_hevc() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.mux_policy = super::imported_track_mux_policy_for_sample_entry_type(
-            FourCc::from_bytes(*b"hvc1"),
-            &imported_track.sample_entry_box,
-            MuxTrackKind::Video,
-        );
-
-        assert_eq!(
-            super::sync_sample_table_mode_for_imported_track(
-                &imported_track,
-                MuxOutputLayout::Fragmented,
-                false,
-            ),
-            super::SyncSampleTableMode::Auto
-        );
-        assert_eq!(
-            super::sync_sample_table_mode_for_imported_track(
-                &imported_track,
-                MuxOutputLayout::Flat,
-                false,
-            ),
-            super::SyncSampleTableMode::ForceFirstOnly
-        );
-    }
-
-    #[test]
-    fn sync_sample_table_mode_for_imported_track_preserves_first_only_fragmented_hevc() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.mux_policy = super::imported_track_mux_policy_for_sample_entry_type(
-            FourCc::from_bytes(*b"hvc1"),
-            &imported_track.sample_entry_box,
-            MuxTrackKind::Video,
-        )
-        .with_header_policy(ImportedTrackHeaderPolicy {
-            source_stss_first_only: true,
-            ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-        });
-
-        assert_eq!(
-            super::sync_sample_table_mode_for_imported_track(
-                &imported_track,
-                MuxOutputLayout::Fragmented,
-                false,
-            ),
-            super::SyncSampleTableMode::ForceFirstOnly
-        );
-    }
-
-    #[test]
-    fn sync_sample_table_mode_for_imported_track_uses_auto_for_preserved_flat_hevc() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.mux_policy = super::imported_track_mux_policy_for_sample_entry_type(
-            FourCc::from_bytes(*b"hvc1"),
-            &imported_track.sample_entry_box,
-            MuxTrackKind::Video,
-        )
-        .with_header_policy(ImportedTrackHeaderPolicy {
-            source_track_id: Some(1),
-            source_stss_first_only: false,
-            ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-        });
-
-        assert_eq!(
-            super::sync_sample_table_mode_for_imported_track(
-                &imported_track,
-                MuxOutputLayout::Flat,
-                true,
-            ),
-            super::SyncSampleTableMode::Auto
-        );
-    }
-
-    #[test]
-    fn generated_flat_stbl_boxes_for_preserved_authority_hevc_skip_visual_random_access_groups() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .unwrap();
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 1,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 0,
-                is_sync_sample: false,
-            },
-            ImportedSample {
-                source_index: 0,
-                data_offset: 2,
-                data_size: 1,
-                duration: 128,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            },
-        ];
-        imported_track.mux_policy = super::imported_track_mux_policy_for_sample_entry_type(
-            FourCc::from_bytes(*b"hvc1"),
-            &imported_track.sample_entry_box,
-            MuxTrackKind::Video,
-        )
-        .with_header_policy(ImportedTrackHeaderPolicy {
-            source_track_id: Some(1),
-            ..super::default_imported_track_header_policy(MuxTrackKind::Video)
-        });
-
-        let generated =
-            super::generated_flat_stbl_boxes_for_imported_track(&imported_track, None, &[], true)
-                .unwrap();
-
-        assert!(!generated.iter().any(|child_box| {
-            matches!(
-                super::sample_entry_box_type(child_box),
-                Some(value)
-                    if value == FourCc::from_bytes(*b"sgpd")
-                        || value == FourCc::from_bytes(*b"sbgp")
-            )
-        }));
-    }
-
-    #[test]
-    fn finish_prepared_request_extends_imported_avc_no_edit_list_flat_timing_override() {
-        let input_path = mux_fixture_path("imported_avc_no_edit_list.mp4");
-        let mut sources = SourceCatalog::default();
-        let mut cache = BTreeMap::new();
-        let metadata = super::load_mp4_source_sync(&input_path, &mut cache, &mut sources).unwrap();
-        let selected = super::select_container_tracks(
-            &metadata.tracks,
-            Some(MuxMp4TrackSelector::Video),
-            "fixture".to_string(),
-            false,
-        )
-        .unwrap();
-        let selected = &selected[0];
-
-        assert_eq!(
-            super::imported_track_source_media_duration(selected),
-            Some(82_082)
-        );
-        assert_eq!(
-            super::imported_sample_media_duration(&selected.samples),
-            Some(83_083)
-        );
-        assert_eq!(
-            super::imported_track_flat_authority_media_duration(selected),
-            Some(83_083)
-        );
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            input_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let flat_timing_override = prepared.track_configs[0].flat_timing_override().unwrap();
-
-        assert_eq!(flat_timing_override.media_duration, 83_083);
-        assert_eq!(flat_timing_override.presentation_duration, 83_083);
-    }
-
-    #[test]
-    fn finish_prepared_request_uses_isom_only_for_imported_hevc_flat_profile() {
-        let input_path = mux_fixture_path("imported_hevc.mp4");
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            input_path,
-            MuxMp4TrackSelector::Video,
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-
-        assert_eq!(
-            prepared.file_config.major_brand(),
-            FourCc::from_bytes(*b"isom")
-        );
-        assert_eq!(
-            prepared.file_config.compatible_brands(),
-            [FourCc::from_bytes(*b"isom")]
-        );
-    }
-
-    #[test]
-    fn finish_prepared_request_splits_terminal_short_flat_video_sample_into_its_own_chunk() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.timescale = 90_000;
-        imported_track.samples = vec![
-            ImportedSample {
-                source_index: 0,
-                data_offset: 0,
-                data_size: 1,
-                duration: 3_003,
-                composition_time_offset: 0,
-                is_sync_sample: true,
-            };
-            28
-        ];
-        imported_track.samples.push(ImportedSample {
-            source_index: 0,
-            data_offset: 28,
-            data_size: 1,
-            duration: 1_001,
-            composition_time_offset: 0,
-            is_sync_sample: true,
-        });
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::path("synthetic.mpeg#video")])
-            .with_output_layout(MuxOutputLayout::Flat);
-        let prepared = finish_prepared_request(
-            &request,
-            PathBuf::from("out.mp4").as_path(),
-            vec![imported_track],
-            SourceCatalog::default(),
-            None,
-            SelectedImportedMp4CarryMap::new(),
-        )
-        .unwrap();
-
-        assert_eq!(prepared.plan.chunk_sample_counts(1).unwrap(), &[14, 14, 1]);
-    }
-
-    #[test]
-    fn finish_prepared_request_rechunks_imported_mpegh_flat_audio_by_half_second() {
-        let source_path = mux_fixture_path("imported_mpegh_audio.mp4");
-
-        let request = MuxRequest::new(vec![MuxTrackSpec::selected(
-            source_path,
-            MuxMp4TrackSelector::Audio { occurrence: 1 },
-        )])
-        .with_output_layout(MuxOutputLayout::Flat);
-        let prepared =
-            super::prepare_request_sync(&request, PathBuf::from("out.mp4").as_path()).unwrap();
-        let track_id = prepared.track_configs[0].track_id();
-        let chunk_sample_counts = prepared.plan.chunk_sample_counts(track_id).unwrap();
-
-        assert_eq!(chunk_sample_counts.len(), 94);
-        assert!(chunk_sample_counts[..93].iter().all(|count| *count == 23));
-        assert_eq!(chunk_sample_counts[93], 21);
-    }
-
-    #[test]
-    fn normalize_imported_sample_entry_box_promotes_fragmented_vp9_zero_level() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        let mut vpcc = crate::boxes::vp::VpCodecConfiguration::default();
-        vpcc.set_version(1);
-        vpcc.profile = 1;
-        vpcc.level = 0;
-        vpcc.bit_depth = 8;
-        vpcc.chroma_subsampling = 3;
-        vpcc.video_full_range_flag = 1;
-        vpcc.colour_primaries = 1;
-        vpcc.transfer_characteristics = 13;
-        vpcc.matrix_coefficients = 0;
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"vp09"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &crate::mux::mp4::encode_typed_box(&vpcc, &[]).unwrap(),
-        )
-        .unwrap();
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Fragmented,
-            false,
-        )
-        .unwrap();
-        let children =
-            crate::mux::mp4::visual_sample_entry_immediate_children(&normalized).unwrap();
-        let vpcc_box = children
-            .iter()
-            .find(|child_box| {
-                super::sample_entry_box_type(child_box) == Some(FourCc::from_bytes(*b"vpcC"))
-            })
-            .unwrap();
-        let normalized_vpcc =
-            crate::mux::mp4::decode_typed_box::<crate::boxes::vp::VpCodecConfiguration>(vpcc_box)
-                .unwrap();
-
-        assert_eq!(normalized_vpcc.level, 0x14);
-    }
-
-    #[test]
-    fn normalize_imported_sample_entry_box_strips_fragmented_layered_hevc_sidecars() {
-        let mut imported_track = imported_track(MuxTrackKind::Video, Some(1), 0);
-        imported_track.sample_entry_box = crate::mux::mp4::encode_typed_box(
-            &crate::boxes::iso14496_12::VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"hvc1"),
-                    data_reference_index: 1,
-                },
-                width: 1,
-                height: 1,
-                ..crate::boxes::iso14496_12::VisualSampleEntry::default()
-            },
-            &[
-                opaque_fragmented_child_box(*b"hvcC"),
-                opaque_fragmented_child_box(*b"lhvC"),
-                opaque_fragmented_child_box(*b"chrm"),
-                opaque_fragmented_child_box(*b"vexu"),
-                opaque_fragmented_child_box(*b"hfov"),
-                opaque_fragmented_child_box(*b"colr"),
-            ]
-            .concat(),
-        )
-        .unwrap();
-
-        let normalized = super::normalize_imported_sample_entry_box(
-            &imported_track,
-            None,
-            MuxOutputLayout::Fragmented,
-            false,
-        )
-        .unwrap();
-        let child_types: Vec<FourCc> =
-            crate::mux::mp4::visual_sample_entry_immediate_children(&normalized)
-                .unwrap()
-                .iter()
-                .filter_map(|child_box| super::sample_entry_box_type(child_box))
-                .collect();
-
-        assert_eq!(
-            child_types,
-            vec![FourCc::from_bytes(*b"hvcC"), FourCc::from_bytes(*b"colr")]
-        );
-    }
-
-    #[test]
-    fn build_btrt_uses_overridden_total_duration_for_average_rate() {
-        let btrt = super::build_btrt_from_sample_sizes_with_total_duration(
-            [(100_u32, 4_u32), (100_u32, 4_u32)],
-            1_000,
-            Some(10),
-        )
-        .unwrap();
-
-        assert_eq!(btrt.buffer_size_db, 100);
-        assert_eq!(btrt.avg_bitrate, 160_000);
-        assert_eq!(btrt.max_bitrate, 160_000);
-    }
-
-    fn opaque_fragmented_child_box(box_type: [u8; 4]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&8_u32.to_be_bytes());
-        bytes.extend_from_slice(&box_type);
-        bytes
-    }
-}
-
 pub(in crate::mux) fn with_force_empty_sync_sample_table(
     mut policy: ImportedTrackMuxPolicy,
 ) -> ImportedTrackMuxPolicy {
@@ -13588,7 +9261,7 @@ fn flat_timing_override_for_imported_track(
     if imported_track_uses_iamf_family(imported_track)
         && imported_track.mux_policy.header_policy().is_none()
     {
-        return direct_iamf_flat_timing_override(imported_track);
+        return preserved_imported_timing_override(imported_track, preserve_flat_authority_layout);
     }
 
     if imported_track_source_media_duration(imported_track) == Some(0) {
@@ -13617,26 +9290,6 @@ fn flat_timing_override_for_imported_track(
     }
 
     None
-}
-
-fn direct_iamf_flat_timing_override(imported_track: &ImportedTrack) -> Option<FlatTimingOverride> {
-    let sample_count = imported_track.samples.len();
-    if sample_count == 0 {
-        return None;
-    }
-
-    let mut sample_durations = vec![1_u32; sample_count];
-    *sample_durations.last_mut()? = u32::MAX;
-    Some(FlatTimingOverride {
-        sample_durations,
-        composition_offsets: vec![0; sample_count],
-        media_duration: u64::from(u32::MAX)
-            .checked_add(u64::try_from(sample_count).ok()?)?
-            .checked_sub(1)?,
-        presentation_duration: u64::from(u32::MAX)
-            .checked_add(u64::try_from(sample_count).ok()?)?
-            .checked_sub(1)?,
-    })
 }
 
 fn preserved_imported_timing_override(
@@ -15252,8 +10905,6 @@ fn import_wave_pcm_sync(
         parsed.data_offset,
         parsed.frame_size,
         parsed.frame_count,
-        sample_entry_box_type(&parsed.sample_entry_box).unwrap_or(FourCc::from_bytes(*b"ipcm")),
-        parsed.container_kind,
     )?;
     Ok(ImportedTrack {
         kind: MuxTrackKind::Audio,
@@ -15595,8 +11246,6 @@ async fn import_wave_pcm_async(
         parsed.data_offset,
         parsed.frame_size,
         parsed.frame_count,
-        sample_entry_box_type(&parsed.sample_entry_box).unwrap_or(FourCc::from_bytes(*b"ipcm")),
-        parsed.container_kind,
     )?;
     Ok(ImportedTrack {
         kind: MuxTrackKind::Audio,
@@ -15621,8 +11270,6 @@ fn imported_pcm_samples(
     data_offset: u64,
     frame_size: u32,
     frame_count: u32,
-    sample_entry_type: FourCc,
-    container_kind: PcmContainerKind,
 ) -> Result<Vec<ImportedSample>, MuxError> {
     let mut data_offset = data_offset;
     let mut samples = Vec::with_capacity(
@@ -15633,13 +11280,7 @@ fn imported_pcm_samples(
             source_index,
             data_offset,
             data_size: frame_size,
-            duration: if container_kind == PcmContainerKind::Aifc
-                && sample_entry_type != FourCc::from_bytes(*b"fpcm")
-            {
-                0
-            } else {
-                1
-            },
+            duration: 1,
             composition_time_offset: 0,
             is_sync_sample: true,
         });
@@ -15814,8 +11455,8 @@ fn import_raw_iamf_sync(
         width: 0,
         height: 0,
         sample_entry_box: parsed.sample_entry_box,
-        source_edit_media_time: None,
-        sample_roll_distance: None,
+        source_edit_media_time: (parsed.pre_skip != 0).then_some(parsed.pre_skip),
+        sample_roll_distance: parsed.roll_distance,
         samples: imported_samples_from_staged(parsed.samples, source_index),
     })
 }
@@ -15837,8 +11478,8 @@ async fn import_raw_iamf_async(
         width: 0,
         height: 0,
         sample_entry_box: parsed.sample_entry_box,
-        source_edit_media_time: None,
-        sample_roll_distance: None,
+        source_edit_media_time: (parsed.pre_skip != 0).then_some(parsed.pre_skip),
+        sample_roll_distance: parsed.roll_distance,
         samples: imported_samples_from_staged(parsed.samples, source_index),
     })
 }
@@ -16470,20 +12111,7 @@ fn normalize_imported_sample_entry_box(
         }
         if imported_track_uses_iamf_family(imported_track) {
             if matches!(output_layout, MuxOutputLayout::Flat) {
-                if imported_track.mux_policy.header_policy().is_none() {
-                    return Ok(imported_track.sample_entry_box.clone());
-                }
-                let btrt = build_btrt_from_sample_sizes(
-                    imported_track
-                        .samples
-                        .iter()
-                        .map(|sample| (sample.data_size, sample.duration)),
-                    imported_track.timescale,
-                )?;
-                return super::mp4::replace_audio_sample_entry_btrt(
-                    &imported_track.sample_entry_box,
-                    &btrt,
-                );
+                return Ok(imported_track.sample_entry_box.clone());
             }
             return super::mp4::strip_audio_sample_entry_immediate_children(
                 &imported_track.sample_entry_box,
@@ -16626,7 +12254,7 @@ fn normalize_imported_fragmented_hevc_sample_entry_box(
     let child_boxes =
         super::mp4::visual_sample_entry_immediate_children(&imported_track.sample_entry_box)?;
     let mut normalized_children = Vec::with_capacity(child_boxes.len());
-    let keep_only_primary_layer_children = imported_track_uses_layered_hevc_family(imported_track);
+    let layered_hevc = imported_track_uses_layered_hevc_family(imported_track);
     for child_box in child_boxes {
         let child_type = sample_entry_box_type(&child_box);
         if child_type == Some(FourCc::from_bytes(*b"btrt")) {
@@ -16637,11 +12265,14 @@ fn normalize_imported_fragmented_hevc_sample_entry_box(
         {
             continue;
         }
-        if keep_only_primary_layer_children
+        if layered_hevc
             && !matches!(
                 child_type,
                 Some(value)
                     if value == FourCc::from_bytes(*b"hvcC")
+                        || value == FourCc::from_bytes(*b"lhvC")
+                        || value == FourCc::from_bytes(*b"vexu")
+                        || value == FourCc::from_bytes(*b"hfov")
                         || value == FourCc::from_bytes(*b"colr")
                         || value == FourCc::from_bytes(*b"pasp")
             )
@@ -16654,6 +12285,9 @@ fn normalize_imported_fragmented_hevc_sample_entry_box(
         &normalized_children,
         &[
             FourCc::from_bytes(*b"hvcC"),
+            FourCc::from_bytes(*b"lhvC"),
+            FourCc::from_bytes(*b"vexu"),
+            FourCc::from_bytes(*b"hfov"),
             FourCc::from_bytes(*b"colr"),
             FourCc::from_bytes(*b"pasp"),
         ],
@@ -16675,10 +12309,20 @@ fn normalize_imported_fragmented_vp9_sample_entry_box(
         if sample_entry_box_type(&child_box) == Some(FourCc::from_bytes(*b"vpcC")) {
             let mut vpcc = super::mp4::decode_typed_box::<VpCodecConfiguration>(&child_box)?;
             if vpcc.level == 0 {
-                vpcc.level = if vpcc.profile == 2 && vpcc.bit_depth >= 10 {
-                    0x0a
-                } else {
-                    0x14
+                let entry = super::mp4::decode_typed_box::<VisualSampleEntry>(
+                    &imported_track.sample_entry_box,
+                )?;
+                vpcc.level = match u32::from(entry.width) * u32::from(entry.height) {
+                    1..=36_864 => 10,
+                    36_865..=73_728 => 11,
+                    73_729..=122_880 => 20,
+                    122_881..=245_760 => 21,
+                    245_761..=552_960 => 30,
+                    552_961..=983_040 => 31,
+                    983_041..=2_228_224 => 40,
+                    2_228_225..=8_912_896 => 50,
+                    8_912_897..=35_651_584 => 60,
+                    _ => 0,
                 };
                 normalized_children.push(super::mp4::encode_typed_box(&vpcc, &[])?);
                 updated = true;
@@ -17227,6 +12871,31 @@ fn reorder_sample_entry_children_by_type_preference(
     ordered
 }
 
+pub(in crate::mux) fn apply_declared_audio_bitrate(
+    track: &mut TrackCandidate,
+) -> Result<(), MuxError> {
+    let Some(rate) = track.mux_policy.declared_max_bitrate else {
+        return Ok(());
+    };
+    let mut children = super::mp4::audio_sample_entry_immediate_children(&track.sample_entry_box)?;
+    for child in &mut children {
+        if sample_entry_box_type(child) == Some(FourCc::from_bytes(*b"esds")) {
+            let mut esds = super::mp4::decode_typed_box::<Esds>(child)?;
+            for descriptor in &mut esds.descriptors {
+                if let Some(config) = &mut descriptor.decoder_config_descriptor {
+                    config.max_bitrate = rate;
+                }
+            }
+            *child = super::mp4::encode_typed_box(&esds, &[])?;
+        }
+    }
+    track.sample_entry_box = super::mp4::replace_audio_sample_entry_immediate_children(
+        &track.sample_entry_box,
+        &children,
+    )?;
+    Ok(())
+}
+
 fn normalize_imported_mp4a_sample_entry_box(
     imported_track: &ImportedTrack,
     output_layout: MuxOutputLayout,
@@ -17286,8 +12955,12 @@ fn normalize_imported_mp4a_sample_entry_box(
                         config.buffer_size_db = btrt.buffer_size_db;
                         updated_esds = true;
                     }
-                    if config.max_bitrate != btrt.max_bitrate {
-                        config.max_bitrate = btrt.max_bitrate;
+                    let max_bitrate = imported_track
+                        .mux_policy
+                        .declared_max_bitrate
+                        .unwrap_or(btrt.max_bitrate);
+                    if config.max_bitrate != max_bitrate {
+                        config.max_bitrate = max_bitrate;
                         updated_esds = true;
                     }
                     if config.avg_bitrate != btrt.avg_bitrate {
@@ -17806,11 +13479,43 @@ fn validate_request_shape(request: &MuxRequest, output_path: &Path) -> Result<()
     }
 
     let output_absolute = absolute_path(output_path)?;
-    for track in request.tracks() {
+    for track in explicit_tracks(request) {
         let input_absolute = absolute_path(track.input_path())?;
         if input_absolute == output_absolute {
             return Err(MuxError::OutputPathConflict {
                 output: output_absolute,
+                input: input_absolute,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_split_request(
+    request: &MuxRequest,
+    init_path: &Path,
+    media_path: &Path,
+) -> Result<(), MuxError> {
+    if !matches!(request.output_layout(), MuxOutputLayout::Fragmented) {
+        return Err(MuxError::InvalidOutputLayout {
+            layout: request.output_layout().label(),
+            message: "separate fragmented output requires fragmented layout".to_string(),
+        });
+    }
+    validate_request_shape(request, media_path)?;
+    let init_absolute = absolute_path(init_path)?;
+    let media_absolute = absolute_path(media_path)?;
+    if init_absolute == media_absolute {
+        return Err(MuxError::InvalidDestinationMode {
+            mode: MuxDestinationMode::CreateNew.label(),
+            message: "separate fragmented output paths must be distinct".to_string(),
+        });
+    }
+    for track in request.tracks() {
+        let input_absolute = absolute_path(track.input_path())?;
+        if input_absolute == init_absolute {
+            return Err(MuxError::OutputPathConflict {
+                output: init_absolute,
                 input: input_absolute,
             });
         }
@@ -17823,41 +13528,15 @@ fn validate_fragmented_split_paths(
     init_path: &Path,
     media_path: &Path,
 ) -> Result<(), MuxError> {
-    if !matches!(request.output_layout(), MuxOutputLayout::Fragmented) {
-        return Err(MuxError::InvalidOutputLayout {
-            layout: request.output_layout().label(),
-            message: "separate fragmented output requires fragmented layout".to_string(),
-        });
-    }
-    validate_request_shape(request, media_path)?;
-    let init_absolute = absolute_path(init_path)?;
-    let media_absolute = absolute_path(media_path)?;
-    if init_absolute == media_absolute {
-        return Err(MuxError::InvalidDestinationMode {
-            mode: MuxDestinationMode::CreateNew.label(),
-            message: "separate fragmented output paths must be distinct".to_string(),
-        });
-    }
+    validate_split_request(request, init_path, media_path)?;
     for (label, path) in [("init", init_path), ("media", media_path)] {
-        if path.exists() {
+        if path
+            .try_exists()
+            .map_err(|error| mux_io_at_path("inspect mux output", path, error))?
+        {
             return Err(MuxError::InvalidDestinationMode {
                 mode: MuxDestinationMode::CreateNew.label(),
                 message: format!("separate fragmented {label} output path already exists"),
-            });
-        }
-    }
-    for track in request.tracks() {
-        let input_absolute = absolute_path(track.input_path())?;
-        if input_absolute == init_absolute {
-            return Err(MuxError::OutputPathConflict {
-                output: init_absolute,
-                input: input_absolute,
-            });
-        }
-        if input_absolute == media_absolute {
-            return Err(MuxError::OutputPathConflict {
-                output: media_absolute,
-                input: input_absolute,
             });
         }
     }
@@ -17870,21 +13549,7 @@ async fn validate_fragmented_split_paths_async(
     init_path: &Path,
     media_path: &Path,
 ) -> Result<(), MuxError> {
-    if !matches!(request.output_layout(), MuxOutputLayout::Fragmented) {
-        return Err(MuxError::InvalidOutputLayout {
-            layout: request.output_layout().label(),
-            message: "separate fragmented output requires fragmented layout".to_string(),
-        });
-    }
-    validate_request_shape(request, media_path)?;
-    let init_absolute = absolute_path(init_path)?;
-    let media_absolute = absolute_path(media_path)?;
-    if init_absolute == media_absolute {
-        return Err(MuxError::InvalidDestinationMode {
-            mode: MuxDestinationMode::CreateNew.label(),
-            message: "separate fragmented output paths must be distinct".to_string(),
-        });
-    }
+    validate_split_request(request, init_path, media_path)?;
     for (label, path) in [("init", init_path), ("media", media_path)] {
         if tokio::fs::try_exists(path)
             .await
@@ -17893,21 +13558,6 @@ async fn validate_fragmented_split_paths_async(
             return Err(MuxError::InvalidDestinationMode {
                 mode: MuxDestinationMode::CreateNew.label(),
                 message: format!("separate fragmented {label} output path already exists"),
-            });
-        }
-    }
-    for track in request.tracks() {
-        let input_absolute = absolute_path(track.input_path())?;
-        if input_absolute == init_absolute {
-            return Err(MuxError::OutputPathConflict {
-                output: init_absolute,
-                input: input_absolute,
-            });
-        }
-        if input_absolute == media_absolute {
-            return Err(MuxError::OutputPathConflict {
-                output: media_absolute,
-                input: input_absolute,
             });
         }
     }
@@ -17940,49 +13590,24 @@ fn build_destination_preserving_request(
     Ok(amended)
 }
 
-fn should_preserve_destination_mp4(destination_path: &Path) -> bool {
-    is_mp4_like_path(destination_path)
-}
-
-#[cfg(feature = "async")]
-async fn should_preserve_destination_mp4_async(destination_path: &Path) -> bool {
-    matches!(
-        detect_path_track_kind_async(destination_path).await,
-        Ok(DetectedPathTrackKind::Mp4)
-    )
-}
-
-fn create_update_temp_path(
-    output_path: &Path,
-    mode: MuxDestinationMode,
-) -> Result<PathBuf, MuxError> {
-    let parent = output_path
-        .parent()
-        .ok_or_else(|| MuxError::InvalidDestinationMode {
-            mode: mode.label(),
-            message: format!(
-                "cannot derive a temporary rewrite path for `{}`",
-                output_path.display()
-            ),
-        })?;
-    let file_name = output_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| MuxError::InvalidDestinationMode {
-            mode: mode.label(),
-            message: format!(
-                "cannot derive a temporary rewrite path for `{}`",
-                output_path.display()
-            ),
-        })?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| MuxError::InvalidDestinationMode {
-            mode: mode.label(),
-            message: "system clock is earlier than the Unix epoch".to_string(),
-        })?
-        .as_nanos();
-    Ok(parent.join(format!("{file_name}.mp4forge-rewrite-{stamp}.tmp")))
+fn destination_request(
+    request: &MuxRequest,
+    destination_path: &Path,
+    detected: Result<DetectedPathTrackKind, MuxError>,
+) -> Result<MuxRequest, MuxError> {
+    match detected {
+        Ok(DetectedPathTrackKind::Mp4) => {
+            // Validate before the existing movie becomes the implicit first input.
+            validate_request_shape(request, destination_path)?;
+            return build_destination_preserving_request(request, destination_path);
+        }
+        Ok(_) => {}
+        Err(MuxError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(request
+        .clone()
+        .with_destination_mode(MuxDestinationMode::CreateNew))
 }
 
 fn ensure_output_parent_dir(output_path: &Path) -> Result<(), MuxError> {
@@ -17996,39 +13621,6 @@ fn ensure_output_parent_dir(output_path: &Path) -> Result<(), MuxError> {
         .map_err(|error| mux_io_at_path("create mux output directory", parent, error))
 }
 
-fn finalize_new_split_output(
-    temp_path: &Path,
-    output_path: &Path,
-    already_created_path: Option<&Path>,
-) -> Result<(), MuxError> {
-    if let Err(error) = std::fs::rename(temp_path, output_path) {
-        let _ = std::fs::remove_file(temp_path);
-        if let Some(path) = already_created_path {
-            let _ = std::fs::remove_file(path);
-        }
-        return Err(mux_io_at_path("finalize mux output", output_path, error));
-    }
-    Ok(())
-}
-
-fn replace_output_path(temp_path: &Path, output_path: &Path) -> Result<(), MuxError> {
-    let backup_path = temp_path.with_extension("backup");
-    if backup_path.exists() {
-        std::fs::remove_file(&backup_path)?;
-    }
-    std::fs::rename(output_path, &backup_path)?;
-    match std::fs::rename(temp_path, output_path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&backup_path);
-            Ok(())
-        }
-        Err(error) => {
-            let _ = std::fs::rename(&backup_path, output_path);
-            Err(MuxError::Io(error))
-        }
-    }
-}
-
 #[cfg(feature = "async")]
 async fn ensure_output_parent_dir_async(output_path: &Path) -> Result<(), MuxError> {
     let Some(parent) = output_path.parent() else {
@@ -18040,41 +13632,6 @@ async fn ensure_output_parent_dir_async(output_path: &Path) -> Result<(), MuxErr
     tokio::fs::create_dir_all(parent)
         .await
         .map_err(|error| mux_io_at_path("create mux output directory", parent, error))
-}
-
-#[cfg(feature = "async")]
-async fn finalize_new_split_output_async(
-    temp_path: &Path,
-    output_path: &Path,
-    already_created_path: Option<&Path>,
-) -> Result<(), MuxError> {
-    if let Err(error) = tokio::fs::rename(temp_path, output_path).await {
-        let _ = tokio::fs::remove_file(temp_path).await;
-        if let Some(path) = already_created_path {
-            let _ = tokio::fs::remove_file(path).await;
-        }
-        return Err(mux_io_at_path("finalize mux output", output_path, error));
-    }
-    Ok(())
-}
-
-#[cfg(feature = "async")]
-async fn replace_output_path_async(temp_path: &Path, output_path: &Path) -> Result<(), MuxError> {
-    let backup_path = temp_path.with_extension("backup");
-    if tokio::fs::try_exists(&backup_path).await? {
-        tokio::fs::remove_file(&backup_path).await?;
-    }
-    tokio::fs::rename(output_path, &backup_path).await?;
-    match tokio::fs::rename(temp_path, output_path).await {
-        Ok(()) => {
-            let _ = tokio::fs::remove_file(&backup_path).await;
-            Ok(())
-        }
-        Err(error) => {
-            let _ = tokio::fs::rename(&backup_path, output_path).await;
-            Err(MuxError::Io(error))
-        }
-    }
 }
 
 fn display_track_spec(track: &MuxTrackSpec) -> String {
@@ -18100,12 +13657,53 @@ fn format_mp4_selector(selector: MuxMp4TrackSelector) -> String {
     }
 }
 
+// Only inspect plausible leading padding. Payload bytes are skipped, even when
+// the padding is larger than the normal codec detection buffer.
+fn leading_padding(prefix: &[u8]) -> bool {
+    matches!(
+        prefix.get(4..8),
+        Some(b"free" | b"skip" | b"wide" | b"uuid")
+    )
+}
+
+fn movie_marker(info: &HeaderInfo) -> bool {
+    matches!(
+        info.box_type().as_bytes(),
+        b"ftyp" | b"styp" | b"moov" | b"moof" | b"mdat"
+    )
+}
+
 fn detect_path_track_kind_sync(path: &Path) -> Result<DetectedPathTrackKind, MuxError> {
     let mut file =
         File::open(path).map_err(|error| mux_io_at_path("open mux input", path, error))?;
     let mut prefix = [0_u8; PATH_KIND_PREFIX_BYTES];
-    let read = file.read(&mut prefix)?;
+    let mut read = 0;
+    while read < prefix.len() {
+        let n = file.read(&mut prefix[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
     let prefix = &prefix[..read];
+    if leading_padding(prefix) {
+        let end = file.metadata()?.len();
+        let mut offset = 0;
+        while end - offset >= 8 {
+            file.seek(SeekFrom::Start(offset))?;
+            let info = HeaderInfo::read(&mut file)?;
+            if movie_marker(&info) {
+                return Ok(DetectedPathTrackKind::Mp4);
+            }
+            if info.size() > end - offset {
+                return Err(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated movie prefix").into(),
+                );
+            }
+            offset += info.size();
+        }
+        file.seek(SeekFrom::Start(read as u64))?;
+    }
     if prefix.starts_with(b"OggS") {
         file.seek(SeekFrom::Start(0))?;
         return detect_ogg_track_kind_sync(&mut file);
@@ -18120,13 +13718,13 @@ fn detect_path_track_kind_sync(path: &Path) -> Result<DetectedPathTrackKind, Mux
     if let Some(kind) = detect_nhml_sidecar_kind(path, prefix) {
         return Ok(DetectedPathTrackKind::Container(kind));
     }
-    if let Some(kind) = detect_id3_wrapped_audio_sync(&mut file, prefix)? {
+    if let Some(kind) = detect_id3_wrapped_audio_sync(&mut file, prefix, path)? {
         return Ok(kind);
     }
     if let Some(kind) = detect_vobsub_track_kind_sync(path, prefix)? {
         return Ok(kind);
     }
-    let detected = detect_path_track_kind_from_prefix(prefix);
+    let detected = detect_path_track_kind_for_file(path, prefix);
     if matches!(detected, DetectedPathTrackKind::Mp4ImportOnly(_))
         && prefix.starts_with(b"DTSHDHDR")
     {
@@ -18140,17 +13738,7 @@ fn detect_path_track_kind_sync(path: &Path) -> Result<DetectedPathTrackKind, Mux
             return Ok(DetectedPathTrackKind::Raw(MuxRawCodec::Dts));
         }
     }
-    if detected != DetectedPathTrackKind::Unknown {
-        return Ok(detected);
-    }
-    Ok(detect_av1_extension_fallback(path).unwrap_or(DetectedPathTrackKind::Unknown))
-}
-
-fn is_mp4_like_path(path: &Path) -> bool {
-    matches!(
-        detect_path_track_kind_sync(path),
-        Ok(DetectedPathTrackKind::Mp4)
-    )
+    Ok(detected)
 }
 
 #[cfg(feature = "async")]
@@ -18159,8 +13747,33 @@ async fn detect_path_track_kind_async(path: &Path) -> Result<DetectedPathTrackKi
         .await
         .map_err(|error| mux_io_at_path("open mux input", path, error))?;
     let mut prefix = [0_u8; PATH_KIND_PREFIX_BYTES];
-    let read = file.read(&mut prefix).await?;
+    let mut read = 0;
+    while read < prefix.len() {
+        let n = file.read(&mut prefix[read..]).await?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
     let prefix = &prefix[..read];
+    if leading_padding(prefix) {
+        let end = file.metadata().await?.len();
+        let mut offset = 0;
+        while end - offset >= 8 {
+            file.seek(SeekFrom::Start(offset)).await?;
+            let info = HeaderInfo::read_async(&mut file).await?;
+            if movie_marker(&info) {
+                return Ok(DetectedPathTrackKind::Mp4);
+            }
+            if info.size() > end - offset {
+                return Err(
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated movie prefix").into(),
+                );
+            }
+            offset += info.size();
+        }
+        file.seek(SeekFrom::Start(read as u64)).await?;
+    }
     if prefix.starts_with(b"OggS") {
         file.seek(SeekFrom::Start(0)).await?;
         return detect_ogg_track_kind_async(&mut file).await;
@@ -18175,13 +13788,13 @@ async fn detect_path_track_kind_async(path: &Path) -> Result<DetectedPathTrackKi
     if let Some(kind) = detect_nhml_sidecar_kind(path, prefix) {
         return Ok(DetectedPathTrackKind::Container(kind));
     }
-    if let Some(kind) = detect_id3_wrapped_audio_async(&mut file, prefix).await? {
+    if let Some(kind) = detect_id3_wrapped_audio_async(&mut file, prefix, path).await? {
         return Ok(kind);
     }
     if let Some(kind) = detect_vobsub_track_kind_async(path, prefix).await? {
         return Ok(kind);
     }
-    let detected = detect_path_track_kind_from_prefix(prefix);
+    let detected = detect_path_track_kind_for_file(path, prefix);
     if matches!(detected, DetectedPathTrackKind::Mp4ImportOnly(_))
         && prefix.starts_with(b"DTSHDHDR")
     {
@@ -18197,10 +13810,21 @@ async fn detect_path_track_kind_async(path: &Path) -> Result<DetectedPathTrackKi
             return Ok(DetectedPathTrackKind::Raw(MuxRawCodec::Dts));
         }
     }
-    if detected != DetectedPathTrackKind::Unknown {
-        return Ok(detected);
+    Ok(detected)
+}
+
+fn detect_path_track_kind_for_file(path: &Path, prefix: &[u8]) -> DetectedPathTrackKind {
+    let detected = detect_path_track_kind_from_prefix(prefix);
+    // Unescaped AV1 timing fields can contain a start code inside the OBU.
+    // Prefer an explicit AV1 extension over an incidental interior NAL signature.
+    let ambiguous = matches!(
+        detected,
+        DetectedPathTrackKind::Raw(MuxRawCodec::H264 | MuxRawCodec::H265 | MuxRawCodec::Vvc)
+    ) && !prefix.starts_with(&[0, 0]);
+    if ambiguous || detected == DetectedPathTrackKind::Unknown {
+        return detect_av1_extension_fallback(path).unwrap_or(detected);
     }
-    Ok(detect_av1_extension_fallback(path).unwrap_or(DetectedPathTrackKind::Unknown))
+    detected
 }
 
 fn detect_av1_extension_fallback(path: &Path) -> Option<DetectedPathTrackKind> {
@@ -18272,39 +13896,40 @@ async fn detect_vobsub_track_kind_async(
 fn detect_id3_wrapped_audio_sync(
     file: &mut File,
     prefix: &[u8],
+    path: &Path,
 ) -> Result<Option<DetectedPathTrackKind>, MuxError> {
-    let Some(id3_offset) = id3v2_size_from_prefix(prefix) else {
+    if !prefix.starts_with(b"ID3") {
         return Ok(None);
-    };
-    if let Some(kind) = detect_id3_wrapped_audio_from_prefix(prefix, id3_offset) {
-        return Ok(Some(kind));
     }
+    let size = file.metadata()?.len();
+    let offset = super::demux::id3::audio_start_sync(file, size, &path.to_string_lossy())?;
     let mut header = [0_u8; 7];
-    file.seek(SeekFrom::Start(
-        u64::try_from(id3_offset).map_err(|_| MuxError::LayoutOverflow("ID3v2 size"))?,
-    ))?;
+    file.seek(SeekFrom::Start(offset))?;
     let read = file.read(&mut header)?;
-    Ok(detect_id3_wrapped_audio_from_prefix(&header[..read], 0))
+    Ok(Some(
+        detect_id3_wrapped_audio_from_prefix(&header[..read], 0)
+            .unwrap_or(DetectedPathTrackKind::Unknown),
+    ))
 }
 
 #[cfg(feature = "async")]
 async fn detect_id3_wrapped_audio_async(
     file: &mut TokioFile,
     prefix: &[u8],
+    path: &Path,
 ) -> Result<Option<DetectedPathTrackKind>, MuxError> {
-    let Some(id3_offset) = id3v2_size_from_prefix(prefix) else {
+    if !prefix.starts_with(b"ID3") {
         return Ok(None);
-    };
-    if let Some(kind) = detect_id3_wrapped_audio_from_prefix(prefix, id3_offset) {
-        return Ok(Some(kind));
     }
-    file.seek(SeekFrom::Start(
-        u64::try_from(id3_offset).map_err(|_| MuxError::LayoutOverflow("ID3v2 size"))?,
-    ))
-    .await?;
+    let size = file.metadata().await?.len();
+    let offset = super::demux::id3::audio_start_async(file, size, &path.to_string_lossy()).await?;
     let mut header = [0_u8; 7];
+    file.seek(SeekFrom::Start(offset)).await?;
     let read = file.read(&mut header).await?;
-    Ok(detect_id3_wrapped_audio_from_prefix(&header[..read], 0))
+    Ok(Some(
+        detect_id3_wrapped_audio_from_prefix(&header[..read], 0)
+            .unwrap_or(DetectedPathTrackKind::Unknown),
+    ))
 }
 
 fn path_starts_with_sync(path: &Path, signature: &[u8]) -> Result<bool, MuxError> {
@@ -18427,6 +14052,20 @@ fn source_segment_to_direct_ingest_report(
         SegmentedMuxSourceSegmentData::Bytes(bytes) => {
             ("bytes".to_string(), None, None, Some(lowercase_hex(bytes)))
         }
+        SegmentedMuxSourceSegmentData::Companded {
+            source_offset,
+            kind,
+            ..
+        } => (
+            match kind {
+                super::demux::CompandedPcmKind::Alaw => "alaw",
+                super::demux::CompandedPcmKind::Ulaw => "ulaw",
+            }
+            .to_owned(),
+            Some(*source_offset),
+            None,
+            None,
+        ),
         SegmentedMuxSourceSegmentData::FileRange { source_offset, .. } => {
             ("file_range".to_string(), Some(*source_offset), None, None)
         }
@@ -18709,19 +14348,41 @@ fn sync_packet_anchor_summary(packets: &[DirectIngestPacketEntry]) -> SyncPacket
     )
 }
 
+// Decode-order deltas describe reordering. Gaps and overlaps describe the
+// union of presentation intervals, including frames nested inside longer ones.
+fn presentation_discontinuities(
+    intervals: impl Iterator<Item = (i64, i64)> + Clone,
+) -> (usize, usize) {
+    fn count(intervals: impl Iterator<Item = (i64, i64)>) -> (usize, usize) {
+        let (mut gaps, mut overlaps) = (0, 0);
+        let mut covered_until = None;
+        for (start, end) in intervals {
+            if let Some(previous) = covered_until {
+                gaps += usize::from(start > previous);
+                overlaps += usize::from(start < previous);
+            }
+            covered_until = Some(covered_until.unwrap_or(end).max(end));
+        }
+        (gaps, overlaps)
+    }
+    if intervals.clone().is_sorted_by_key(|(start, _)| start) {
+        return count(intervals);
+    }
+    let mut sorted = intervals.collect::<Vec<_>>();
+    sorted.sort_unstable();
+    count(sorted.into_iter())
+}
+
 fn track_candidate_to_direct_ingest_report(track: &TrackCandidate) -> DirectIngestTrackReport {
     let mut decode_time = 0_u64;
     let mut previous_decode_time = None::<u64>;
     let mut previous_presentation_time = None::<i64>;
-    let mut previous_presentation_end_time = None::<i64>;
     let mut previous_duration = None::<u32>;
     let mut previous_composition_time_offset = None::<i32>;
     let mut minimum_previous_decode_delta = None::<u64>;
     let mut maximum_previous_decode_delta = None::<u64>;
     let mut minimum_previous_presentation_delta = None::<i64>;
     let mut maximum_previous_presentation_delta = None::<i64>;
-    let mut presentation_gap_count = 0usize;
-    let mut presentation_overlap_count = 0usize;
     let mut presentation_regression_count = 0usize;
     let mut duration_change_count = 0usize;
     let mut composition_time_offset_change_count = 0usize;
@@ -18759,13 +14420,6 @@ fn track_candidate_to_direct_ingest_report(track: &TrackCandidate) -> DirectInge
             {
                 presentation_regression_count += 1;
             }
-            if let Some(previous_end_time) = previous_presentation_end_time {
-                if presentation_time > previous_end_time {
-                    presentation_gap_count += 1;
-                } else if presentation_time < previous_end_time {
-                    presentation_overlap_count += 1;
-                }
-            }
             if let Some(duration) = previous_duration
                 && sample.duration != duration
             {
@@ -18792,12 +14446,16 @@ fn track_candidate_to_direct_ingest_report(track: &TrackCandidate) -> DirectInge
             previous_decode_time = Some(decode_time);
             decode_time += u64::from(sample.duration);
             previous_presentation_time = Some(presentation_time);
-            previous_presentation_end_time = Some(presentation_end_time);
             previous_duration = Some(sample.duration);
             previous_composition_time_offset = Some(sample.composition_time_offset);
             report
         })
         .collect::<Vec<_>>();
+    let (presentation_gap_count, presentation_overlap_count) = presentation_discontinuities(
+        samples
+            .iter()
+            .map(|sample| (sample.presentation_time, sample.presentation_end_time)),
+    );
     let total_duration = track
         .samples
         .iter()
@@ -18930,15 +14588,12 @@ fn imported_track_to_direct_ingest_report(track: &ImportedTrack) -> DirectIngest
     let mut decode_time = 0_u64;
     let mut previous_decode_time = None::<u64>;
     let mut previous_presentation_time = None::<i64>;
-    let mut previous_presentation_end_time = None::<i64>;
     let mut previous_duration = None::<u32>;
     let mut previous_composition_time_offset = None::<i32>;
     let mut minimum_previous_decode_delta = None::<u64>;
     let mut maximum_previous_decode_delta = None::<u64>;
     let mut minimum_previous_presentation_delta = None::<i64>;
     let mut maximum_previous_presentation_delta = None::<i64>;
-    let mut presentation_gap_count = 0usize;
-    let mut presentation_overlap_count = 0usize;
     let mut presentation_regression_count = 0usize;
     let mut duration_change_count = 0usize;
     let mut composition_time_offset_change_count = 0usize;
@@ -18976,13 +14631,6 @@ fn imported_track_to_direct_ingest_report(track: &ImportedTrack) -> DirectIngest
             {
                 presentation_regression_count += 1;
             }
-            if let Some(previous_end_time) = previous_presentation_end_time {
-                if presentation_time > previous_end_time {
-                    presentation_gap_count += 1;
-                } else if presentation_time < previous_end_time {
-                    presentation_overlap_count += 1;
-                }
-            }
             if let Some(duration) = previous_duration
                 && sample.duration != duration
             {
@@ -19009,12 +14657,16 @@ fn imported_track_to_direct_ingest_report(track: &ImportedTrack) -> DirectIngest
             previous_decode_time = Some(decode_time);
             decode_time += u64::from(sample.duration);
             previous_presentation_time = Some(presentation_time);
-            previous_presentation_end_time = Some(presentation_end_time);
             previous_duration = Some(sample.duration);
             previous_composition_time_offset = Some(sample.composition_time_offset);
             report
         })
         .collect::<Vec<_>>();
+    let (presentation_gap_count, presentation_overlap_count) = presentation_discontinuities(
+        samples
+            .iter()
+            .map(|sample| (sample.presentation_time, sample.presentation_end_time)),
+    );
     let total_duration = track
         .samples
         .iter()
@@ -19145,35 +14797,37 @@ fn imported_track_to_direct_ingest_report(track: &ImportedTrack) -> DirectIngest
 
 fn source_catalog_to_direct_ingest_reports(
     sources: &SourceCatalog,
-) -> Vec<DirectIngestStagedSourceReport> {
+) -> Result<Vec<DirectIngestStagedSourceReport>, MuxError> {
     sources
         .specs
         .iter()
         .enumerate()
-        .map(|(source_index, spec)| match spec {
-            SourceSpec::File(path) => DirectIngestStagedSourceReport {
-                source_index,
-                path: path.clone(),
-                segmented: false,
-                total_size: std::fs::metadata(path)
-                    .map(|metadata| metadata.len())
-                    .unwrap_or(0),
-                segment_count: None,
-                segments: None,
-            },
-            SourceSpec::Segmented(spec) => DirectIngestStagedSourceReport {
-                source_index,
-                path: spec.path.clone(),
-                segmented: true,
-                total_size: spec.total_size,
-                segment_count: Some(spec.segments.len()),
-                segments: Some(
-                    spec.segments
-                        .iter()
-                        .map(source_segment_to_direct_ingest_report)
-                        .collect(),
-                ),
-            },
+        .map(|(source_index, spec)| {
+            Ok(match spec {
+                SourceSpec::File(path) => DirectIngestStagedSourceReport {
+                    source_index,
+                    path: path.clone(),
+                    segmented: false,
+                    total_size: std::fs::metadata(path)
+                        .map(|metadata| metadata.len())
+                        .map_err(|error| mux_io_at_path("inspect mux source", path, error))?,
+                    segment_count: None,
+                    segments: None,
+                },
+                SourceSpec::Segmented(spec) => DirectIngestStagedSourceReport {
+                    source_index,
+                    path: spec.path.clone(),
+                    segmented: true,
+                    total_size: spec.total_size,
+                    segment_count: Some(spec.segments.len()),
+                    segments: Some(
+                        spec.segments
+                            .iter()
+                            .map(source_segment_to_direct_ingest_report)
+                            .collect(),
+                    ),
+                },
+            })
         })
         .collect()
 }
@@ -19181,7 +14835,7 @@ fn source_catalog_to_direct_ingest_reports(
 #[cfg(feature = "async")]
 async fn source_catalog_to_direct_ingest_reports_async(
     sources: &SourceCatalog,
-) -> Vec<DirectIngestStagedSourceReport> {
+) -> Result<Vec<DirectIngestStagedSourceReport>, MuxError> {
     let mut reports = Vec::with_capacity(sources.specs.len());
     for (source_index, spec) in sources.specs.iter().enumerate() {
         reports.push(match spec {
@@ -19192,7 +14846,7 @@ async fn source_catalog_to_direct_ingest_reports_async(
                 total_size: tokio::fs::metadata(path)
                     .await
                     .map(|metadata| metadata.len())
-                    .unwrap_or(0),
+                    .map_err(|error| mux_io_at_path("inspect mux source", path, error))?,
                 segment_count: None,
                 segments: None,
             },
@@ -19211,7 +14865,7 @@ async fn source_catalog_to_direct_ingest_reports_async(
             },
         });
     }
-    reports
+    Ok(reports)
 }
 
 struct DirectIngestInspectionState {
@@ -19229,6 +14883,33 @@ pub(in crate::mux) fn inspect_direct_ingest_packets_sync(
     path: &Path,
 ) -> Result<DirectIngestPacketReport, MuxError> {
     direct_ingest_packet_report_sync(inspect_direct_ingest_state_sync(path)?)
+}
+
+fn missing_samples_note(track_id: u32, count: usize) -> String {
+    super::inspect::ImportWarning::MissingSamples { track_id, count }.to_string()
+}
+
+fn inspect_import_notes(tracks: &[TrackCandidate]) -> Option<String> {
+    let mut notes = Vec::new();
+    for track in tracks {
+        let policy = track.mux_policy;
+        if policy.unavailable_samples != 0 {
+            notes.push(missing_samples_note(
+                track.track_id,
+                policy.unavailable_samples,
+            ));
+        }
+        if let Some(role) = policy.audio_role {
+            notes.push(format!("track {} audio role: {role}", track.track_id));
+        }
+        if let Some(rate) = policy.declared_max_bitrate {
+            notes.push(format!(
+                "track {} declared maximum bitrate: {rate} bps",
+                track.track_id
+            ));
+        }
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 fn inspect_direct_ingest_state_sync(path: &Path) -> Result<DirectIngestInspectionState, MuxError> {
@@ -19251,6 +14932,7 @@ fn inspect_direct_ingest_state_sync(path: &Path) -> Result<DirectIngestInspectio
         DetectedPathTrackKind::Mp4 => {
             let mut cache = BTreeMap::new();
             let source = load_mp4_source_sync(&absolute, &mut cache, &mut sources)?;
+            report.note = inspect_import_notes(&source.tracks);
             report.tracks = source
                 .tracks
                 .iter()
@@ -19269,6 +14951,7 @@ fn inspect_direct_ingest_state_sync(path: &Path) -> Result<DirectIngestInspectio
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Dash) => {
             let mut cache = BTreeMap::new();
             let source = load_dash_source_sync(&absolute, &mut cache, &mut sources)?;
+            report.note = inspect_import_notes(&source.tracks);
             report.tracks = source
                 .tracks
                 .iter()
@@ -19326,6 +15009,7 @@ fn inspect_direct_ingest_state_sync(path: &Path) -> Result<DirectIngestInspectio
         DetectedPathTrackKind::Container(DetectedContainerPathKind::TransportStream) => {
             let mut cache = BTreeMap::new();
             let source = load_transport_stream_source_sync(&absolute, &mut cache, &mut sources)?;
+            report.note = inspect_import_notes(&source.tracks);
             report.tracks = source
                 .tracks
                 .iter()
@@ -19355,6 +15039,10 @@ fn inspect_direct_ingest_state_sync(path: &Path) -> Result<DirectIngestInspectio
         DetectedPathTrackKind::Mp4ImportOnly(_) | DetectedPathTrackKind::Unknown => {}
     }
     report.track_count = report.tracks.len();
+    if report.tracks.is_empty() && report.supports_flat_mux {
+        report.supports_flat_mux = false;
+        report.note = Some(super::inspect::ImportWarning::NoTracks.to_string());
+    }
     report.total_sample_count = report.tracks.iter().map(|track| track.sample_count).sum();
     report.total_sync_sample_count = report
         .tracks
@@ -19366,7 +15054,7 @@ fn inspect_direct_ingest_state_sync(path: &Path) -> Result<DirectIngestInspectio
         .iter()
         .map(|track| track.total_payload_size)
         .sum();
-    report.staged_sources = source_catalog_to_direct_ingest_reports(&sources);
+    report.staged_sources = source_catalog_to_direct_ingest_reports(&sources)?;
     Ok(DirectIngestInspectionState { report, sources })
 }
 
@@ -19382,6 +15070,23 @@ pub(in crate::mux) async fn inspect_direct_ingest_packets_async(
     path: &Path,
 ) -> Result<DirectIngestPacketReport, MuxError> {
     direct_ingest_packet_report_async(inspect_direct_ingest_state_async(path).await?).await
+}
+
+#[cfg(feature = "async")]
+async fn inspect_candidates(
+    tracks: Vec<TrackCandidate>,
+) -> Result<Vec<DirectIngestTrackReport>, MuxError> {
+    let count = tracks.iter().map(|t| t.samples.len()).sum::<usize>();
+    let build = move || {
+        tracks
+            .iter()
+            .map(track_candidate_to_direct_ingest_report)
+            .collect()
+    };
+    if count >= super::OFFLOAD_SAMPLES {
+        return Ok(crate::async_io::run_cpu_job(build).await?);
+    }
+    Ok(build())
 }
 
 #[cfg(feature = "async")]
@@ -19406,100 +15111,92 @@ async fn inspect_direct_ingest_state_async(
     match detected_kind {
         DetectedPathTrackKind::Mp4 => {
             let mut cache = BTreeMap::new();
-            let source = load_mp4_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_mp4_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.note = inspect_import_notes(&source.tracks);
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Avi) => {
             let mut cache = BTreeMap::new();
-            let source = load_avi_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_avi_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Dash) => {
             let mut cache = BTreeMap::new();
-            let source = load_dash_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_dash_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.note = inspect_import_notes(&source.tracks);
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Ghi)
         | DetectedPathTrackKind::Container(DetectedContainerPathKind::Gsf) => {}
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Nhml) => {
             let mut cache = BTreeMap::new();
-            let source = load_nhml_source_async(
+            load_nhml_source_async(
                 &absolute,
                 DetectedNhmlSidecarKind::Nhml,
                 &mut cache,
                 &mut sources,
             )
             .await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Nhnt) => {
             let mut cache = BTreeMap::new();
-            let source = load_nhml_source_async(
+            load_nhml_source_async(
                 &absolute,
                 DetectedNhmlSidecarKind::Nhnt,
                 &mut cache,
                 &mut sources,
             )
             .await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::ProgramStream) => {
             let mut cache = BTreeMap::new();
-            let source =
-                load_program_stream_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_program_stream_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::Saf) => {
             let mut cache = BTreeMap::new();
-            let source = load_saf_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_saf_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::TransportStream) => {
             let mut cache = BTreeMap::new();
-            let source =
-                load_transport_stream_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_transport_stream_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.note = inspect_import_notes(&source.tracks);
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Container(DetectedContainerPathKind::VobSub) => {
             let mut cache = BTreeMap::new();
-            let source = load_vobsub_source_async(&absolute, &mut cache, &mut sources).await?;
-            report.tracks = source
-                .tracks
-                .iter()
-                .map(track_candidate_to_direct_ingest_report)
-                .collect();
+            load_vobsub_source_async(&absolute, &mut cache, &mut sources).await?;
+            let source = cache
+                .remove(&absolute)
+                .ok_or_else(|| io::Error::other("missing inspection source"))?;
+            report.tracks = inspect_candidates(source.tracks).await?;
         }
         DetectedPathTrackKind::Raw(codec) => {
             let imported = import_detected_raw_codec_async(
@@ -19509,13 +15206,21 @@ async fn inspect_direct_ingest_state_async(
                 &mut sources,
             )
             .await?;
-            report
-                .tracks
-                .push(imported_track_to_direct_ingest_report(&imported));
+            let large = imported.samples.len() >= super::OFFLOAD_SAMPLES;
+            let build = move || imported_track_to_direct_ingest_report(&imported);
+            report.tracks.push(if large {
+                crate::async_io::run_cpu_job(build).await?
+            } else {
+                build()
+            });
         }
         DetectedPathTrackKind::Mp4ImportOnly(_) | DetectedPathTrackKind::Unknown => {}
     }
     report.track_count = report.tracks.len();
+    if report.tracks.is_empty() && report.supports_flat_mux {
+        report.supports_flat_mux = false;
+        report.note = Some(super::inspect::ImportWarning::NoTracks.to_string());
+    }
     report.total_sample_count = report.tracks.iter().map(|track| track.sample_count).sum();
     report.total_sync_sample_count = report
         .tracks
@@ -19527,7 +15232,7 @@ async fn inspect_direct_ingest_state_async(
         .iter()
         .map(|track| track.total_payload_size)
         .sum();
-    report.staged_sources = source_catalog_to_direct_ingest_reports_async(&sources).await;
+    report.staged_sources = source_catalog_to_direct_ingest_reports_async(&sources).await?;
     Ok(DirectIngestInspectionState { report, sources })
 }
 
@@ -19540,7 +15245,9 @@ fn direct_ingest_packet_report_sync(
         .iter()
         .map(SyncMuxSource::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut packets = Vec::new();
+    let mut packets = Vec::with_capacity(report.total_sample_count);
+    let mut positions = vec![None; source_readers.len()];
+    let mut buffer = vec![0; 64 * 1024];
     let mut minimum_sync_packet_distance = None::<u32>;
     let mut maximum_sync_packet_distance = None::<u32>;
     for track in &report.tracks {
@@ -19564,6 +15271,8 @@ fn direct_ingest_packet_report_sync(
         for (packet_index, sample) in track.samples.iter().enumerate() {
             let payload_crc32 = crc32_from_sync_source(
                 &mut source_readers[sample.source_index],
+                &mut positions[sample.source_index],
+                &mut buffer,
                 sample.data_offset,
                 sample.data_size,
             )?;
@@ -19593,194 +15302,12 @@ fn direct_ingest_packet_report_sync(
             previous_presentation_time = Some(sample.presentation_time);
         }
     }
-    let sync_packet_count = packets
-        .iter()
-        .filter(|packet| packet.is_sync_sample)
-        .count();
-    let starts_with_sync_packet = packets
-        .first()
-        .map(|packet| packet.is_sync_sample)
-        .unwrap_or(false);
-    let total_payload_size = packets
-        .iter()
-        .map(|packet| u64::from(packet.data_size))
-        .sum::<u64>();
-    let (minimum_packet_size, maximum_packet_size) =
-        u32_bounds(packets.iter().map(|packet| packet.data_size));
-    let average_non_sync_packet_size = {
-        let mut total = 0_u64;
-        let mut count = 0_u64;
-        for packet in &packets {
-            if packet.is_sync_sample {
-                continue;
-            }
-            total = total.saturating_add(u64::from(packet.data_size));
-            count = count.saturating_add(1);
-        }
-        total.checked_div(count)
-    };
-    let (minimum_sync_packet_size, maximum_sync_packet_size, average_sync_packet_size) = {
-        let sync_sizes = packets
-            .iter()
-            .filter(|packet| packet.is_sync_sample)
-            .map(|packet| packet.data_size);
-        let (minimum, maximum) = u32_bounds(sync_sizes.clone());
-        let mut total = 0_u64;
-        let mut count = 0_u64;
-        for size in sync_sizes {
-            total = total.saturating_add(u64::from(size));
-            count = count.saturating_add(1);
-        }
-        let average = total.checked_div(count);
-        (minimum, maximum, average)
-    };
-    let (minimum_packet_duration, maximum_packet_duration) =
-        u32_bounds(packets.iter().map(|packet| packet.duration));
-    let (minimum_previous_decode_delta, maximum_previous_decode_delta) = u64_bounds(
-        packets
-            .iter()
-            .filter_map(|packet| packet.previous_decode_delta),
-    );
-    let (minimum_composition_time_offset, maximum_composition_time_offset) =
-        i32_bounds(packets.iter().map(|packet| packet.composition_time_offset));
-    let (minimum_presentation_time, maximum_presentation_end_time) = i64_bounds(
-        packets
-            .iter()
-            .flat_map(|packet| [packet.presentation_time, packet.presentation_end_time]),
-    );
-    let (minimum_previous_presentation_delta, maximum_previous_presentation_delta) = i64_bounds(
-        packets
-            .iter()
-            .filter_map(|packet| packet.previous_presentation_delta),
-    );
-    let mut presentation_gap_count = 0usize;
-    let mut presentation_overlap_count = 0usize;
-    let mut presentation_regression_count = 0usize;
-    let mut duration_change_count = 0usize;
-    let mut composition_time_offset_change_count = 0usize;
-    for track in &report.tracks {
-        for window in track.samples.windows(2) {
-            let previous = &window[0];
-            let current = &window[1];
-            if current.presentation_time < previous.presentation_time {
-                presentation_regression_count += 1;
-            }
-            if current.presentation_time > previous.presentation_end_time {
-                presentation_gap_count += 1;
-            } else if current.presentation_time < previous.presentation_end_time {
-                presentation_overlap_count += 1;
-            }
-            if current.duration != previous.duration {
-                duration_change_count += 1;
-            }
-            if current.composition_time_offset != previous.composition_time_offset {
-                composition_time_offset_change_count += 1;
-            }
-        }
-    }
-    let (
-        minimum_sync_packet_decode_delta,
-        maximum_sync_packet_decode_delta,
-        average_sync_packet_decode_delta,
-    ) = {
-        let mut previous_sync_decode_time = None::<u64>;
-        let mut minimum = None::<u64>;
-        let mut maximum = None::<u64>;
-        let mut total = 0_u64;
-        let mut count = 0_u64;
-        for packet in &packets {
-            if !packet.is_sync_sample {
-                continue;
-            }
-            if let Some(previous_decode_time) = previous_sync_decode_time {
-                let delta = packet.decode_time.saturating_sub(previous_decode_time);
-                minimum = Some(minimum.map_or(delta, |current| current.min(delta)));
-                maximum = Some(maximum.map_or(delta, |current| current.max(delta)));
-                total = total.saturating_add(delta);
-                count = count.saturating_add(1);
-            }
-            previous_sync_decode_time = Some(packet.decode_time);
-        }
-        let average = total.checked_div(count);
-        (minimum, maximum, average)
-    };
-    let average_sync_packet_distance = {
-        let mut previous_sync_index = None::<usize>;
-        let mut total = 0_u64;
-        let mut count = 0_u64;
-        for (index, packet) in packets.iter().enumerate() {
-            if !packet.is_sync_sample {
-                continue;
-            }
-            if let Some(previous_index) = previous_sync_index {
-                let distance =
-                    u64::try_from(index.saturating_sub(previous_index)).unwrap_or(u64::MAX);
-                total = total.saturating_add(distance);
-                count = count.saturating_add(1);
-            }
-            previous_sync_index = Some(index);
-        }
-        total.checked_div(count)
-    };
-    let (
-        first_sync_packet_track_id,
-        first_sync_packet_index,
-        last_sync_packet_track_id,
-        last_sync_packet_index,
-        first_sync_decode_time,
-        last_sync_decode_time,
-        first_sync_presentation_time,
-        last_sync_presentation_time,
-    ) = sync_packet_anchor_summary(&packets);
-    Ok(DirectIngestPacketReport {
-        input_path: report.input_path,
-        detected_kind: report.detected_kind,
-        supports_flat_mux: report.supports_flat_mux,
-        note: report.note,
-        track_count: report.track_count,
-        packet_count: packets.len(),
-        sync_packet_count,
-        starts_with_sync_packet,
-        total_payload_size,
-        minimum_packet_size,
-        maximum_packet_size,
-        minimum_sync_packet_size,
-        maximum_sync_packet_size,
-        average_sync_packet_size,
-        average_non_sync_packet_size,
-        minimum_packet_duration,
-        maximum_packet_duration,
-        minimum_previous_decode_delta,
-        maximum_previous_decode_delta,
-        minimum_composition_time_offset,
-        maximum_composition_time_offset,
-        minimum_presentation_time,
-        maximum_presentation_end_time,
-        minimum_previous_presentation_delta,
-        maximum_previous_presentation_delta,
-        presentation_gap_count,
-        presentation_overlap_count,
-        presentation_regression_count,
-        duration_change_count,
-        composition_time_offset_change_count,
+    finish_packet_report(
+        report,
+        packets,
         minimum_sync_packet_distance,
         maximum_sync_packet_distance,
-        average_sync_packet_distance,
-        minimum_sync_packet_decode_delta,
-        maximum_sync_packet_decode_delta,
-        average_sync_packet_decode_delta,
-        first_sync_packet_track_id,
-        first_sync_packet_index,
-        last_sync_packet_track_id,
-        last_sync_packet_index,
-        first_sync_decode_time,
-        last_sync_decode_time,
-        first_sync_presentation_time,
-        last_sync_presentation_time,
-        tracks: report.tracks,
-        staged_sources: report.staged_sources,
-        packets,
-    })
+    )
 }
 
 #[cfg(feature = "async")]
@@ -19792,7 +15319,9 @@ async fn direct_ingest_packet_report_async(
     for spec in &sources.specs {
         source_readers.push(AsyncMuxSource::open(spec).await?);
     }
-    let mut packets = Vec::new();
+    let mut packets = Vec::with_capacity(report.total_sample_count);
+    let mut positions = vec![None; source_readers.len()];
+    let mut buffer = vec![0; 64 * 1024];
     let mut minimum_sync_packet_distance = None::<u32>;
     let mut maximum_sync_packet_distance = None::<u32>;
     for track in &report.tracks {
@@ -19816,6 +15345,8 @@ async fn direct_ingest_packet_report_async(
         for (packet_index, sample) in track.samples.iter().enumerate() {
             let payload_crc32 = crc32_from_async_source(
                 &mut source_readers[sample.source_index],
+                &mut positions[sample.source_index],
+                &mut buffer,
                 sample.data_offset,
                 sample.data_size,
             )
@@ -19846,6 +15377,31 @@ async fn direct_ingest_packet_report_async(
             previous_presentation_time = Some(sample.presentation_time);
         }
     }
+    if packets.len() >= super::OFFLOAD_SAMPLES {
+        return crate::async_io::run_cpu_job(move || {
+            finish_packet_report(
+                report,
+                packets,
+                minimum_sync_packet_distance,
+                maximum_sync_packet_distance,
+            )
+        })
+        .await?;
+    }
+    finish_packet_report(
+        report,
+        packets,
+        minimum_sync_packet_distance,
+        maximum_sync_packet_distance,
+    )
+}
+
+fn finish_packet_report(
+    report: DirectIngestReport,
+    packets: Vec<DirectIngestPacketEntry>,
+    minimum_sync_packet_distance: Option<u32>,
+    maximum_sync_packet_distance: Option<u32>,
+) -> Result<DirectIngestPacketReport, MuxError> {
     let sync_packet_count = packets
         .iter()
         .filter(|packet| packet.is_sync_sample)
@@ -19906,31 +15462,31 @@ async fn direct_ingest_packet_report_async(
             .iter()
             .filter_map(|packet| packet.previous_presentation_delta),
     );
-    let mut presentation_gap_count = 0usize;
-    let mut presentation_overlap_count = 0usize;
-    let mut presentation_regression_count = 0usize;
-    let mut duration_change_count = 0usize;
-    let mut composition_time_offset_change_count = 0usize;
-    for track in &report.tracks {
-        for window in track.samples.windows(2) {
-            let previous = &window[0];
-            let current = &window[1];
-            if current.presentation_time < previous.presentation_time {
-                presentation_regression_count += 1;
-            }
-            if current.presentation_time > previous.presentation_end_time {
-                presentation_gap_count += 1;
-            } else if current.presentation_time < previous.presentation_end_time {
-                presentation_overlap_count += 1;
-            }
-            if current.duration != previous.duration {
-                duration_change_count += 1;
-            }
-            if current.composition_time_offset != previous.composition_time_offset {
-                composition_time_offset_change_count += 1;
-            }
-        }
-    }
+    let presentation_gap_count = report
+        .tracks
+        .iter()
+        .map(|track| track.presentation_gap_count)
+        .sum();
+    let presentation_overlap_count = report
+        .tracks
+        .iter()
+        .map(|track| track.presentation_overlap_count)
+        .sum();
+    let presentation_regression_count = report
+        .tracks
+        .iter()
+        .map(|track| track.presentation_regression_count)
+        .sum();
+    let duration_change_count = report
+        .tracks
+        .iter()
+        .map(|track| track.duration_change_count)
+        .sum();
+    let composition_time_offset_change_count = report
+        .tracks
+        .iter()
+        .map(|track| track.composition_time_offset_change_count)
+        .sum();
     let (
         minimum_sync_packet_decode_delta,
         maximum_sync_packet_decode_delta,
@@ -20038,13 +15594,16 @@ async fn direct_ingest_packet_report_async(
 
 fn crc32_from_sync_source(
     source: &mut SyncMuxSource,
+    position: &mut Option<u64>,
+    buffer: &mut [u8],
     offset: u64,
     size: u32,
 ) -> Result<u32, MuxError> {
-    source.seek(SeekFrom::Start(offset))?;
-    let mut remaining =
-        usize::try_from(size).map_err(|_| MuxError::LayoutOverflow("packet size"))?;
-    let mut buffer = [0_u8; 8192];
+    if *position != Some(offset) {
+        source.seek(SeekFrom::Start(offset))?;
+    }
+    *position = offset.checked_add(u64::from(size));
+    let mut remaining = size as usize;
     let mut crc = 0xFFFF_FFFF_u32;
     while remaining != 0 {
         let to_read = remaining.min(buffer.len());
@@ -20058,16 +15617,20 @@ fn crc32_from_sync_source(
 #[cfg(feature = "async")]
 async fn crc32_from_async_source(
     source: &mut AsyncMuxSource,
+    position: &mut Option<u64>,
+    buffer: &mut [u8],
     offset: u64,
     size: u32,
 ) -> Result<u32, MuxError> {
-    source.seek(SeekFrom::Start(offset)).await?;
-    let mut remaining =
-        usize::try_from(size).map_err(|_| MuxError::LayoutOverflow("packet size"))?;
-    let mut buffer = [0_u8; 8192];
+    if *position != Some(offset) {
+        source.seek(SeekFrom::Start(offset)).await?;
+    }
+    *position = offset.checked_add(u64::from(size));
+    let mut remaining = size as usize;
     let mut crc = 0xFFFF_FFFF_u32;
     while remaining != 0 {
         let to_read = remaining.min(buffer.len());
+        tokio::task::consume_budget().await;
         source.read_exact(&mut buffer[..to_read]).await?;
         crc = update_crc32(crc, &buffer[..to_read]);
         remaining -= to_read;
@@ -20076,15 +15639,23 @@ async fn crc32_from_async_source(
 }
 
 fn update_crc32(mut crc: u32, bytes: &[u8]) -> u32 {
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut value = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                value = (value >> 1) ^ if value & 1 == 0 { 0 } else { 0xEDB8_8320 };
+                bit += 1;
+            }
+            table[i] = value;
+            i += 1;
         }
+        table
+    };
+    for &byte in bytes {
+        crc = (crc >> 8) ^ TABLE[usize::from(crc as u8 ^ byte)];
     }
     crc
 }
@@ -20442,6 +16013,8 @@ pub(in crate::mux) fn build_generic_audio_sample_entry_box(
     sample_size: u16,
     child_boxes: &[Vec<u8>],
 ) -> Result<Vec<u8>, MuxError> {
+    let mut children = child_boxes.concat();
+    let rate_field = super::mp4::encode_audio_sample_rate(sample_rate, &mut children)?;
     super::mp4::encode_typed_box(
         &AudioSampleEntry {
             sample_entry: SampleEntry {
@@ -20450,10 +16023,10 @@ pub(in crate::mux) fn build_generic_audio_sample_entry_box(
             },
             channel_count,
             sample_size,
-            sample_rate: sample_rate << 16,
+            sample_rate: rate_field,
             ..AudioSampleEntry::default()
         },
-        &child_boxes.concat(),
+        &children,
     )
 }
 
@@ -20953,6 +16526,36 @@ where
     Ok(preserved)
 }
 
+fn initial_sample_sizes(
+    path: &Path,
+    track_id: u32,
+    stsz: Option<Stsz>,
+    compact: &[Vec<u8>],
+) -> Result<Vec<u32>, MuxError> {
+    match (stsz, compact) {
+        (Some(stsz), []) => expand_sample_sizes(&stsz, path, track_id),
+        (None, [bytes]) => crate::sample_size::decode_compact_sizes(bytes).map_err(|message| {
+            MuxError::UnsupportedTrackImport {
+                spec: path.display().to_string(),
+                message: format!("track {track_id} {message}"),
+            }
+        }),
+        (stsz, compact) => Err(MuxError::UnsupportedTrackImport {
+            spec: path.display().to_string(),
+            message: match (stsz, compact.len()) {
+                (Some(_), 1) => {
+                    format!("track {track_id} exposes both stsz and stz2 sample size tables")
+                }
+                (Some(_), n) => {
+                    format!("track {track_id} exposes stsz plus {n} compact sample size tables")
+                }
+                (None, 0) => format!("track {track_id} is missing a sample size table"),
+                (None, n) => format!("track {track_id} exposes {n} compact sample size tables"),
+            },
+        }),
+    }
+}
+
 fn expand_sample_sizes(stsz: &Stsz, path: &Path, track_id: u32) -> Result<Vec<u32>, MuxError> {
     if stsz.sample_size != 0 {
         return Ok(vec![stsz.sample_size; stsz.sample_count as usize]);
@@ -20976,153 +16579,6 @@ fn expand_sample_sizes(stsz: &Stsz, path: &Path, track_id: u32) -> Result<Vec<u3
             })
         })
         .collect()
-}
-
-fn parse_compact_sample_sizes(
-    stz2_bytes: &[u8],
-    path: &Path,
-    track_id: u32,
-) -> Result<Vec<u32>, MuxError> {
-    let payload = compact_sample_size_payload(stz2_bytes, path, track_id)?;
-    if payload.len() < 12 {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has a truncated stz2 sample size table"),
-        });
-    }
-    if payload[0] != 0 {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!(
-                "track {track_id} uses unsupported stz2 version {}",
-                payload[0]
-            ),
-        });
-    }
-    let field_size = payload[7];
-    let sample_count = usize::try_from(u32::from_be_bytes([
-        payload[8],
-        payload[9],
-        payload[10],
-        payload[11],
-    ]))
-    .map_err(|_| MuxError::LayoutOverflow("compact sample size count"))?;
-    let data = &payload[12..];
-    let expected_data_len = compact_sample_size_data_len(field_size, sample_count, path, track_id)?;
-    if data.len() != expected_data_len {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!(
-                "track {track_id} has stz2 sample_count {sample_count} with {} size bytes",
-                data.len()
-            ),
-        });
-    }
-
-    let mut sample_sizes = Vec::with_capacity(sample_count);
-    match field_size {
-        4 => {
-            for (index, byte) in data.iter().copied().enumerate() {
-                if sample_sizes.len() == sample_count {
-                    break;
-                }
-                sample_sizes.push(u32::from(byte >> 4));
-                if sample_sizes.len() != sample_count {
-                    sample_sizes.push(u32::from(byte & 0x0F));
-                } else if byte & 0x0F != 0 {
-                    return Err(MuxError::UnsupportedTrackImport {
-                        spec: path.display().to_string(),
-                        message: format!(
-                            "track {track_id} has a non-zero unused stz2 nibble at byte {index}"
-                        ),
-                    });
-                }
-            }
-        }
-        8 => sample_sizes.extend(data.iter().map(|size| u32::from(*size))),
-        16 => {
-            for bytes in data.chunks_exact(2) {
-                sample_sizes.push(u32::from(u16::from_be_bytes([bytes[0], bytes[1]])));
-            }
-        }
-        _ => unreachable!(),
-    }
-    Ok(sample_sizes)
-}
-
-fn compact_sample_size_payload<'a>(
-    stz2_bytes: &'a [u8],
-    path: &Path,
-    track_id: u32,
-) -> Result<&'a [u8], MuxError> {
-    if stz2_bytes.len() < 8 {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has a truncated stz2 box header"),
-        });
-    }
-    let box_size = u32::from_be_bytes([stz2_bytes[0], stz2_bytes[1], stz2_bytes[2], stz2_bytes[3]]);
-    if stz2_bytes[4..8] != *b"stz2" {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has a malformed stz2 sample size table"),
-        });
-    }
-    let (declared_size, payload_offset) = if box_size == 1 {
-        if stz2_bytes.len() < 16 {
-            return Err(MuxError::UnsupportedTrackImport {
-                spec: path.display().to_string(),
-                message: format!("track {track_id} has a truncated largesize stz2 header"),
-            });
-        }
-        (
-            u64::from_be_bytes([
-                stz2_bytes[8],
-                stz2_bytes[9],
-                stz2_bytes[10],
-                stz2_bytes[11],
-                stz2_bytes[12],
-                stz2_bytes[13],
-                stz2_bytes[14],
-                stz2_bytes[15],
-            ]),
-            16,
-        )
-    } else {
-        (u64::from(box_size), 8)
-    };
-    if declared_size != u64::try_from(stz2_bytes.len()).unwrap_or(u64::MAX) {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has an inconsistent stz2 box size"),
-        });
-    }
-    if declared_size < u64::try_from(payload_offset).unwrap_or(u64::MAX) {
-        return Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} has an invalid stz2 box size"),
-        });
-    }
-    Ok(&stz2_bytes[payload_offset..])
-}
-
-fn compact_sample_size_data_len(
-    field_size: u8,
-    sample_count: usize,
-    path: &Path,
-    track_id: u32,
-) -> Result<usize, MuxError> {
-    match field_size {
-        4 => Ok(sample_count.div_ceil(2)),
-        8 => Ok(sample_count),
-        16 => sample_count
-            .checked_mul(2)
-            .ok_or(MuxError::LayoutOverflow("compact sample size payload")),
-        _ => Err(MuxError::UnsupportedTrackImport {
-            spec: path.display().to_string(),
-            message: format!("track {track_id} uses unsupported stz2 field size {field_size}"),
-        }),
-    }
 }
 
 fn expand_sample_durations(
@@ -21725,15 +17181,7 @@ fn imported_mp4_avc_nal_is_intra_slice(nal: &[u8]) -> bool {
 }
 
 fn decode_mdhd_language(encoded: [u8; 3]) -> [u8; 3] {
-    let mut decoded = [b'u', b'n', b'd'];
-    for (index, value) in encoded.into_iter().enumerate() {
-        decoded[index] = if (1..=26).contains(&value) {
-            value + b'`'
-        } else {
-            b"und"[index]
-        };
-    }
-    decoded
+    crate::probe::media_language(encoded)
 }
 
 fn scale_track_time_to_movie(
@@ -22117,3 +17565,7 @@ pub(in crate::mux) async fn read_spans_async(
     Ok(bytes)
 }
 use crate::probe::detect_aac_profile;
+
+#[cfg(test)]
+#[path = "../../tests/unit/mux/import.rs"]
+mod tests;

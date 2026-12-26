@@ -884,7 +884,7 @@ fn build_vobsub_track_sync(
         let data_offset = total_size;
         segments.push(SegmentedMuxSourceSegment {
             logical_offset: total_size,
-            data: SegmentedMuxSourceSegmentData::Bytes(NULL_SUBPICTURE.to_vec()),
+            data: SegmentedMuxSourceSegmentData::Bytes(NULL_SUBPICTURE[..].into()),
         });
         total_size = total_size
             .checked_add(u64::from(data_size))
@@ -969,7 +969,7 @@ async fn build_vobsub_track_async(
         let data_offset = total_size;
         segments.push(SegmentedMuxSourceSegment {
             logical_offset: total_size,
-            data: SegmentedMuxSourceSegmentData::Bytes(NULL_SUBPICTURE.to_vec()),
+            data: SegmentedMuxSourceSegmentData::Bytes(NULL_SUBPICTURE[..].into()),
         });
         total_size = total_size
             .checked_add(u64::from(data_size))

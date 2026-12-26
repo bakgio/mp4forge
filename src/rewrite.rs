@@ -4,6 +4,10 @@
 //! a small typed API for common "find payloads at this path and mutate them" rewrite operations,
 //! including byte-slice wrappers for in-memory rewrite flows.
 
+//! When payload sizes change, supported local chunk, fragment and index offsets
+//! are relocated. Editing offsets and changing sizes in the same pass is unsupported.
+//! On failure discard the partial output, as with any streaming writer.
+
 use std::any::type_name;
 use std::error::Error;
 use std::fmt;
@@ -21,6 +25,7 @@ use crate::codec::{CodecBox, CodecError, marshal_dyn, unmarshal, unmarshal_any_w
 #[cfg(feature = "async")]
 use crate::codec::{marshal_dyn_async, unmarshal_any_with_context_async};
 use crate::header::{BoxInfo, HeaderError, SMALL_HEADER_SIZE};
+use crate::sidx::relocation::ResizePlan;
 use crate::walk::{BoxPath, PathMatch};
 use crate::writer::{Writer, WriterError};
 #[cfg(feature = "async")]
@@ -138,14 +143,18 @@ where
     let mut writer = Writer::new(writer);
     if paths.is_empty() {
         io::copy(reader, &mut writer)?;
+        writer.flush()?;
         return Ok(0);
     }
 
+    let origin = writer.stream_position()?;
     let mut rewritten_count = 0;
+    let mut sizes = ResizePlan::default();
     let mut plan = RewritePlan {
         paths,
         edit: &mut edit,
         rewritten_count: &mut rewritten_count,
+        sizes: &mut sizes,
     };
     rewrite_sequence::<R, W, T, F>(
         reader,
@@ -154,6 +163,20 @@ where
         &mut plan,
         RewriteFrame::root(),
     )?;
+    if sizes.changed() {
+        let end = writer.stream_position()?;
+        let input_end = reader.stream_position()?;
+        for edit in sizes.patches(reader).map_err(io::Error::other)? {
+            let at = origin
+                .checked_add(edit.offset)
+                .ok_or_else(|| io::Error::other("rewrite position overflow"))?;
+            writer.seek(SeekFrom::Start(at))?;
+            writer.write_all(&edit.bytes)?;
+        }
+        writer.seek(SeekFrom::Start(end))?;
+        reader.seek(SeekFrom::Start(input_end))?;
+    }
+    writer.flush()?;
     Ok(rewritten_count)
 }
 
@@ -260,14 +283,18 @@ where
     let mut writer = Writer::new(writer);
     if paths.is_empty() {
         tokio::io::copy(reader, &mut writer).await?;
+        writer.flush().await?;
         return Ok(0);
     }
 
+    let origin = writer.stream_position().await?;
     let mut rewritten_count = 0;
+    let mut sizes = ResizePlan::default();
     let mut plan = RewritePlan {
         paths,
         edit: &mut edit,
         rewritten_count: &mut rewritten_count,
+        sizes: &mut sizes,
     };
     rewrite_sequence_async::<R, W, T, F>(
         reader,
@@ -277,6 +304,24 @@ where
         RewriteFrame::root(),
     )
     .await?;
+    if sizes.changed() {
+        let end = writer.stream_position().await?;
+        let input_end = reader.stream_position().await?;
+        for edit in sizes
+            .patches_async(reader)
+            .await
+            .map_err(io::Error::other)?
+        {
+            let at = origin
+                .checked_add(edit.offset)
+                .ok_or_else(|| io::Error::other("rewrite position overflow"))?;
+            writer.seek(SeekFrom::Start(at)).await?;
+            writer.write_all(&edit.bytes).await?;
+        }
+        writer.seek(SeekFrom::Start(end)).await?;
+        reader.seek(SeekFrom::Start(input_end)).await?;
+    }
+    writer.flush().await?;
     Ok(rewritten_count)
 }
 
@@ -312,6 +357,7 @@ struct RewritePlan<'a, F> {
     paths: &'a [BoxPath],
     edit: &'a mut F,
     rewritten_count: &'a mut usize,
+    sizes: &'a mut ResizePlan,
 }
 
 fn rewrite_sequence<R, W, T, F>(
@@ -499,7 +545,7 @@ where
         .with_lookup_context(info.lookup_context())
         .with_extend_to_eof(info.extend_to_eof());
     writer.start_box(placeholder)?;
-    marshal_dyn(&mut *writer, payload.as_ref(), None).map_err(|source| {
+    let written = marshal_dyn(&mut *writer, payload.as_ref(), None).map_err(|source| {
         RewriteError::PayloadEncode {
             path: current_path.clone(),
             box_type: info.box_type(),
@@ -508,6 +554,8 @@ where
         }
     })?;
 
+    plan.sizes
+        .record(info, payload_read, written, path_match.exact_match);
     let children_offset = info.offset() + info.header_size() + payload_read;
     let (children_size, trailing_bytes) = if payload.as_any().is::<VisualSampleEntry>() {
         visual_sample_entry_children_layout(
@@ -599,7 +647,7 @@ where
         .with_lookup_context(info.lookup_context())
         .with_extend_to_eof(info.extend_to_eof());
     writer.start_box_async(placeholder).await?;
-    marshal_dyn_async(&mut *writer, payload.as_ref(), None)
+    let written = marshal_dyn_async(&mut *writer, payload.as_ref(), None)
         .await
         .map_err(|source| RewriteError::PayloadEncode {
             path: current_path.clone(),
@@ -608,6 +656,8 @@ where
             source,
         })?;
 
+    plan.sizes
+        .record(info, payload_read, written, path_match.exact_match);
     let children_offset = info.offset() + info.header_size() + payload_read;
     let (children_size, trailing_bytes) = if is_visual_sample_entry {
         visual_sample_entry_children_layout_async(
@@ -652,7 +702,7 @@ where
 {
     if path.is_empty() && info.box_type() == FTYP {
         let ftyp = decode_box::<_, Ftyp>(reader, info)?;
-        if ftyp.has_compatible_brand(QT_BRAND) {
+        if ftyp.has_brand(QT_BRAND) {
             info.set_lookup_context(info.lookup_context().with_quicktime_compatible(true));
         }
     }
@@ -679,7 +729,7 @@ where
 {
     if path.is_empty() && info.box_type() == FTYP {
         let ftyp = decode_box_async::<_, Ftyp>(reader, info).await?;
-        if ftyp.has_compatible_brand(QT_BRAND) {
+        if ftyp.has_brand(QT_BRAND) {
             info.set_lookup_context(info.lookup_context().with_quicktime_compatible(true));
         }
     }

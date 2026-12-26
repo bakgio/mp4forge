@@ -34,6 +34,23 @@ fn analyze_top_level_sidx_update_prefers_video_over_first_track() {
     let analysis = analyze_top_level_sidx_update_bytes(&input).unwrap();
 
     assert_eq!(analysis.timing_track.track_id, 2);
+    let plan = plan_top_level_sidx_update_bytes(
+        &input,
+        TopLevelSidxPlanOptions {
+            add_if_not_exists: true,
+            non_zero_ept: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let output = apply_top_level_sidx_plan_bytes(&input, &plan).unwrap();
+    let indexes = extract_box_as::<_, Sidx>(
+        &mut Cursor::new(output),
+        None,
+        BoxPath::from([fourcc("sidx")]),
+    )
+    .unwrap();
+    assert_eq!(indexes[0].reference_id, 2);
     assert_eq!(analysis.timing_track.handler_type, Some(fourcc("vide")));
     assert_eq!(analysis.timing_track.timescale, 1_000);
     assert!(analysis.placement.existing_top_level_sidxs.is_empty());
@@ -465,7 +482,7 @@ fn plan_top_level_sidx_update_matches_interleaved_fixture_payload() {
         .segments
         .iter()
         .filter(|segment| segment.track_id == 1)
-        .map(|segment| u64::from(segment.duration))
+        .map(|segment| segment.duration)
         .sum::<u64>();
 
     assert_eq!(plan.action, TopLevelSidxPlanAction::Insert);
@@ -779,6 +796,338 @@ fn build_top_level_sidx_plan_rejects_multiple_file_level_top_level_sidx_boxes() 
         error,
         SidxPlanError::UnsupportedTopLevelSidxCount { count: 2 }
     ));
+}
+
+fn index_options(non_zero_ept: bool) -> TopLevelSidxPlanOptions {
+    TopLevelSidxPlanOptions {
+        add_if_not_exists: true,
+        non_zero_ept,
+    }
+}
+
+fn one_track_init() -> Vec<u8> {
+    [
+        fragmented_ftyp(),
+        build_fragmented_moov(&[TrackSpec {
+            track_id: 1,
+            handler_type: "vide",
+            timescale: 1000,
+        }]),
+    ]
+    .concat()
+}
+
+fn fragment_with_runs(tfhd: Tfhd, decode_time: u64, runs: &[Trun]) -> Vec<u8> {
+    let mut tfdt = Tfdt::default();
+    tfdt.set_version(1);
+    tfdt.base_media_decode_time_v1 = decode_time;
+    let mut children = [
+        encode_supported_box(&tfhd, &[]),
+        encode_supported_box(&tfdt, &[]),
+    ]
+    .concat();
+    for run in runs {
+        children.extend(encode_supported_box(run, &[]));
+    }
+    encode_supported_box(&Moof, &encode_supported_box(&Traf, &children))
+}
+
+fn edited_fragments(trim: i32) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{Elst, ElstEntry};
+    let mut list = Elst::default();
+    list.entry_count = 1;
+    list.entries.push(ElstEntry {
+        media_time_v0: trim,
+        media_rate_integer: 1,
+        ..Default::default()
+    });
+    let edits = encode_raw_box(fourcc("edts"), &encode_supported_box(&list, &[]));
+    let trak = build_fragmented_trak_with_edits(
+        &TrackSpec {
+            track_id: 1,
+            handler_type: "vide",
+            timescale: 1000,
+        },
+        &edits,
+    );
+    let mut trex = Trex::default();
+    trex.track_id = 1;
+    trex.default_sample_duration = 10;
+    let mvex = encode_supported_box(&Mvex, &encode_supported_box(&trex, &[]));
+    let mut tfhd = Tfhd::default();
+    tfhd.track_id = 1;
+    let mut run = Trun::default();
+    run.sample_count = 3;
+    let first = fragment_with_runs(tfhd.clone(), 0, &[run.clone()]);
+    run.set_version(1);
+    run.set_flags(TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT);
+    run.entries = [10, -10, 0]
+        .map(|offset| TrunEntry {
+            sample_composition_time_offset_v1: offset,
+            ..Default::default()
+        })
+        .to_vec();
+    [
+        fragmented_ftyp(),
+        encode_supported_box(&Moov, &[trak, mvex].concat()),
+        segment_styp(),
+        first,
+        encode_raw_box(fourcc("mdat"), &[1, 2]),
+        segment_styp(),
+        fragment_with_runs(tfhd, 30, &[run]),
+        encode_raw_box(fourcc("mdat"), &[3, 4]),
+    ]
+    .concat()
+}
+
+#[test]
+fn refreshed_index_clips_only_presented_ticks_and_preserves_decode_time() {
+    let input = edited_fragments(15);
+    let plan = plan_top_level_sidx_update_bytes(&input, index_options(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.sidx.earliest_presentation_time(), 0);
+    assert_eq!(plan.sidx.references[0].subsegment_duration, 15);
+    assert_eq!(plan.entries[0].segment.first_sap_time, Some(0));
+    assert_eq!(plan.sidx.references[1].subsegment_duration, 30);
+    assert_eq!(plan.entries[1].segment.base_decode_time, 30);
+    assert_eq!(plan.entries[1].segment.presentation_time, 15);
+    assert_eq!(plan.sidx.references[1].sap_delta_time, 10);
+    let later = analyze_top_level_sidx_update_bytes(&edited_fragments(36)).unwrap();
+    assert_eq!(later.segments[0].duration, 0);
+    assert_eq!(later.segments[0].first_sap_time, None);
+    assert_eq!(later.segments[1].duration, 24);
+    assert_eq!(later.segments[1].first_sap_time, Some(4));
+    let empty_edit = analyze_top_level_sidx_update_bytes(&edited_fragments(-1)).unwrap();
+    assert_eq!(empty_edit.segments[0].duration, 30);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn refreshed_index_applies_the_same_leading_edit_as_sync() {
+    let input = edited_fragments(15);
+    let plan = plan_top_level_sidx_update_async(&mut Cursor::new(&input), index_options(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        plan,
+        plan_top_level_sidx_update_bytes(&input, index_options(true)).unwrap()
+    );
+}
+
+#[test]
+fn refreshed_index_tracks_reordered_samples_and_delayed_access_across_runs() {
+    use mp4forge::boxes::iso14496_12::{
+        TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT, TRUN_FIRST_SAMPLE_FLAGS_PRESENT,
+    };
+    let mut tfhd = Tfhd::default();
+    tfhd.track_id = 1;
+    tfhd.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT);
+    tfhd.default_sample_duration = 10;
+    tfhd.default_sample_flags = 0x0101_0000;
+    let mut first = Trun::default();
+    first.sample_count = 1;
+    let mut second = Trun::default();
+    second.set_version(1);
+    second.set_flags(TRUN_FIRST_SAMPLE_FLAGS_PRESENT | TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT);
+    second.sample_count = 2;
+    second.entries = vec![
+        TrunEntry::default(),
+        TrunEntry {
+            sample_composition_time_offset_v1: -35,
+            ..Default::default()
+        },
+    ];
+    let input = [
+        one_track_init(),
+        fragment_with_runs(tfhd, 10, &[first, second]),
+        encode_raw_box(fourcc("mdat"), &[]),
+    ]
+    .concat();
+    let analysis = analyze_top_level_sidx_update_bytes(&input).unwrap();
+    assert_eq!(analysis.segments[0].presentation_time, -5);
+    assert_eq!(analysis.segments[0].first_sap_time, Some(20));
+    let plan = plan_top_level_sidx_update_bytes(&input, index_options(false))
+        .unwrap()
+        .unwrap();
+    let r = &plan.sidx.references[0];
+    assert_eq!(plan.sidx.earliest_presentation_time(), 0);
+    assert_eq!(
+        (r.starts_with_sap, r.sap_type, r.sap_delta_time),
+        (false, 1, 25)
+    );
+    assert_eq!(r.subsegment_duration, 30);
+    assert!(matches!(
+        plan_top_level_sidx_update_bytes(&input, index_options(true)),
+        Err(SidxPlanError::Analysis(
+            SidxAnalysisError::NumericOverflow { .. }
+        ))
+    ));
+}
+
+#[test]
+fn empty_segment_retains_its_decode_time_and_has_no_access_point() {
+    let mut tfhd = Tfhd::default();
+    tfhd.track_id = 1;
+    let input = [one_track_init(), fragment_with_runs(tfhd, 123, &[])].concat();
+    let plan = plan_top_level_sidx_update_bytes(&input, index_options(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.sidx.earliest_presentation_time(), 123);
+    assert_eq!(plan.entries[0].segment.base_decode_time, 123);
+    let r = &plan.sidx.references[0];
+    assert_eq!(
+        (r.subsegment_duration, r.starts_with_sap, r.sap_type),
+        (0, false, 0)
+    );
+}
+
+#[test]
+fn analyzing_and_building_separately_matches_direct_planning() {
+    let input = build_styp_fragmented_single_track_file();
+    let analysis = analyze_top_level_sidx_update_bytes(&input).unwrap();
+    assert_eq!(
+        build_top_level_sidx_plan(&analysis, index_options(true)).unwrap(),
+        plan_top_level_sidx_update_bytes(&input, index_options(true)).unwrap()
+    );
+}
+
+#[test]
+fn refresh_preserves_a_matching_existing_access_point_type() {
+    let mut input = build_top_level_sidx_fragmented_single_track_file(false);
+    let info = extract_box(
+        &mut Cursor::new(&input),
+        None,
+        BoxPath::from([fourcc("sidx")]),
+    )
+    .unwrap()[0];
+    let mut index = extract_box_as::<_, Sidx>(
+        &mut Cursor::new(&input),
+        None,
+        BoxPath::from([fourcc("sidx")]),
+    )
+    .unwrap()
+    .remove(0);
+    index.references[0].sap_type = 3;
+    let location = info.offset() as usize;
+    input[location..location + info.size() as usize]
+        .copy_from_slice(&encode_supported_box(&index, &[]));
+    let plan = plan_top_level_sidx_update_bytes(&input, index_options(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.sidx.references[0].sap_type, 3);
+}
+
+#[test]
+fn refreshed_index_counts_padding_inside_and_between_segments() {
+    let mut input = build_styp_fragmented_single_track_file();
+    let styps = extract_box(
+        &mut Cursor::new(&input),
+        None,
+        BoxPath::from([fourcc("styp")]),
+    )
+    .unwrap();
+    let pad = segment_gap_box();
+    input.splice(
+        styps[1].offset() as usize..styps[1].offset() as usize,
+        pad.iter().copied(),
+    );
+    let after_styp = (styps[0].offset() + styps[0].size()) as usize;
+    input.splice(after_styp..after_styp, pad.iter().copied());
+    let plan = plan_top_level_sidx_update_bytes(&input, index_options(false))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        plan.entries[0].end_offset,
+        styps[1].offset() + 2 * pad.len() as u64
+    );
+    assert_eq!(plan.entries[0].end_offset, plan.entries[1].start_offset);
+    assert_eq!(plan.entries[1].end_offset, input.len() as u64);
+}
+
+#[test]
+fn refreshed_index_keeps_random_access_entries_on_their_movie_fragments() {
+    use mp4forge::boxes::iso14496_12::Tfra;
+    let input = fs::read(fixture_path("sample_fragmented.mp4")).unwrap();
+    let plan = plan_top_level_sidx_update_bytes(&input, index_options(true))
+        .unwrap()
+        .unwrap();
+    let output = apply_top_level_sidx_plan_bytes(&input, &plan).unwrap();
+    let tables = |data: &[u8]| {
+        extract_box_as::<_, Tfra>(
+            &mut Cursor::new(data),
+            None,
+            BoxPath::from([fourcc("mfra"), fourcc("tfra")]),
+        )
+        .unwrap()
+    };
+    let old = tables(&input);
+    let new = tables(&output);
+    assert!(!old.is_empty());
+    assert_eq!(old.len(), new.len());
+    for (before, after) in old.iter().zip(new) {
+        assert!(!before.entries.is_empty());
+        assert_eq!(before.entries.len(), after.entries.len());
+        for i in 0..before.entries.len() {
+            assert_eq!(
+                after.moof_offset(i),
+                before.moof_offset(i) + plan.encoded_box_size
+            );
+            let kind = after.moof_offset(i) as usize + 4;
+            assert_eq!(&output[kind..kind + 4], b"moof");
+        }
+    }
+}
+
+#[test]
+fn refreshed_index_relocates_absolute_bases_and_crossing_run_offsets() {
+    use mp4forge::boxes::iso14496_12::{TFHD_BASE_DATA_OFFSET_PRESENT, TRUN_DATA_OFFSET_PRESENT};
+    let init = one_track_init();
+    for base_in_media in [true, false] {
+        let mut tfhd = Tfhd::default();
+        tfhd.track_id = 1;
+        tfhd.set_flags(TFHD_BASE_DATA_OFFSET_PRESENT);
+        let mut trun = Trun::default();
+        trun.set_flags(TRUN_DATA_OFFSET_PRESENT);
+        trun.sample_count = 1;
+        let size = fragment_with_runs(tfhd.clone(), 0, &[trun.clone()]).len();
+        let payload = init.len() + size + 8;
+        if base_in_media {
+            tfhd.base_data_offset = payload as u64;
+        } else {
+            trun.data_offset = payload as i32;
+        }
+        let input = [
+            init.clone(),
+            fragment_with_runs(tfhd, 0, &[trun]),
+            encode_raw_box(fourcc("mdat"), b"abcd"),
+        ]
+        .concat();
+        let plan = plan_top_level_sidx_update_bytes(&input, index_options(false))
+            .unwrap()
+            .unwrap();
+        let output = apply_top_level_sidx_plan_bytes(&input, &plan).unwrap();
+        let tfhd = extract_box_as::<_, Tfhd>(
+            &mut Cursor::new(&output),
+            None,
+            BoxPath::from([fourcc("moof"), fourcc("traf"), fourcc("tfhd")]),
+        )
+        .unwrap()
+        .remove(0);
+        let run = extract_box_as::<_, Trun>(
+            &mut Cursor::new(&output),
+            None,
+            BoxPath::from([fourcc("moof"), fourcc("traf"), fourcc("trun")]),
+        )
+        .unwrap()
+        .remove(0);
+        let target = tfhd
+            .base_data_offset
+            .checked_add_signed(i64::from(run.data_offset))
+            .unwrap() as usize;
+        assert_eq!(target, payload + plan.encoded_box_size as usize);
+        assert_eq!(&output[target..target + 4], b"abcd");
+    }
 }
 
 struct TrackSpec {
@@ -1159,6 +1508,10 @@ fn build_fragmented_moov(track_specs: &[TrackSpec]) -> Vec<u8> {
 }
 
 fn build_fragmented_trak(track: &TrackSpec) -> Vec<u8> {
+    build_fragmented_trak_with_edits(track, &[])
+}
+
+fn build_fragmented_trak_with_edits(track: &TrackSpec, edits: &[u8]) -> Vec<u8> {
     let mut tkhd = Tkhd::default();
     tkhd.track_id = track.track_id;
     let tkhd = encode_supported_box(&tkhd, &[]);
@@ -1174,7 +1527,7 @@ fn build_fragmented_trak(track: &TrackSpec) -> Vec<u8> {
     let hdlr = encode_supported_box(&hdlr, &[]);
 
     let mdia = encode_supported_box(&Mdia, &[mdhd, hdlr].concat());
-    encode_supported_box(&Trak, &[tkhd, mdia].concat())
+    encode_supported_box(&Trak, &[tkhd, edits.to_vec(), mdia].concat())
 }
 
 fn build_moof(trafs: &[TrafSpec<'_>]) -> Vec<u8> {
@@ -1272,4 +1625,197 @@ fn total_box_size(
                 .sum::<u64>()
         })
         .sum()
+}
+
+fn local_index_file() -> Vec<u8> {
+    let mut input = build_styp_fragmented_single_track_file();
+    let markers = extract_box(
+        &mut Cursor::new(&input),
+        None,
+        BoxPath::from([fourcc("styp")]),
+    )
+    .unwrap();
+    let mut end = input.len();
+    for (n, marker) in markers.iter().enumerate().rev() {
+        let start = (marker.offset() + marker.size()) as usize;
+        let mut index = Sidx::default();
+        index.reference_id = 1;
+        index.timescale = 1000;
+        index.reference_count = 1;
+        index.references = vec![SidxReference {
+            reference_type: false,
+            referenced_size: (end - start) as u32,
+            subsegment_duration: [60, 40][n],
+            starts_with_sap: true,
+            sap_type: 1,
+            sap_delta_time: 0,
+        }];
+        input.splice(start..start, encode_supported_box(&index, &[]));
+        end = marker.offset() as usize;
+    }
+    input
+}
+
+#[test]
+fn local_indexes_are_preserved_inside_file_index_ranges() {
+    let input = local_index_file();
+    let options = TopLevelSidxPlanOptions {
+        add_if_not_exists: true,
+        non_zero_ept: false,
+    };
+    let plan = plan_top_level_sidx_update_bytes(&input, options)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(plan.action, TopLevelSidxPlanAction::Insert));
+    assert_eq!(plan.entries.len(), 2);
+    let output = apply_top_level_sidx_plan_bytes(&input, &plan).unwrap();
+    let markers = extract_box(
+        &mut Cursor::new(&output),
+        None,
+        BoxPath::from([fourcc("styp")]),
+    )
+    .unwrap();
+    assert_eq!(
+        u64::from(plan.entries[0].target_size),
+        markers[1].offset() - markers[0].offset()
+    );
+    assert_eq!(
+        u64::from(plan.entries[1].target_size),
+        output.len() as u64 - markers[1].offset()
+    );
+    assert_eq!(
+        &output[markers[0].offset() as usize..],
+        &input[plan.insertion_box.offset() as usize..]
+    );
+    let replacement = plan_top_level_sidx_update_bytes(&output, options)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        replacement.action,
+        TopLevelSidxPlanAction::Replace { .. }
+    ));
+    assert_eq!(
+        apply_top_level_sidx_plan_bytes(&output, &replacement).unwrap(),
+        output
+    );
+}
+
+#[test]
+fn chunk_markers_only_start_segments_with_a_segment_brand_or_explicit_index() {
+    for brand in [b"cmfr", b"cmfl", b"cmff"] {
+        let mut input = build_styp_fragmented_single_track_file();
+        let markers = extract_box(
+            &mut Cursor::new(&input),
+            None,
+            BoxPath::from([fourcc("styp")]),
+        )
+        .unwrap();
+        let at = markers[1].offset() as usize;
+        input[at + 16..at + 20].copy_from_slice(brand);
+        let analysis = analyze_top_level_sidx_update_bytes(&input).unwrap();
+        assert_eq!(analysis.segments.len(), 1);
+        assert_eq!(analysis.segments[0].timing_fragment_count, 2);
+        assert_eq!(
+            analysis.segments[0].size,
+            input.len() as u64 - markers[0].offset()
+        );
+        input[at + 8..at + 12].copy_from_slice(b"cmfs");
+        let options = TopLevelSidxPlanOptions {
+            add_if_not_exists: true,
+            non_zero_ept: false,
+        };
+        let plan = plan_top_level_sidx_update_bytes(&input, options)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.entries.len(), 2);
+        let mut indexed = apply_top_level_sidx_plan_bytes(&input, &plan).unwrap();
+        let shifted = at + indexed.len() - input.len();
+        indexed[shifted + 8..shifted + 12].copy_from_slice(brand);
+        assert_eq!(
+            analyze_top_level_sidx_update_bytes(&indexed)
+                .unwrap()
+                .segments
+                .len(),
+            2
+        );
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_local_index_boundaries_match_sync() {
+    let input = local_index_file();
+    let expected = analyze_top_level_sidx_update_bytes(&input).unwrap();
+    assert_eq!(
+        analyze_top_level_sidx_update_async(&mut Cursor::new(&input))
+            .await
+            .unwrap(),
+        expected
+    );
+}
+
+fn absolute_time_fragment(version: u8, tfdt: Option<u64>, unrelated: bool) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::UUID_FRAGMENT_ABSOLUTE_TIMING;
+    let mut header = Tfhd::default();
+    header.track_id = 1;
+    header.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT);
+    header.default_sample_duration = 30;
+    let mut children = encode_supported_box(&header, &[]);
+    let mut uuid = UUID_FRAGMENT_ABSOLUTE_TIMING.to_vec();
+    if unrelated {
+        uuid[0] ^= 1;
+    }
+    uuid.extend([version, 0, 0, 0]);
+    if version == 0 {
+        uuid.extend(12_u32.to_be_bytes());
+        uuid.extend(30_u32.to_be_bytes());
+    } else {
+        uuid.extend((-5_i64).to_be_bytes());
+        uuid.extend(30_u64.to_be_bytes());
+    }
+    children.extend(encode_raw_box(fourcc("uuid"), &uuid));
+    if let Some(time) = tfdt {
+        let mut decode = Tfdt::default();
+        decode.set_version(1);
+        decode.base_media_decode_time_v1 = time;
+        children.extend(encode_supported_box(&decode, &[]));
+    }
+    let mut run = Trun::default();
+    run.sample_count = 1;
+    children.extend(encode_supported_box(&run, &[]));
+    [
+        one_track_init(),
+        encode_supported_box(&Moof, &encode_supported_box(&Traf, &children)),
+        encode_raw_box(fourcc("mdat"), &[1, 2]),
+    ]
+    .concat()
+}
+
+#[test]
+fn absolute_time_is_a_fallback_and_only_clips_preroll() {
+    for (version, tfdt, start, duration) in
+        [(0, None, 12, 30), (1, None, 0, 25), (1, Some(56), 56, 30)]
+    {
+        let input = absolute_time_fragment(version, tfdt, false);
+        let analysis = analyze_top_level_sidx_update_bytes(&input).unwrap();
+        assert_eq!(analysis.segments[0].base_decode_time, start);
+        assert_eq!(analysis.segments[0].duration, duration);
+    }
+    assert!(matches!(
+        analyze_top_level_sidx_update_bytes(&absolute_time_fragment(0, None, true)),
+        Err(SidxAnalysisError::MissingTrackFragmentDecodeTime { .. })
+    ));
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_absolute_fragment_timing_matches_sync() {
+    let input = absolute_time_fragment(1, None, false);
+    let analysis = analyze_top_level_sidx_update_async(&mut Cursor::new(&input))
+        .await
+        .unwrap();
+    assert_eq!(
+        analysis,
+        analyze_top_level_sidx_update_bytes(&input).unwrap()
+    );
 }

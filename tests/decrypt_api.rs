@@ -262,7 +262,7 @@ fn assert_retained_file_fixture_decrypts_with_progress(
 
 fn assert_retained_fragmented_fixture_decrypts_bytes(fixture: &RetainedFragmentedDecryptFixture) {
     let segment = fs::read(&fixture.encrypted_segment_path).unwrap();
-    let expected = fs::read(&fixture.clear_segment_path).unwrap();
+    let expected = fixture.expected_segment();
     let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
     let options = options_with_keys(&fixture.keys).with_fragments_info_bytes(fragments_info);
 
@@ -278,7 +278,7 @@ fn assert_retained_fragmented_fixture_decrypts_with_progress(
     let segment = fs::read(&fixture.encrypted_segment_path).unwrap();
     let input_path = write_temp_file(temp_prefix, &segment);
     let output_path = write_temp_file(&format!("{temp_prefix}-output"), &[]);
-    let expected = fs::read(&fixture.clear_segment_path).unwrap();
+    let expected = fixture.expected_segment();
     let fragments_info = fs::read(&fixture.fragments_info_path).unwrap();
     let options = options_with_keys(&fixture.keys).with_fragments_info_bytes(fragments_info);
     let mut progress = Vec::new();
@@ -780,4 +780,38 @@ fn expected_file_fragment_progress_phases() -> Vec<DecryptProgressPhase> {
         DecryptProgressPhase::FinalizeOutput,
         DecryptProgressPhase::FinalizeOutput,
     ]
+}
+
+#[test]
+fn failed_decrypt_preserves_existing_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.m4s");
+    let output = dir.path().join("output.m4s");
+    fs::write(&input, build_decrypt_rewrite_fixture().media_segment).unwrap();
+    fs::write(&output, b"keep me").unwrap();
+    assert!(decrypt_file(&input, &output, &DecryptOptions::new()).is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"keep me");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn decrypt_rejects_an_existing_destination_resolving_to_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.mp4");
+    let child = dir.path().join("child");
+    fs::create_dir(&child).unwrap();
+    let fixture = build_decrypt_rewrite_fixture();
+    fs::write(&input, &fixture.single_file).unwrap();
+    let result = decrypt_file(
+        &input,
+        child.join("../input.mp4"),
+        &options_with_keys(&fixture.all_keys),
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("conflicts with input")
+    );
+    assert_eq!(fs::read(input).unwrap(), fixture.single_file);
 }

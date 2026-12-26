@@ -1,4 +1,20 @@
-//! Reusable command-line routing and formatters.
+//! Command handlers and report formatters for the synchronous CLI.
+//!
+//! Run `mp4forge help` to see which commands are available in your build.
+//!
+//! - [`probe`] summarizes tracks as JSON. Use `-detail light` to skip sample-level analysis.
+//! - [`dump`] displays the box tree. Repeat `-path` to select subtrees, or pass
+//!   `--fragments-info init.mp4` to supply track defaults for a standalone media fragment.
+//! - [`extract`] reads raw boxes by type or path. [`edit`] can drop boxes or replace `tfdt`
+//!   decode times. Repeat `-path` to limit `-base_media_decode_time` to selected boxes.
+//! - [`pssh`] implements `psshdump`. Filter by `-path`, `-system-id` or `-kid`. Both
+//!   `psshdump` and `dump` support `-format json` and `-format yaml` in addition to text.
+//! - [`divide`] splits fragmented files into per-track segments and writes HLS and DASH manifests.
+//! - With the `mux` feature, `inspect` examines an input and `mux` combines tracks. Choose
+//!   one output with `--out` or separate files with `--init_out` and `--media_out`. Choose
+//!   at most one of `--segment_duration` and `--fragment_duration`.
+//! - With the `decrypt` feature, `decrypt` accepts repeated `--key ID:KEY` arguments,
+//!   an optional initialization file via `--fragments-info` and `--show-progress`.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -121,7 +137,7 @@ where
     #[cfg(feature = "mux")]
     writeln!(
         writer,
-        "  mux          merge one video track plus audio tracks into one MP4"
+        "  mux          combine video, audio and subtitle tracks into MP4"
     )?;
     writeln!(writer, "  psshdump     summarize pssh boxes")?;
     writeln!(writer, "  probe        summarize an MP4 file")?;
@@ -129,24 +145,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io;
-    use std::path::Path;
-
-    use super::format_post_run_diagnostics_unavailable;
-
-    #[test]
-    fn post_run_diagnostics_unavailable_formatter_is_stable() {
-        let error = io::Error::other("permission denied");
-        let message = format_post_run_diagnostics_unavailable(
-            "fragmented output diagnostics",
-            Path::new("out.mp4"),
-            &error,
-        );
-
-        assert_eq!(
-            message,
-            "fragmented output diagnostics unavailable for out.mp4: permission denied"
-        );
-    }
-}
+#[path = "../../tests/unit/cli.rs"]
+mod tests;

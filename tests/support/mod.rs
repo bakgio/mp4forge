@@ -2576,6 +2576,49 @@ pub fn write_test_program_stream_vobsub_file(
 }
 
 #[cfg(feature = "mux")]
+pub fn write_timed_transport_aac(descriptors: &[u8]) -> PathBuf {
+    let mut bytes = build_test_transport_stream_pat_packet(0).to_vec();
+    bytes.extend_from_slice(
+        &build_test_transport_stream_pmt_packet_for_stream_type_with_descriptors(
+            0,
+            0x0f,
+            descriptors,
+        ),
+    );
+    let mut counter = 0;
+    for i in 0..119_u64 {
+        // The PES clock wraps between the first two ADTS headers.
+        // Add a small clock correction to distinguish anchor handling from free running.
+        let shift = if i >= 32 { 2 } else { 0 };
+        let pts = ((1_u64 << 33) - 1000 + i * 1024 * 90_000 / 44_100 + shift) % (1_u64 << 33);
+        let frame = build_adts_frame(&[i as u8, 0x80]);
+        let pes = build_test_transport_stream_mpeg_audio_pes_packet_with_pts(pts, &frame);
+        bytes.extend_from_slice(&packetize_test_transport_stream_pes(
+            0x0101,
+            &mut counter,
+            &pes,
+        ));
+    }
+    write_temp_file_with_extension("timed-audio", "ts", &bytes)
+}
+
+#[cfg(feature = "mux")]
+pub fn write_mixed_window_vorbis() -> PathBuf {
+    let mut bytes = build_ogg_page(42, 0, 2, 0, &[build_vorbis_identification_packet()]);
+    bytes.extend(build_ogg_page(
+        42,
+        1,
+        0,
+        0,
+        &[build_vorbis_comment_packet(), build_vorbis_setup_packet()],
+    ));
+    // Small (64), large (128), large, small. Clip the last overlap by 10.
+    bytes.extend(build_ogg_page(42, 2, 0, 48, &[vec![0, 1], vec![2, 2]]));
+    bytes.extend(build_ogg_page(42, 3, 4, 150, &[vec![2, 3], vec![0, 4]]));
+    write_temp_file_with_extension("mixed-window", "ogg", &bytes)
+}
+
+#[cfg(feature = "mux")]
 pub fn write_test_ogg_vorbis_file(prefix: &str, audio_payloads: &[&[u8]]) -> PathBuf {
     let serial = 0x564F_5242_u32;
     let mut bytes = Vec::new();
@@ -3252,6 +3295,13 @@ pub fn write_test_vp10_ivf_file(
         frame_timestamps,
         frame_payloads,
     )
+}
+
+#[cfg(feature = "mux")]
+pub fn build_test_av1_frame(width: u16, height: u16) -> Vec<u8> {
+    let mut sample = build_test_av1_sequence_header_obu(width, height);
+    sample.extend_from_slice(&[0x32, 1, 0x10]);
+    sample
 }
 
 #[cfg(feature = "mux")]
@@ -4462,7 +4512,7 @@ fn build_dts_frame(seed: usize) -> Vec<u8> {
 fn swap_test_dts_16bit_words(frame: &[u8]) -> Vec<u8> {
     assert!(frame.len().is_multiple_of(2));
     let mut swapped = vec![0_u8; frame.len()];
-    for (index, chunk) in frame.chunks_exact(2).enumerate() {
+    for (index, chunk) in frame.as_chunks::<2>().0.iter().enumerate() {
         swapped[index * 2] = chunk[1];
         swapped[index * 2 + 1] = chunk[0];
     }
@@ -4557,6 +4607,32 @@ pub struct RetainedDecryptFileFixture {
     pub encrypted_path: StdPathBuf,
     pub decrypted_path: StdPathBuf,
     pub keys: Vec<DecryptionKey>,
+}
+
+#[cfg(feature = "decrypt")]
+impl RetainedFragmentedDecryptFixture {
+    pub fn expected_segment(&self) -> Vec<u8> {
+        let mut bytes = fs::read(&self.clear_segment_path).unwrap();
+        if self
+            .clear_segment_path
+            .extension()
+            .is_some_and(|s| s == "m4s")
+        {
+            // The retained reference has a single direct index entry sized for the encrypted fragment.
+            let start = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+            assert_eq!(&bytes[start..start + 8], b"\x00\x00\x00,sidx");
+            assert_eq!(bytes[start + 8], 0);
+            assert_eq!(&bytes[start + 24..start + 32], &[0, 0, 0, 0, 0, 0, 0, 1]);
+            let old = u32::from_be_bytes(bytes[start + 32..start + 36].try_into().unwrap());
+            assert_eq!(
+                u64::from(old) + (start + 44) as u64,
+                fs::metadata(&self.encrypted_segment_path).unwrap().len()
+            );
+            let actual = u32::try_from(bytes.len() - start - 44).unwrap();
+            bytes[start + 32..start + 36].copy_from_slice(&actual.to_be_bytes());
+        }
+        bytes
+    }
 }
 
 #[cfg(feature = "decrypt")]
@@ -6501,7 +6577,19 @@ pub fn build_piff_decrypt_rewrite_fixture() -> DecryptRewriteFixture {
 
 #[cfg(feature = "decrypt")]
 pub fn build_multi_sample_entry_decrypt_fixture() -> MultiSampleEntryDecryptFixture {
-    let first_spec = DecryptFixtureTrackSpec {
+    build_multi_sample_entry_decrypt_fixture_with_count(1)
+}
+
+#[cfg(feature = "decrypt")]
+pub fn build_empty_senc_decrypt_fixture() -> MultiSampleEntryDecryptFixture {
+    build_multi_sample_entry_decrypt_fixture_with_count(751)
+}
+
+#[cfg(feature = "decrypt")]
+fn build_multi_sample_entry_decrypt_fixture_with_count(
+    sample_count: u32,
+) -> MultiSampleEntryDecryptFixture {
+    let mut first_spec = DecryptFixtureTrackSpec {
         track_id: 1,
         width: 320,
         height: 180,
@@ -6531,7 +6619,7 @@ pub fn build_multi_sample_entry_decrypt_fixture() -> MultiSampleEntryDecryptFixt
         use_fragment_group: false,
         layout: DecryptFixtureLayout::CommonEncryption,
     };
-    let second_spec = DecryptFixtureTrackSpec {
+    let mut second_spec = DecryptFixtureTrackSpec {
         track_id: 1,
         width: 320,
         height: 180,
@@ -6564,6 +6652,15 @@ pub fn build_multi_sample_entry_decrypt_fixture() -> MultiSampleEntryDecryptFixt
         layout: DecryptFixtureLayout::CommonEncryption,
     };
 
+    if sample_count > 1 {
+        first_spec.crypt_byte_block = 0;
+        first_spec.skip_byte_block = 0;
+        first_spec.subsamples.clear();
+        second_spec.crypt_byte_block = 0;
+        second_spec.skip_byte_block = 0;
+        second_spec.subsamples.clear();
+    }
+
     let encrypted_sample_entries = vec![
         build_fragmented_track_sample_entry(&first_spec, true),
         build_fragmented_track_sample_entry(&second_spec, true),
@@ -6590,11 +6687,12 @@ pub fn build_multi_sample_entry_decrypt_fixture() -> MultiSampleEntryDecryptFixt
                 track_spec: &second_spec,
                 payload: &second_ciphertext,
                 sample_description_index: Some(2),
-                base_media_decode_time: 1_000,
+                base_media_decode_time: 1_000 * u64::from(sample_count),
                 sequence_number: 2,
             },
         ],
         true,
+        sample_count,
     );
     let decrypted_media_segment = build_multi_sample_entry_media_segment(
         [
@@ -6609,11 +6707,12 @@ pub fn build_multi_sample_entry_decrypt_fixture() -> MultiSampleEntryDecryptFixt
                 track_spec: &second_spec,
                 payload: &second_spec.plaintext,
                 sample_description_index: Some(2),
-                base_media_decode_time: 1_000,
+                base_media_decode_time: 1_000 * u64::from(sample_count),
                 sequence_number: 2,
             },
         ],
         false,
+        sample_count,
     );
     let single_file = [init_segment.clone(), media_segment.clone()].concat();
     let decrypted_single_file = [
@@ -6643,6 +6742,7 @@ pub fn build_multi_sample_entry_decrypt_fixture() -> MultiSampleEntryDecryptFixt
 #[cfg(feature = "decrypt")]
 pub fn build_zero_kid_multi_sample_entry_decrypt_fixture() -> ZeroKidMultiSampleEntryDecryptFixture
 {
+    let sample_count = 1;
     let first_spec = DecryptFixtureTrackSpec {
         track_id: 1,
         width: 320,
@@ -6732,11 +6832,12 @@ pub fn build_zero_kid_multi_sample_entry_decrypt_fixture() -> ZeroKidMultiSample
                 track_spec: &second_spec,
                 payload: &second_ciphertext,
                 sample_description_index: Some(2),
-                base_media_decode_time: 1_000,
+                base_media_decode_time: 1_000 * u64::from(sample_count),
                 sequence_number: 2,
             },
         ],
         true,
+        sample_count,
     );
     let decrypted_media_segment = build_multi_sample_entry_media_segment(
         [
@@ -6751,11 +6852,12 @@ pub fn build_zero_kid_multi_sample_entry_decrypt_fixture() -> ZeroKidMultiSample
                 track_spec: &second_spec,
                 payload: &second_spec.plaintext,
                 sample_description_index: Some(2),
-                base_media_decode_time: 1_000,
+                base_media_decode_time: 1_000 * u64::from(sample_count),
                 sequence_number: 2,
             },
         ],
         false,
+        sample_count,
     );
     let single_file = [init_segment.clone(), media_segment.clone()].concat();
     let decrypted_single_file = [
@@ -7255,6 +7357,7 @@ fn build_fragmented_track_with_sample_entries(
 fn build_multi_sample_entry_media_segment(
     fragments: [MultiSampleEntryFragmentSpec<'_>; 2],
     encrypted: bool,
+    sample_count: u32,
 ) -> Vec<u8> {
     let styp = encode_supported_box(
         &Ftyp {
@@ -7266,10 +7369,21 @@ fn build_multi_sample_entry_media_segment(
     );
     let mut output = styp;
     for fragment in fragments {
-        let moof_placeholder = build_multi_sample_entry_fragment_moof(&fragment, 0, encrypted);
+        let moof_placeholder =
+            build_multi_sample_entry_fragment_moof(&fragment, 0, encrypted, sample_count);
         let data_offset = i32::try_from(moof_placeholder.len() + 8).unwrap();
-        let moof = build_multi_sample_entry_fragment_moof(&fragment, data_offset, encrypted);
-        let mdat = encode_raw_box(fourcc("mdat"), fragment.payload);
+        let moof =
+            build_multi_sample_entry_fragment_moof(&fragment, data_offset, encrypted, sample_count);
+        let mdat = if sample_count == 1 {
+            encode_raw_box(fourcc("mdat"), fragment.payload)
+        } else {
+            encode_raw_box(
+                fourcc("mdat"),
+                &fragment
+                    .payload
+                    .repeat(usize::try_from(sample_count).unwrap()),
+            )
+        };
         output.extend_from_slice(&moof);
         output.extend_from_slice(&mdat);
     }
@@ -7281,11 +7395,12 @@ fn build_multi_sample_entry_fragment_moof(
     fragment: &MultiSampleEntryFragmentSpec<'_>,
     data_offset: i32,
     encrypted: bool,
+    sample_count: u32,
 ) -> Vec<u8> {
     let mut mfhd = Mfhd::default();
     mfhd.sequence_number = fragment.sequence_number;
     let mfhd = encode_supported_box(&mfhd, &[]);
-    let traf = if encrypted {
+    let traf = if encrypted && sample_count == 1 {
         build_decrypt_fixture_traf_with_options(
             fragment.track_spec,
             data_offset,
@@ -7293,24 +7408,28 @@ fn build_multi_sample_entry_fragment_moof(
             fragment.base_media_decode_time,
         )
     } else {
-        build_clear_fragment_traf(
+        build_fragment_traf_with_implicit_samples(
             fragment.track_spec.track_id,
             u32::try_from(fragment.payload.len()).unwrap(),
             data_offset,
             fragment.sample_description_index,
             fragment.base_media_decode_time,
+            sample_count,
+            encrypted,
         )
     };
     encode_supported_box(&Moof, &[mfhd, traf].concat())
 }
 
 #[cfg(feature = "decrypt")]
-fn build_clear_fragment_traf(
+fn build_fragment_traf_with_implicit_samples(
     track_id: u32,
     sample_size: u32,
     data_offset: i32,
     sample_description_index: Option<u32>,
     base_media_decode_time: u64,
+    sample_count: u32,
+    empty_senc: bool,
 ) -> Vec<u8> {
     let mut tfhd = Tfhd::default();
     let mut tfhd_flags = TFHD_DEFAULT_BASE_IS_MOOF
@@ -7335,11 +7454,22 @@ fn build_clear_fragment_traf(
 
     let mut trun = Trun::default();
     trun.set_flags(TRUN_DATA_OFFSET_PRESENT);
-    trun.sample_count = 1;
+    trun.sample_count = sample_count.min(1);
     trun.data_offset = data_offset;
     let trun = encode_supported_box(&trun, &[]);
+    let mut children = [tfhd, tfdt, trun].concat();
 
-    encode_supported_box(&Traf, &[tfhd, tfdt, trun].concat())
+    if sample_count > 1 {
+        let mut next_trun = Trun::default();
+        next_trun.set_flags(TRUN_DATA_OFFSET_PRESENT);
+        next_trun.sample_count = sample_count - 1;
+        next_trun.data_offset = data_offset + i32::try_from(sample_size).unwrap();
+        children.extend(encode_supported_box(&next_trun, &[]));
+    }
+    if empty_senc {
+        children.extend(encode_supported_box(&Senc::default(), &[]));
+    }
+    encode_supported_box(&Traf, &children)
 }
 
 #[cfg(feature = "decrypt")]

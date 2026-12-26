@@ -1,3 +1,4 @@
+use super::output;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, Write};
@@ -31,7 +32,7 @@ use crate::boxes::iso14496_14::{
 };
 use crate::boxes::metadata::{DATA_TYPE_STRING_UTF8, Data, Id32, Ilst, IlstMetaContainer};
 use crate::codec::{CodecBox, ImmutableBox, MutableBox, marshal, unmarshal};
-use crate::header::BoxInfo;
+use crate::header::{BoxInfo, box_header_size_for_payload};
 use crate::probe::{detect_aac_effective_sample_rate, detect_aac_profile};
 
 #[cfg(feature = "async")]
@@ -98,8 +99,12 @@ where
         .iter()
         .map(File::open)
         .collect::<Result<Vec<_>, _>>()?;
-    let mut writer = std::io::BufWriter::new(File::create(output_path)?);
-    write_mp4_mux(&mut sources, &mut writer, file_config, track_configs, plan)
+    let (pending, file) = output::stage(output_path.as_ref(), source_paths)?;
+    let mut writer = std::io::BufWriter::new(file);
+    write_mp4_mux(&mut sources, &mut writer, file_config, track_configs, plan)?;
+    drop(writer);
+    pending.finish()?;
+    Ok(())
 }
 
 #[cfg(feature = "async")]
@@ -114,7 +119,7 @@ where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let layout = build_container_layout(file_config, track_configs, plan)?;
+    let layout = layout_async(file_config, track_configs, plan, build_container_layout).await?;
     writer.write_all(&layout.ftyp_bytes).await?;
     if !layout.leading_bytes.is_empty() {
         writer.write_all(&layout.leading_bytes).await?;
@@ -145,9 +150,13 @@ where
     for path in source_paths {
         sources.push(TokioFile::open(path).await?);
     }
-    let output = TokioFile::create(output_path).await?;
+    let (pending, output) =
+        output::stage_async(output_path.as_ref(), output::paths(source_paths)).await?;
     let mut writer = BufWriter::new(output);
-    write_mp4_mux_async(&mut sources, &mut writer, file_config, track_configs, plan).await
+    let result =
+        write_mp4_mux_async(&mut sources, &mut writer, file_config, track_configs, plan).await;
+    drop(writer);
+    output::complete(pending, result).await
 }
 
 pub(super) fn write_fragmented_mp4_mux<R, W>(
@@ -253,11 +262,13 @@ where
     if flush_each_fragment {
         writer.flush()?;
     }
+    let mut copy = FragmentCopy::new(sources.len());
     for (fragment_index, fragment) in layout.fragments.iter().enumerate() {
         write_fragmented_media_fragment(
             sources,
             writer,
             fragment,
+            &mut copy,
             layout
                 .segment_index_bytes
                 .get(fragment_index)
@@ -274,6 +285,7 @@ fn write_fragmented_media_fragment<R, W>(
     sources: &mut [R],
     writer: &mut W,
     fragment: &FragmentLayout,
+    copy: &mut FragmentCopy,
     segment_index_bytes: Option<&[u8]>,
 ) -> Result<(), MuxError>
 where
@@ -289,7 +301,7 @@ where
     }
     writer.write_all(&fragment.moof_bytes)?;
     writer.write_all(&fragment.mdat_header)?;
-    copy_fragment_payloads(sources, writer, fragment)?;
+    copy_fragment_payloads(sources, writer, fragment, copy)?;
     Ok(())
 }
 
@@ -306,7 +318,15 @@ where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let layout = build_fragmented_layout(file_config, track_configs, single_sidx_reference, plan)?;
+    let layout = layout_async(
+        file_config,
+        track_configs,
+        plan,
+        move |file, tracks, plan| {
+            build_fragmented_layout(file, tracks, single_sidx_reference, plan)
+        },
+    )
+    .await?;
     write_fragmented_init_async(&layout, writer).await?;
     write_fragmented_media_async(sources, writer, &layout, false).await?;
     writer.flush().await?;
@@ -328,7 +348,15 @@ where
     I: AsyncWrite + Unpin,
     M: AsyncWrite + Unpin,
 {
-    let layout = build_fragmented_layout(file_config, track_configs, single_sidx_reference, plan)?;
+    let layout = layout_async(
+        file_config,
+        track_configs,
+        plan,
+        move |file, tracks, plan| {
+            build_fragmented_layout(file, tracks, single_sidx_reference, plan)
+        },
+    )
+    .await?;
     write_fragmented_init_async(&layout, init_writer).await?;
     init_writer.flush().await?;
     write_fragmented_media_async(sources, media_writer, &layout, false).await?;
@@ -350,7 +378,13 @@ where
     I: AsyncWrite + Unpin,
     M: AsyncWrite + Unpin,
 {
-    let layout = build_fragmented_segmented_layout(file_config, track_configs, plan)?;
+    let layout = layout_async(
+        file_config,
+        track_configs,
+        plan,
+        build_fragmented_segmented_layout,
+    )
+    .await?;
     write_fragmented_init_async(&layout, init_writer).await?;
     init_writer.flush().await?;
     write_fragmented_media_async(sources, media_writer, &layout, false).await?;
@@ -371,7 +405,15 @@ where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let layout = build_fragmented_layout(file_config, track_configs, single_sidx_reference, plan)?;
+    let layout = layout_async(
+        file_config,
+        track_configs,
+        plan,
+        move |file, tracks, plan| {
+            build_fragmented_layout(file, tracks, single_sidx_reference, plan)
+        },
+    )
+    .await?;
     write_fragmented_init_async(&layout, writer).await?;
     write_fragmented_media_async(sources, writer, &layout, true).await?;
     Ok(())
@@ -405,11 +447,13 @@ where
     if flush_each_fragment {
         writer.flush().await?;
     }
+    let mut copy = FragmentCopy::new(sources.len());
     for (fragment_index, fragment) in layout.fragments.iter().enumerate() {
         write_fragmented_media_fragment_async(
             sources,
             writer,
             fragment,
+            &mut copy,
             layout
                 .segment_index_bytes
                 .get(fragment_index)
@@ -428,6 +472,7 @@ async fn write_fragmented_media_fragment_async<R, W>(
     sources: &mut [R],
     writer: &mut W,
     fragment: &FragmentLayout,
+    copy: &mut FragmentCopy,
     segment_index_bytes: Option<&[u8]>,
 ) -> Result<(), MuxError>
 where
@@ -443,7 +488,7 @@ where
     }
     writer.write_all(&fragment.moof_bytes).await?;
     writer.write_all(&fragment.mdat_header).await?;
-    copy_fragment_payloads_async(sources, writer, fragment).await?;
+    copy_fragment_payloads_async(sources, writer, fragment, copy).await?;
     Ok(())
 }
 
@@ -469,12 +514,12 @@ struct FragmentLayout {
     moof_bytes: Vec<u8>,
     mdat_header: Vec<u8>,
     samples: Vec<PreparedSample>,
-    sidx_samples: Vec<PreparedSample>,
+    sidx_samples: std::ops::Range<usize>,
 }
 
 struct FragmentTrackRun<'a> {
     track: &'a PreparedTrack<'a>,
-    samples: Vec<PreparedSample>,
+    samples: &'a [PreparedSample],
     payload_offset: u64,
 }
 
@@ -503,16 +548,30 @@ struct PreparedTrack<'a> {
 struct PreparedSample {
     source_index: usize,
     source_data_offset: u64,
-    decode_time_movie: u64,
     decode_time_media: u64,
     output_offset: u64,
     sample_size: u64,
     duration_movie: u32,
     duration_media: u32,
-    composition_offset_movie: i32,
     composition_offset_media: i32,
     is_sync_sample: bool,
     sample_description_index: u32,
+}
+
+#[cfg(feature = "async")]
+async fn layout_async<T: Send + 'static>(
+    file: &MuxFileConfig,
+    tracks: &[MuxTrackConfig],
+    plan: &MuxPlan,
+    build: impl FnOnce(&MuxFileConfig, &[MuxTrackConfig], &MuxPlan) -> Result<T, MuxError>
+    + Send
+    + 'static,
+) -> Result<T, MuxError> {
+    if plan.planned_items().len() < super::OFFLOAD_SAMPLES {
+        return build(file, tracks, plan);
+    }
+    let (file, tracks, plan) = (file.clone(), tracks.to_vec(), plan.clone());
+    crate::async_io::run_cpu_job(move || build(&file, &tracks, &plan)).await?
 }
 
 fn build_container_layout(
@@ -642,17 +701,12 @@ fn build_fragmented_layout_with_media_mode(
     let sidx_track = select_fragmented_sidx_track(&prepared_tracks)?;
     let (sidx_bytes, segment_index_bytes) = match media_mode {
         FragmentedMediaMode::SingleFile => (
-            build_sidx_bytes(
-                file_config,
-                sidx_track,
-                &fragment_layouts,
-                single_sidx_reference,
-            )?,
+            build_sidx_bytes(sidx_track, &fragment_layouts, single_sidx_reference)?,
             Vec::new(),
         ),
         FragmentedMediaMode::StandaloneSegments => (
             Vec::new(),
-            build_fragment_segment_index_bytes(file_config, sidx_track, &fragment_layouts)?,
+            build_fragment_segment_index_bytes(sidx_track, &fragment_layouts)?,
         ),
     };
 
@@ -794,7 +848,7 @@ fn build_fragment_layouts(
     for fragment_index in 0..fragment_count {
         let mut runs = Vec::new();
         let mut all_samples = Vec::new();
-        let mut sidx_samples = Vec::new();
+        let mut sidx_samples = 0..0;
         let mut payload_size = 0_u64;
         for (track_index, track) in tracks.iter().enumerate() {
             let Some(&samples_per_chunk) = track.chunk_sample_counts.get(fragment_index) else {
@@ -806,25 +860,23 @@ fn build_fragment_layouts(
             let end_index = sample_index
                 .checked_add(sample_count)
                 .ok_or(MuxError::LayoutOverflow("fragment sample indexing"))?;
-            let fragment_samples = track
-                .samples
-                .get(sample_index..end_index)
-                .ok_or_else(|| MuxError::InvalidChunkPlan {
+            let fragment_samples = track.samples.get(sample_index..end_index).ok_or_else(|| {
+                MuxError::InvalidChunkPlan {
                     track_id: track.config.track_id(),
                     message: "fragment boundaries ran past the staged sample count".to_string(),
-                })?
-                .to_vec();
+                }
+            })?;
             let track_payload_size = fragment_samples.iter().try_fold(0_u64, |total, sample| {
                 total
                     .checked_add(sample.sample_size)
                     .ok_or(MuxError::LayoutOverflow("fragment payload size"))
             })?;
             if track.config.track_id() == sidx_track.config.track_id() {
-                sidx_samples = fragment_samples.clone();
+                sidx_samples = all_samples.len()..all_samples.len() + fragment_samples.len();
             }
             all_samples.extend(fragment_samples.iter().copied());
             let mut payload_offset = payload_size;
-            for fragment_run_samples in split_sample_description_runs(&fragment_samples) {
+            for fragment_run_samples in split_sample_description_runs(fragment_samples) {
                 let run_payload_size =
                     fragment_run_samples
                         .iter()
@@ -835,7 +887,7 @@ fn build_fragment_layouts(
                         })?;
                 runs.push(FragmentTrackRun {
                     track,
-                    samples: fragment_run_samples.to_vec(),
+                    samples: fragment_run_samples,
                     payload_offset,
                 });
                 payload_offset = payload_offset
@@ -1120,6 +1172,16 @@ fn build_fragmented_mvhd(
     Ok(mvhd)
 }
 
+fn audio_role_box(track: &PreparedTrack<'_>) -> Result<Option<Vec<u8>>, MuxError> {
+    let Some(role) = track.config.audio_role else {
+        return Ok(None);
+    };
+    let mut kind = crate::boxes::iso14496_12::Kind::default();
+    kind.scheme_uri = "urn:mpeg:dash:role:2011".into();
+    kind.value = role.into();
+    encode_raw_box(FourCc::from_bytes(*b"udta"), &encode_typed_box(&kind, &[])?).map(Some)
+}
+
 fn build_fragmented_trak_bytes(
     track: &PreparedTrack<'_>,
     fragmented_creation_time: u32,
@@ -1127,9 +1189,12 @@ fn build_fragmented_trak_bytes(
     let tkhd = build_fragmented_tkhd(track, fragmented_creation_time)?;
     let mdia = build_fragmented_mdia_bytes(track, fragmented_creation_time)?;
     let mut children = vec![encode_typed_box(&tkhd, &[])?, mdia];
-    if let Some(edts) = build_edts_bytes(track, 0)? {
+    if let Some(edit) = &track.config.fragmented_edit {
+        children.push(edit.edts.clone());
+    } else if let Some(edts) = build_edts_bytes(track, 0)? {
         children.push(edts);
     }
+    children.extend(audio_role_box(track)?);
     encode_typed_box(&Trak, &children.concat())
 }
 
@@ -1144,7 +1209,9 @@ fn build_fragmented_tkhd(
         MuxTrackKind::Audio => 0x0100,
         MuxTrackKind::Video | MuxTrackKind::Text | MuxTrackKind::Subtitle => 0,
     };
-    tkhd.matrix = IDENTITY_MATRIX;
+    if !track.config.kind().is_video() || tkhd.matrix == [0; 9] {
+        tkhd.matrix = IDENTITY_MATRIX;
+    }
     tkhd.set_version(0);
     tkhd.creation_time_v0 = fragmented_creation_time;
     tkhd.modification_time_v0 = fragmented_creation_time;
@@ -1198,12 +1265,12 @@ fn build_fragmented_mdia_bytes(
     let mdhd = build_fragmented_mdhd(track, fragmented_creation_time)?;
     let hdlr = build_hdlr(track);
     let minf = build_fragmented_minf_bytes(track)?;
-    let children = [
-        encode_typed_box(&mdhd, &[])?,
-        encode_typed_box(&hdlr, &[])?,
-        minf,
-    ]
-    .concat();
+    let mut children = encode_typed_box(&mdhd, &[])?;
+    children.extend(encode_typed_box(&hdlr, &[])?);
+    if let Some(elng) = &track.config.extended_language_box {
+        children.extend_from_slice(elng);
+    }
+    children.extend(minf);
     encode_typed_box(&Mdia, &children)
 }
 
@@ -1328,7 +1395,7 @@ fn build_fragment_moof_bytes(
     mfhd.sequence_number = sequence_number;
     let provisional_trafs = runs
         .iter()
-        .map(|run| build_traf_bytes(run.track, &run.samples, 0))
+        .map(|run| build_traf_bytes(run.track, run.samples, 0))
         .collect::<Result<Vec<_>, _>>()?;
     let provisional_moof = encode_typed_box(
         &Moof,
@@ -1347,7 +1414,7 @@ fn build_fragment_moof_bytes(
                 .ok_or(MuxError::LayoutOverflow("fragment data offset"))?;
             build_traf_bytes(
                 run.track,
-                &run.samples,
+                run.samples,
                 i32::try_from(data_offset)
                     .map_err(|_| MuxError::LayoutOverflow("fragment data offset"))?,
             )
@@ -1548,24 +1615,14 @@ fn build_trun(
 }
 
 fn build_sidx_bytes(
-    file_config: &MuxFileConfig,
     track: &PreparedTrack<'_>,
     fragments: &[FragmentLayout],
     single_sidx_reference: bool,
 ) -> Result<Vec<u8>, MuxError> {
-    if track_uses_direct_iamf_flat_timing(track)
-        || (sample_entry_matches(track.sample_entry_box, &[b"iamf"])
-            && track
-                .samples
-                .iter()
-                .any(|sample| sample.duration_movie == u32::MAX))
-    {
-        return Ok(Vec::new());
-    }
     let mut sidx = Sidx::default();
     sidx.reference_id = track.config.track_id();
-    sidx.timescale = file_config.movie_timescale();
-    let presentation_trim = sidx_presentation_trim(track, file_config)?;
+    sidx.timescale = track.config.timescale();
+    let presentation_trim = track.edit_media_time.unwrap_or(0);
     let built_references = if let Some(reference_group_fragment_counts) =
         track.fragmented_reference_group_fragment_counts.as_deref()
     {
@@ -1585,20 +1642,23 @@ fn build_sidx_bytes(
     } else {
         fragments
             .iter()
-            .enumerate()
-            .map(|(index, fragment)| {
-                build_sidx_reference(
-                    std::iter::once(fragment),
-                    if index == 0 { presentation_trim } else { 0 },
-                    true,
-                )
+            .map(|fragment| {
+                build_sidx_reference(std::iter::once(fragment), presentation_trim, true)
             })
             .collect::<Result<Vec<_>, MuxError>>()?
     };
     let earliest_presentation_time = built_references
         .first()
         .map(|reference| reference.earliest_presentation_time)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .checked_add(
+            track
+                .config
+                .fragmented_edit
+                .as_ref()
+                .map_or(0, |edit| edit.delay_media),
+        )
+        .ok_or(MuxError::LayoutOverflow("sidx presentation delay"))?;
     if earliest_presentation_time > u64::from(u32::MAX) {
         sidx.set_version(1);
         sidx.earliest_presentation_time_v1 = earliest_presentation_time;
@@ -1619,41 +1679,35 @@ fn build_sidx_bytes(
 }
 
 fn build_fragment_segment_index_bytes(
-    file_config: &MuxFileConfig,
     track: &PreparedTrack<'_>,
     fragments: &[FragmentLayout],
 ) -> Result<Vec<Vec<u8>>, MuxError> {
-    if track_uses_direct_iamf_flat_timing(track)
-        || (sample_entry_matches(track.sample_entry_box, &[b"iamf"])
-            && track
-                .samples
-                .iter()
-                .any(|sample| sample.duration_movie == u32::MAX))
-    {
-        return Ok(vec![Vec::new(); fragments.len()]);
-    }
-
-    let presentation_trim = sidx_presentation_trim(track, file_config)?;
+    let presentation_trim = track.edit_media_time.unwrap_or(0);
     fragments
         .iter()
-        .enumerate()
-        .map(|(index, fragment)| {
-            let built_reference = build_sidx_reference(
-                std::iter::once(fragment),
-                if index == 0 { presentation_trim } else { 0 },
-                false,
-            )?;
+        .map(|fragment| {
+            let built_reference =
+                build_sidx_reference(std::iter::once(fragment), presentation_trim, false)?;
             let mut sidx = Sidx::default();
             sidx.reference_id = track.config.track_id();
-            sidx.timescale = file_config.movie_timescale();
-            if built_reference.earliest_presentation_time > u64::from(u32::MAX) {
+            sidx.timescale = track.config.timescale();
+            let earliest = built_reference
+                .earliest_presentation_time
+                .checked_add(
+                    track
+                        .config
+                        .fragmented_edit
+                        .as_ref()
+                        .map_or(0, |edit| edit.delay_media),
+                )
+                .ok_or(MuxError::LayoutOverflow("sidx presentation delay"))?;
+            if earliest > u64::from(u32::MAX) {
                 sidx.set_version(1);
-                sidx.earliest_presentation_time_v1 = built_reference.earliest_presentation_time;
+                sidx.earliest_presentation_time_v1 = earliest;
                 sidx.first_offset_v1 = 0;
             } else {
-                sidx.earliest_presentation_time_v0 =
-                    u32::try_from(built_reference.earliest_presentation_time)
-                        .map_err(|_| MuxError::LayoutOverflow("sidx earliest presentation time"))?;
+                sidx.earliest_presentation_time_v0 = u32::try_from(earliest)
+                    .map_err(|_| MuxError::LayoutOverflow("sidx earliest presentation time"))?;
                 sidx.first_offset_v0 = 0;
             }
             sidx.references = vec![built_reference.reference];
@@ -1670,28 +1724,6 @@ fn limit_sidx_references(mut references: Vec<BuiltSidxReference>) -> Vec<BuiltSi
     references
 }
 
-fn sidx_presentation_trim(
-    track: &PreparedTrack<'_>,
-    file_config: &MuxFileConfig,
-) -> Result<u64, MuxError> {
-    track
-        .edit_media_time
-        .map(|media_time| {
-            scale_track_time_to_movie(
-                track.config.track_id(),
-                i64::try_from(media_time)
-                    .map_err(|_| MuxError::LayoutOverflow("sidx edit-list trim"))?,
-                track.config.timescale(),
-                file_config.movie_timescale(),
-            )
-            .and_then(|value| {
-                u64::try_from(value).map_err(|_| MuxError::LayoutOverflow("sidx edit-list trim"))
-            })
-        })
-        .transpose()?
-        .map_or(Ok(0), Ok)
-}
-
 fn build_grouped_sidx_references(
     track: &PreparedTrack<'_>,
     fragments: &[FragmentLayout],
@@ -1701,7 +1733,7 @@ fn build_grouped_sidx_references(
 ) -> Result<Vec<BuiltSidxReference>, MuxError> {
     let mut references = Vec::with_capacity(reference_group_fragment_counts.len());
     let mut fragment_index = 0_usize;
-    for (group_index, &group_fragment_count) in reference_group_fragment_counts.iter().enumerate() {
+    for &group_fragment_count in reference_group_fragment_counts {
         let fragment_count = usize::try_from(group_fragment_count)
             .map_err(|_| MuxError::LayoutOverflow("sidx grouped fragment count"))?;
         let next_fragment_index = fragment_index
@@ -1716,11 +1748,7 @@ fn build_grouped_sidx_references(
             })?;
         references.push(build_sidx_reference(
             fragment_group.iter(),
-            if group_index == 0 {
-                presentation_trim
-            } else {
-                0
-            },
+            presentation_trim,
             include_segment_type,
         )?);
         fragment_index = next_fragment_index;
@@ -1751,9 +1779,9 @@ where
     let presentation_trim_i128 = i128::from(presentation_trim);
 
     for fragment in fragments {
-        if !saw_any_sample && !fragment.sidx_samples.is_empty() {
-            starts_with_sap = fragment
-                .sidx_samples
+        let sidx_samples = &fragment.samples[fragment.sidx_samples.clone()];
+        if !saw_any_sample && !sidx_samples.is_empty() {
+            starts_with_sap = sidx_samples
                 .first()
                 .map(|sample| sample.is_sync_sample)
                 .unwrap_or(false);
@@ -1784,12 +1812,12 @@ where
         referenced_size = referenced_size
             .checked_add(payload_size)
             .ok_or(MuxError::LayoutOverflow("sidx referenced size"))?;
-        for sample in &fragment.sidx_samples {
-            let presentation_start = i128::from(sample.decode_time_movie)
-                .saturating_add(i128::from(sample.composition_offset_movie))
+        for sample in sidx_samples {
+            let presentation_start = i128::from(sample.decode_time_media)
+                .saturating_add(i128::from(sample.composition_offset_media))
                 .saturating_sub(presentation_trim_i128);
             let presentation_end =
-                presentation_start.saturating_add(i128::from(sample.duration_movie));
+                presentation_start.saturating_add(i128::from(sample.duration_media));
             if presentation_start < 0 {
                 if presentation_end > 0 {
                     let clipped_duration = u64::try_from(presentation_end)
@@ -1806,7 +1834,7 @@ where
                 let normalized_presentation_start = u64::try_from(presentation_start)
                     .map_err(|_| MuxError::LayoutOverflow("sidx presentation start"))?;
                 subsegment_duration = subsegment_duration
-                    .checked_add(u64::from(sample.duration_movie))
+                    .checked_add(u64::from(sample.duration_media))
                     .ok_or(MuxError::LayoutOverflow("sidx subsegment duration"))?;
                 earliest_presentation_time = Some(
                     earliest_presentation_time.map_or(normalized_presentation_start, |current| {
@@ -2409,14 +2437,12 @@ fn prepare_track<'a>(
         prepared_samples.push(PreparedSample {
             source_index: staged.source_index(),
             source_data_offset: staged.data_offset(),
-            decode_time_movie: staged.decode_time(),
             decode_time_media,
             output_offset: sample.output_offset(),
             sample_size: u64::from(staged.data_size()),
             duration_movie: staged.duration(),
             duration_media: u32::try_from(duration_media)
                 .map_err(|_| MuxError::LayoutOverflow("sample duration"))?,
-            composition_offset_movie: staged.composition_time_offset(),
             composition_offset_media,
             is_sync_sample: staged.is_sync_sample(),
             sample_description_index,
@@ -2686,7 +2712,6 @@ fn build_flat_iods_bytes(
         return Ok(None);
     }
     if has_iamf
-        && !imported_authority_tracks
         && !has_avc
         && !has_vvc
         && !has_mp4a
@@ -2934,9 +2959,7 @@ fn build_mvhd(
 
     let mut mvhd = Mvhd::default();
     mvhd.timescale = movie_timescale;
-    if movie_duration > u64::from(u32::MAX)
-        && !tracks.iter().all(track_uses_direct_iamf_flat_timing)
-    {
+    if movie_duration > u64::from(u32::MAX) {
         mvhd.set_version(1);
         mvhd.duration_v1 = movie_duration;
     } else {
@@ -2959,7 +2982,7 @@ fn build_mvhd(
     Ok(mvhd)
 }
 
-fn flat_movie_header_timescale(file_config: &MuxFileConfig) -> u32 {
+pub(super) fn flat_movie_header_timescale(file_config: &MuxFileConfig) -> u32 {
     if file_config.auto_flat_profile() && !file_config.preserve_auto_flat_movie_timescale() {
         AUTO_FLAT_MOVIE_TIMESCALE
     } else {
@@ -2968,6 +2991,9 @@ fn flat_movie_header_timescale(file_config: &MuxFileConfig) -> u32 {
 }
 
 fn flat_movie_duration(track: &PreparedTrack<'_>, movie_timescale: u32) -> u64 {
+    if let Some(duration) = track.config.rescaled_edit_duration {
+        return duration;
+    }
     let presentation_duration_media = track
         .flat_timing_override
         .map(|override_value| override_value.presentation_duration)
@@ -3025,6 +3051,7 @@ fn build_trak_bytes(
     }
     children.extend(preserved_tref);
     children.push(mdia);
+    children.extend(audio_role_box(track)?);
     children.extend(preserved_other_boxes);
     encode_typed_box(&Trak, &children.concat())
 }
@@ -3065,13 +3092,13 @@ fn build_tkhd_with_movie_timescale(
     tkhd.set_flags(track.config.tkhd_flags());
     tkhd.track_id = track.config.track_id();
     let movie_duration = flat_movie_duration(track, movie_timescale);
-    if movie_duration > u64::from(u32::MAX) && !track_uses_direct_iamf_flat_timing(track) {
+    if movie_duration > u64::from(u32::MAX) {
         tkhd.set_version(1);
         tkhd.duration_v1 = movie_duration;
     } else {
         tkhd.duration_v0 = movie_duration as u32;
     }
-    tkhd.layer = 0;
+    tkhd.layer = track.config.layer;
     tkhd.alternate_group = track.config.alternate_group();
     tkhd.volume = track.config.volume();
     tkhd.matrix = track.config.matrix();
@@ -3103,12 +3130,12 @@ fn build_mdia_bytes(
         mdat_header_size,
         mdat_data_start,
     )?;
-    let children = [
-        encode_typed_box(&mdhd, &[])?,
-        encode_typed_box(&hdlr, &[])?,
-        minf,
-    ]
-    .concat();
+    let mut children = encode_typed_box(&mdhd, &[])?;
+    children.extend(encode_typed_box(&hdlr, &[])?);
+    if let Some(elng) = &track.config.extended_language_box {
+        children.extend_from_slice(elng);
+    }
+    children.extend(minf);
     encode_typed_box(&Mdia, &children)
 }
 
@@ -3799,12 +3826,6 @@ fn track_uses_imported_authority_headers(track: &PreparedTrack<'_>) -> bool {
         || track.config.flat_source_media_creation_time().is_some()
 }
 
-fn track_uses_direct_iamf_flat_timing(track: &PreparedTrack<'_>) -> bool {
-    sample_entry_matches(track.sample_entry_box, &[b"iamf"])
-        && !track_uses_imported_authority_headers(track)
-        && track.flat_timing_override.is_some()
-}
-
 pub(super) fn build_visual_random_access_sgpd() -> Sgpd {
     let mut sgpd = Sgpd::default();
     sgpd.set_version(1);
@@ -3870,16 +3891,11 @@ where
 }
 
 pub(super) fn encode_raw_box(box_type: FourCc, payload: &[u8]) -> Result<Vec<u8>, MuxError> {
-    let mut cursor = Cursor::new(Vec::new());
     let payload_size =
         u64::try_from(payload.len()).map_err(|_| MuxError::LayoutOverflow("box payload"))?;
-    let header = BoxInfo::new(box_type, BoxInfo::new(box_type, 8).size() + payload_size);
-    let written = header.write(&mut cursor)?;
-    if written.payload_size()? != payload_size {
-        return Err(MuxError::LayoutOverflow("box header normalization"));
-    }
-    cursor.get_mut().extend_from_slice(payload);
-    Ok(cursor.into_inner())
+    let mut bytes = encode_header_only(box_type, payload_size, "box payload")?;
+    bytes.extend_from_slice(payload);
+    Ok(bytes)
 }
 
 fn encode_header_only(
@@ -3887,16 +3903,13 @@ fn encode_header_only(
     payload_size: u64,
     field_name: &'static str,
 ) -> Result<Vec<u8>, MuxError> {
-    let mut cursor = Cursor::new(Vec::new());
-    let header = BoxInfo::new(
-        box_type,
-        BoxInfo::new(box_type, 8)
-            .size()
-            .checked_add(payload_size)
-            .ok_or(MuxError::LayoutOverflow(field_name))?,
-    );
-    header.write(&mut cursor)?;
-    Ok(cursor.into_inner())
+    let header_size = box_header_size_for_payload(payload_size);
+    let total_size = payload_size
+        .checked_add(header_size)
+        .ok_or(MuxError::LayoutOverflow(field_name))?;
+    Ok(BoxInfo::new(box_type, total_size)
+        .with_header_size(header_size)
+        .encode())
 }
 
 fn validate_sample_entry_box(config: &MuxTrackConfig) -> Result<(), MuxError> {
@@ -4285,11 +4298,23 @@ fn canonicalize_fragmented_audio_sample_entry_box(
     let (sample_entry, child_boxes, trailing_bytes) =
         decode_audio_sample_entry_parts(sample_entry_box)?;
     let sample_entry_type = sample_entry.sample_entry.box_type;
-    let normalized_sample_rate = if sample_entry_type == FourCc::from_bytes(*b"mp4a") {
-        fragmented_mp4a_sample_entry_sample_rate(sample_entry_box)?
-    } else {
-        sample_entry.sample_rate
-    };
+    let mut extended_rate = Vec::new();
+    let mut normalized_sample_rate = sample_entry.sample_rate;
+    if sample_entry_type == FourCc::from_bytes(*b"mp4a")
+        && !child_boxes
+            .iter()
+            .any(|child| sample_entry_box_type(child).ok() == Some(FourCc::from_bytes(*b"srat")))
+    {
+        for child in &child_boxes {
+            if sample_entry_box_type(child)? == FourCc::from_bytes(*b"esds") {
+                let esds = decode_typed_box::<Esds>(child)?;
+                if let Ok(Some(rate)) = detect_aac_effective_sample_rate(&esds) {
+                    normalized_sample_rate = encode_audio_sample_rate(rate, &mut extended_rate)?;
+                    break;
+                }
+            }
+        }
+    }
     let normalized_channel_count = if sample_entry_type == FourCc::from_bytes(*b"ec-3") {
         2
     } else {
@@ -4321,22 +4346,19 @@ fn canonicalize_fragmented_audio_sample_entry_box(
     }
 
     let mut child_payload = normalized_children.concat();
+    child_payload.extend_from_slice(&extended_rate);
     child_payload.extend_from_slice(&trailing_bytes);
     encode_typed_box(&normalized_sample_entry, &child_payload)
 }
 
-fn fragmented_mp4a_sample_entry_sample_rate(sample_entry_box: &[u8]) -> Result<u32, MuxError> {
-    let (sample_entry, child_boxes, _) = decode_audio_sample_entry_parts(sample_entry_box)?;
-    for child_box in child_boxes {
-        if sample_entry_box_type(&child_box)? != FourCc::from_bytes(*b"esds") {
-            continue;
-        }
-        let esds = decode_typed_box::<Esds>(&child_box)?;
-        if let Ok(Some(sample_rate)) = detect_aac_effective_sample_rate(&esds) {
-            return Ok(sample_rate << 16);
-        }
+pub(super) fn encode_audio_sample_rate(rate: u32, children: &mut Vec<u8>) -> Result<u32, MuxError> {
+    if let Some(field) = rate.checked_mul(1 << 16) {
+        return Ok(field);
     }
-    Ok(sample_entry.sample_rate)
+    let mut srat = crate::boxes::iso14496_12::Srat::default();
+    srat.sampling_rate = rate;
+    children.extend_from_slice(&encode_typed_box(&srat, &[])?);
+    Ok(0)
 }
 
 pub(crate) fn append_audio_sample_entry_btrt(
@@ -4776,21 +4798,45 @@ fn find_opaque_text_sample_entry_inline_child_start(payload: &[u8]) -> Option<us
     None
 }
 
+struct FragmentCopy {
+    positions: Vec<Option<u64>>,
+    buffer: Vec<u8>,
+}
+
+impl FragmentCopy {
+    fn new(count: usize) -> Self {
+        Self {
+            positions: vec![None; count],
+            buffer: vec![0; 64 * 1024],
+        }
+    }
+
+    fn needs_seek(&mut self, sample: &PreparedSample) -> bool {
+        let next = &mut self.positions[sample.source_index];
+        let seek = *next != Some(sample.source_data_offset);
+        *next = sample.source_data_offset.checked_add(sample.sample_size);
+        seek
+    }
+}
+
 fn copy_fragment_payloads<R, W>(
     sources: &mut [R],
     writer: &mut W,
     fragment: &FragmentLayout,
+    copy: &mut FragmentCopy,
 ) -> Result<(), MuxError>
 where
     R: Read + Seek,
     W: Write,
 {
-    let mut buffer = [0_u8; 16 * 1024];
     for sample in &fragment.samples {
         let source = sources
             .get_mut(sample.source_index)
             .ok_or(MuxError::LayoutOverflow("fragment source index"))?;
-        source.seek(std::io::SeekFrom::Start(sample.source_data_offset))?;
+        if copy.needs_seek(sample) {
+            source.seek(std::io::SeekFrom::Start(sample.source_data_offset))?;
+        }
+        let buffer = &mut copy.buffer;
         let mut remaining = sample.sample_size;
         while remaining > 0 {
             let chunk_len = usize::try_from(remaining.min(buffer.len() as u64))
@@ -4809,19 +4855,23 @@ async fn copy_fragment_payloads_async<R, W>(
     sources: &mut [R],
     writer: &mut W,
     fragment: &FragmentLayout,
+    copy: &mut FragmentCopy,
 ) -> Result<(), MuxError>
 where
     R: AsyncReadSeek,
     W: AsyncWrite + Unpin,
 {
-    let mut buffer = vec![0_u8; 16 * 1024];
     for sample in &fragment.samples {
+        tokio::task::consume_budget().await;
         let source = sources
             .get_mut(sample.source_index)
             .ok_or(MuxError::LayoutOverflow("fragment source index"))?;
-        source
-            .seek(std::io::SeekFrom::Start(sample.source_data_offset))
-            .await?;
+        if copy.needs_seek(sample) {
+            source
+                .seek(std::io::SeekFrom::Start(sample.source_data_offset))
+                .await?;
+        }
+        let buffer = &mut copy.buffer;
         let mut remaining = sample.sample_size;
         while remaining > 0 {
             let chunk_len = usize::try_from(remaining.min(buffer.len() as u64))
@@ -4921,1852 +4971,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::boxes::iso14496_12::AVCDecoderConfiguration;
-    use crate::mux::StscRunEncodingMode;
-    use crate::mux::{
-        FlatTimingOverride, MuxInterleavePolicy, MuxStagedMediaItem,
-        plan_staged_media_items_with_chunk_sample_counts,
-    };
-
-    fn test_prepared_sample(
-        decode_time_movie: u64,
-        duration_movie: u32,
-        is_sync_sample: bool,
-    ) -> PreparedSample {
-        test_prepared_sample_with_size(decode_time_movie, duration_movie, 0, is_sync_sample)
-    }
-
-    fn test_prepared_sample_with_size(
-        decode_time_movie: u64,
-        duration_movie: u32,
-        sample_size: u64,
-        is_sync_sample: bool,
-    ) -> PreparedSample {
-        PreparedSample {
-            source_index: 0,
-            source_data_offset: 0,
-            decode_time_movie,
-            decode_time_media: 0,
-            output_offset: 0,
-            sample_size,
-            duration_movie,
-            duration_media: 0,
-            composition_offset_movie: 0,
-            composition_offset_media: 0,
-            is_sync_sample,
-            sample_description_index: 1,
-        }
-    }
-
-    #[test]
-    fn build_fragmented_tkhd_uses_default_reference_flags() {
-        let config = MuxTrackConfig::new_audio(1, 48_000, Vec::new()).with_tkhd_flags(0x000f);
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &[],
-            samples: Vec::new(),
-            chunk_sample_counts: Vec::new(),
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 0,
-            presentation_duration_media: 0,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let tkhd = build_fragmented_tkhd(&track, 123).expect("fragmented tkhd");
-
-        assert_eq!(tkhd.flags(), DEFAULT_FRAGMENTED_TKHD_FLAGS);
-    }
-
-    #[test]
-    fn build_fragmented_tkhd_resets_audio_volume_and_matrix() {
-        let config = MuxTrackConfig::new_audio(1, 48_000, Vec::new())
-            .with_volume(0)
-            .with_matrix([0; 9])
-            .with_alternate_group(7);
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &[],
-            samples: Vec::new(),
-            chunk_sample_counts: Vec::new(),
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 0,
-            presentation_duration_media: 0,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let tkhd = build_fragmented_tkhd(&track, 123).expect("fragmented tkhd");
-
-        assert_eq!(tkhd.alternate_group, 0);
-        assert_eq!(tkhd.volume, 0x0100);
-        assert_eq!(tkhd.matrix, IDENTITY_MATRIX);
-    }
-
-    #[test]
-    fn build_sidx_reference_tracks_delayed_first_sap_after_trim() {
-        let mut samples = Vec::new();
-        for sample_index in 0..26_u64 {
-            samples.push(test_prepared_sample(
-                sample_index * 1024,
-                1024,
-                sample_index == 25,
-            ));
-        }
-        let fragment = FragmentLayout {
-            segment_type_bytes: Vec::new(),
-            metadata_bytes: Vec::new(),
-            moof_bytes: Vec::new(),
-            mdat_header: Vec::new(),
-            samples: samples.clone(),
-            sidx_samples: samples,
-        };
-
-        let built =
-            build_sidx_reference(std::iter::once(&fragment), 3_072, true).expect("sidx reference");
-
-        assert!(!built.reference.starts_with_sap);
-        assert_eq!(built.reference.sap_type, 1);
-        assert_eq!(built.reference.sap_delta_time, 22_528);
-        assert_eq!(built.earliest_presentation_time, 0);
-        assert_eq!(built.reference.subsegment_duration, 23_552);
-    }
-
-    fn immediate_child_types(encoded_box: &[u8]) -> Vec<FourCc> {
-        let mut cursor = Cursor::new(encoded_box);
-        let parent = BoxInfo::read(&mut cursor).expect("parent header");
-        let mut child_types = Vec::new();
-        std::io::Seek::seek(&mut cursor, std::io::SeekFrom::Start(parent.header_size())).unwrap();
-        while cursor.position() < parent.size() {
-            let child = BoxInfo::read(&mut cursor).expect("child header");
-            child_types.push(child.box_type());
-            child.seek_to_end(&mut cursor).expect("child seek");
-        }
-        child_types
-    }
-
-    #[test]
-    fn build_trak_bytes_places_preserved_tref_before_mdia() {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("sample entry");
-        let tref_child =
-            encode_raw_box(FourCc::from_bytes(*b"sync"), &1_u32.to_be_bytes()).expect("tref child");
-        let tref = encode_raw_box(FourCc::from_bytes(*b"tref"), &tref_child).expect("tref");
-        let udta = encode_raw_box(FourCc::from_bytes(*b"udta"), b"user").expect("udta");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone())
-            .with_preserved_flat_trak_boxes(vec![tref, udta]);
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample_with_size(0, 1_024, 4, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_024,
-            presentation_duration_media: 1_024,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let trak =
-            build_trak_bytes(&MuxFileConfig::new(48_000), &track, 24, 8, 256, None).expect("trak");
-
-        assert_eq!(
-            immediate_child_types(&trak),
-            vec![
-                FourCc::from_bytes(*b"tkhd"),
-                FourCc::from_bytes(*b"tref"),
-                FourCc::from_bytes(*b"mdia"),
-                FourCc::from_bytes(*b"udta"),
-            ]
-        );
-    }
-
-    fn test_visual_sample_entry_box(box_type: FourCc) -> Vec<u8> {
-        encode_typed_box(
-            &VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type,
-                    data_reference_index: 1,
-                },
-                width: 640,
-                height: 360,
-                ..VisualSampleEntry::default()
-            },
-            &[],
-        )
-        .expect("visual sample entry")
-    }
-
-    fn test_basic_sample_entry_box(box_type: FourCc) -> Vec<u8> {
-        encode_raw_box(box_type, &[0, 0, 0, 0, 0, 0, 0, 1]).expect("sample entry")
-    }
-
-    fn test_prepared_track<'a>(
-        config: &'a MuxTrackConfig,
-        sample_entry_box: &'a [u8],
-        duration: u32,
-    ) -> PreparedTrack<'a> {
-        PreparedTrack {
-            config,
-            sample_entry_box,
-            samples: vec![test_prepared_sample(0, duration, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: u64::from(duration),
-            presentation_duration_media: u64::from(duration),
-            edit_media_time: None,
-            flat_timing_override: None,
-        }
-    }
-
-    #[test]
-    fn infer_auto_flat_ftyp_profile_keeps_avc_brand_with_hevc_video() {
-        let avc_entry = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc1"));
-        let avc_config = MuxTrackConfig::new_video(1, 1_000, 640, 360, avc_entry.clone());
-        let avc_track = test_prepared_track(&avc_config, &avc_entry, 1_000);
-        let hevc_entry = test_visual_sample_entry_box(FourCc::from_bytes(*b"hvc1"));
-        let hevc_config = MuxTrackConfig::new_video(2, 1_000, 640, 360, hevc_entry.clone());
-        let hevc_track = test_prepared_track(&hevc_config, &hevc_entry, 1_000);
-
-        let (major_brand, minor_version, compatible_brands) =
-            infer_auto_flat_ftyp_profile(&[avc_track, hevc_track]);
-
-        assert_eq!(major_brand, FourCc::from_bytes(*b"iso4"));
-        assert_eq!(minor_version, 1);
-        assert_eq!(
-            compatible_brands,
-            vec![FourCc::from_bytes(*b"avc1"), FourCc::from_bytes(*b"iso4")]
-        );
-    }
-
-    #[test]
-    fn infer_auto_flat_ftyp_profile_keeps_avc_brand_with_avs3_video() {
-        let avc_entry = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc1"));
-        let avc_config = MuxTrackConfig::new_video(1, 1_000, 640, 360, avc_entry.clone());
-        let avc_track = test_prepared_track(&avc_config, &avc_entry, 1_000);
-        let avs3_entry = test_visual_sample_entry_box(FourCc::from_bytes(*b"avs3"));
-        let avs3_config = MuxTrackConfig::new_video(2, 1_000, 640, 360, avs3_entry.clone());
-        let avs3_track = test_prepared_track(&avs3_config, &avs3_entry, 1_000);
-
-        let (major_brand, minor_version, compatible_brands) =
-            infer_auto_flat_ftyp_profile(&[avc_track, avs3_track]);
-
-        assert_eq!(major_brand, FourCc::from_bytes(*b"iso4"));
-        assert_eq!(minor_version, 1);
-        assert_eq!(
-            compatible_brands,
-            vec![
-                FourCc::from_bytes(*b"avc1"),
-                FourCc::from_bytes(*b"iso4"),
-                FourCc::from_bytes(*b"cav3"),
-            ]
-        );
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_treats_avc3_as_avc() {
-        let sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc3"));
-        let config = MuxTrackConfig::new_video(1, 1_000, 640, 360, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_000, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_000,
-            presentation_duration_media: 1_000,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(1_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.visual_profile_level_indication, 0x7f);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_uses_simple_visual_profile_for_avc_plus_timed_text() {
-        let video_sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc1"));
-        let video_config =
-            MuxTrackConfig::new_video(1, 1_000, 640, 360, video_sample_entry_box.clone());
-        let video_track = test_prepared_track(&video_config, &video_sample_entry_box, 1_000);
-        let text_sample_entry_box = test_basic_sample_entry_box(FourCc::from_bytes(*b"stpp"));
-        let text_config =
-            MuxTrackConfig::new_subtitle(2, 1_000, 640, 360, text_sample_entry_box.clone());
-        let text_track = test_prepared_track(&text_config, &text_sample_entry_box, 1_000);
-        let file_config = MuxFileConfig::new(1_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[video_track, text_track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.visual_profile_level_indication, 0x15);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_keeps_avc_visual_profile_for_mp4s_subtitle() {
-        let video_sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc1"));
-        let video_config =
-            MuxTrackConfig::new_video(1, 1_000, 640, 360, video_sample_entry_box.clone());
-        let video_track = test_prepared_track(&video_config, &video_sample_entry_box, 1_000);
-        let subtitle_sample_entry_box = test_basic_sample_entry_box(FourCc::from_bytes(*b"mp4s"));
-        let subtitle_config =
-            MuxTrackConfig::new_subtitle(2, 1_000, 640, 360, subtitle_sample_entry_box.clone());
-        let subtitle_track =
-            test_prepared_track(&subtitle_config, &subtitle_sample_entry_box, 1_000);
-        let file_config = MuxFileConfig::new(1_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[video_track, subtitle_track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.visual_profile_level_indication, 0x7f);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_uses_unknown_visual_profile_for_imported_authority_avc_mp4a_tracks() {
-        let video_sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc1"));
-        let video_config =
-            MuxTrackConfig::new_video(1, 1_000, 640, 360, video_sample_entry_box.clone())
-                .with_flat_source_track_creation_time(Some(1))
-                .with_flat_source_media_creation_time(Some(1));
-        let video_track = PreparedTrack {
-            config: &video_config,
-            sample_entry_box: &video_sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_000, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_000,
-            presentation_duration_media: 1_000,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let audio_sample_entry_box = encode_typed_box(
-            &AudioSampleEntry {
-                sample_entry: SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4a"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..AudioSampleEntry::default()
-            },
-            &[],
-        )
-        .expect("mp4a sample entry");
-        let audio_config = MuxTrackConfig::new_audio(2, 48_000, audio_sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1))
-            .with_flat_source_media_creation_time(Some(1));
-        let audio_track = PreparedTrack {
-            config: &audio_config,
-            sample_entry_box: &audio_sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_024, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_024,
-            presentation_duration_media: 1_024,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(1_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[video_track, audio_track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.visual_profile_level_indication, 0xff);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_omits_direct_vvc1_tracks() {
-        let sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"vvc1"));
-        let config = MuxTrackConfig::new_video(1, 1_000, 640, 360, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_000, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_000,
-            presentation_duration_media: 1_000,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(1_000).with_auto_flat_profile(true);
-
-        assert!(
-            build_flat_iods_bytes(&file_config, &[track])
-                .expect("flat iods")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_uses_no_visual_profile_for_vvc_mp4a_tracks() {
-        let video_sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"vvc1"));
-        let video_config =
-            MuxTrackConfig::new_video(1, 90_000, 640, 360, video_sample_entry_box.clone());
-        let video_track = test_prepared_track(&video_config, &video_sample_entry_box, 0);
-        let audio_sample_entry_box = encode_typed_box(
-            &AudioSampleEntry {
-                sample_entry: SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4a"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..AudioSampleEntry::default()
-            },
-            &[],
-        )
-        .expect("mp4a sample entry");
-        let audio_config = MuxTrackConfig::new_audio(2, 48_000, audio_sample_entry_box.clone());
-        let audio_track = test_prepared_track(&audio_config, &audio_sample_entry_box, 1_024);
-        let file_config = MuxFileConfig::new(1_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[video_track, audio_track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.visual_profile_level_indication, 0xff);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_omits_imported_authority_vorbis_only_tracks() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"mp4a"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 48_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let mut esds = Esds::default();
-        esds.descriptors = vec![Descriptor {
-            tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-            decoder_config_descriptor: Some(crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                object_type_indication: 0xDD,
-                stream_type: 5,
-                reserved: true,
-                ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-            }),
-            ..Descriptor::default()
-        }];
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&esds, &[]).expect("esds"))
-                .expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1))
-            .with_flat_source_media_creation_time(Some(1));
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_024, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_024,
-            presentation_duration_media: 1_024,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(48_000).with_auto_flat_profile(true);
-
-        assert!(
-            build_flat_iods_bytes(&file_config, &[track])
-                .expect("flat iods")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_omits_imported_authority_voice_mp4a_only_tracks() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"mp4a"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 8_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let mut esds = Esds::default();
-        esds.descriptors = vec![Descriptor {
-            tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-            decoder_config_descriptor: Some(crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                object_type_indication: 0xE1,
-                stream_type: 5,
-                reserved: true,
-                ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-            }),
-            ..Descriptor::default()
-        }];
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&esds, &[]).expect("esds"))
-                .expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 8_000, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1))
-            .with_flat_source_media_creation_time(Some(1));
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 160, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 160,
-            presentation_duration_media: 160,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(8_000)
-            .with_auto_flat_profile(true)
-            .with_allow_audio_only_iods(true);
-
-        assert!(
-            build_flat_iods_bytes(&file_config, &[track])
-                .expect("flat iods")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_omits_imported_authority_direct_voice_only_tracks() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"sqcp"),
-                data_reference_index: 1,
-            },
-            channel_count: 1,
-            sample_size: 16,
-            sample_rate: 8_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let sample_entry_box = encode_typed_box(&sample_entry, &[]).expect("sqcp sample entry");
-        let config = MuxTrackConfig::new_audio(1, 8_000, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1))
-            .with_flat_source_media_creation_time(Some(1));
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 160, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 160,
-            presentation_duration_media: 160,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(8_000)
-            .with_auto_flat_profile(true)
-            .with_allow_audio_only_iods(true);
-
-        assert!(
-            build_flat_iods_bytes(&file_config, &[track])
-                .expect("flat iods")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_omits_imported_authority_speex_only_tracks() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"spex"),
-                data_reference_index: 1,
-            },
-            channel_count: 1,
-            sample_size: 16,
-            sample_rate: 16_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let sample_entry_box = encode_typed_box(&sample_entry, &[]).expect("spex sample entry");
-        let config = MuxTrackConfig::new_audio(1, 16_000, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1))
-            .with_flat_source_media_creation_time(Some(1))
-            .with_omit_flat_iods(true);
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 320, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 320,
-            presentation_duration_media: 320,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(16_000)
-            .with_auto_flat_profile(true)
-            .with_allow_audio_only_iods(true);
-
-        assert!(
-            build_flat_iods_bytes(&file_config, &[track])
-                .expect("flat iods")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_authors_direct_speex_only_tracks() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"spex"),
-                data_reference_index: 1,
-            },
-            channel_count: 1,
-            sample_size: 16,
-            sample_rate: 16_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let sample_entry_box = encode_typed_box(&sample_entry, &[]).expect("spex sample entry");
-        let config = MuxTrackConfig::new_audio(1, 16_000, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 320, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 320,
-            presentation_duration_media: 320,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(16_000)
-            .with_auto_flat_profile(true)
-            .with_allow_audio_only_iods(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-        assert_eq!(descriptor.audio_profile_level_indication, 0xfe);
-        assert_eq!(descriptor.visual_profile_level_indication, 0xff);
-    }
-
-    #[test]
-    fn build_flat_udta_bytes_keeps_tool_metadata_for_imported_authority_speex_only_tracks() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"spex"),
-                data_reference_index: 1,
-            },
-            channel_count: 1,
-            sample_size: 16,
-            sample_rate: 16_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let sample_entry_box = encode_typed_box(&sample_entry, &[]).expect("spex sample entry");
-        let config = MuxTrackConfig::new_audio(1, 16_000, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1))
-            .with_flat_source_media_creation_time(Some(1));
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 320, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 320,
-            presentation_duration_media: 320,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(16_000).with_auto_flat_profile(true);
-
-        assert!(
-            build_flat_udta_bytes(&file_config, &[track])
-                .expect("flat udta")
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_uses_he_aac_v2_audio_profile_level() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"mp4a"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 48_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let mut esds = Esds::default();
-        esds.descriptors = vec![
-            Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-                decoder_config_descriptor: Some(
-                    crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                        object_type_indication: 0x40,
-                        stream_type: 5,
-                        reserved: true,
-                        ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-                    },
-                ),
-                ..Descriptor::default()
-            },
-            Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_SPECIFIC_INFO_TAG,
-                size: 9,
-                data: vec![0x10, 0x02, 0xb7, 0x2f, 0xc0, 0x00, 0x00, 0x2a, 0x44],
-                ..Descriptor::default()
-            },
-        ];
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&esds, &[]).expect("esds"))
-                .expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_024, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_024,
-            presentation_duration_media: 1_024,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(48_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.audio_profile_level_indication, 0x2c);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_uses_xhe_aac_audio_profile_level() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"mp4a"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 48_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let mut esds = Esds::default();
-        esds.descriptors = vec![
-            Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-                decoder_config_descriptor: Some(
-                    crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                        object_type_indication: 0x40,
-                        stream_type: 5,
-                        reserved: true,
-                        ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-                    },
-                ),
-                ..Descriptor::default()
-            },
-            Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_SPECIFIC_INFO_TAG,
-                size: 3,
-                data: vec![0xF9, 0x46, 0x40],
-                ..Descriptor::default()
-            },
-        ];
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&esds, &[]).expect("esds"))
-                .expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 2_048, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 2_048,
-            presentation_duration_media: 2_048,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(48_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.audio_profile_level_indication, 0x0f);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_uses_he_aac_audio_profile_level_for_low_rate_sbr() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"mp4a"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 24_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let mut esds = Esds::default();
-        esds.descriptors = vec![
-            Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-                decoder_config_descriptor: Some(
-                    crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                        object_type_indication: 0x40,
-                        stream_type: 5,
-                        reserved: true,
-                        ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-                    },
-                ),
-                ..Descriptor::default()
-            },
-            Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_SPECIFIC_INFO_TAG,
-                size: 4,
-                data: vec![0x2b, 0x92, 0x08, 0x00],
-                ..Descriptor::default()
-            },
-        ];
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&esds, &[]).expect("esds"))
-                .expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 24_000, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_024, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_024,
-            presentation_duration_media: 1_024,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(24_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.audio_profile_level_indication, 0x28);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_uses_unknown_audio_profile_for_imported_authority_mp3_mp4a() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"mp4a"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 48_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let mut esds = Esds::default();
-        esds.descriptors = vec![Descriptor {
-            tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-            decoder_config_descriptor: Some(crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                object_type_indication: 0x6b,
-                stream_type: 5,
-                reserved: true,
-                ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-            }),
-            ..Descriptor::default()
-        }];
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&esds, &[]).expect("esds"))
-                .expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1))
-            .with_flat_source_media_creation_time(Some(1));
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_152, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_152,
-            presentation_duration_media: 1_152,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(48_000)
-            .with_auto_flat_profile(true)
-            .with_allow_audio_only_iods(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.audio_profile_level_indication, 0xfe);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_uses_configured_mhm1_audio_profile_level() {
-        let btrt_bytes = encode_typed_box(&Btrt::default(), &[]).expect("btrt");
-        let sample_entry_box = encode_typed_box(
-            &AudioSampleEntry {
-                sample_entry: SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mhm1"),
-                    data_reference_index: 1,
-                },
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..AudioSampleEntry::default()
-            },
-            &btrt_bytes,
-        )
-        .expect("mhm1 sample entry");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone())
-            .with_flat_audio_profile_level_indication(0x0e);
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_024, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_024,
-            presentation_duration_media: 1_024,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(48_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.audio_profile_level_indication, 0x0e);
-    }
-
-    #[test]
-    fn build_flat_iods_bytes_uses_unknown_visual_profile_for_imported_authority_mpeg2_mp4v() {
-        let mut esds = Esds::default();
-        esds.descriptors = vec![Descriptor {
-            tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-            decoder_config_descriptor: Some(crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                object_type_indication: 0x60,
-                stream_type: 4,
-                reserved: true,
-                ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-            }),
-            ..Descriptor::default()
-        }];
-        let sample_entry_box = encode_typed_box(
-            &VisualSampleEntry {
-                sample_entry: SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4v"),
-                    data_reference_index: 1,
-                },
-                width: 640,
-                height: 360,
-                ..VisualSampleEntry::default()
-            },
-            &encode_typed_box(&esds, &[]).expect("esds"),
-        )
-        .expect("mp4v sample entry");
-        let config = MuxTrackConfig::new_video(1, 1_000, 640, 360, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1))
-            .with_flat_source_media_creation_time(Some(1));
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_000, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_000,
-            presentation_duration_media: 1_000,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(1_000).with_auto_flat_profile(true);
-
-        let iods_bytes = build_flat_iods_bytes(&file_config, &[track])
-            .expect("flat iods")
-            .expect("present iods");
-        let iods = decode_typed_box::<Iods>(&iods_bytes).expect("decode iods");
-        let descriptor = iods
-            .initial_object_descriptor()
-            .expect("initial descriptor");
-
-        assert_eq!(descriptor.visual_profile_level_indication, 0xfe);
-    }
-
-    #[test]
-    fn fragmented_visual_tkhd_dimensions_fixed_16_16_preserves_non_square_pasp_width() {
-        let avcc = encode_typed_box(
-            &AVCDecoderConfiguration {
-                configuration_version: 1,
-                profile: 100,
-                profile_compatibility: 0,
-                level: 31,
-                length_size_minus_one: 3,
-                ..AVCDecoderConfiguration::default()
-            },
-            &[],
-        )
-        .expect("avcc");
-        let pasp = encode_typed_box(
-            &Pasp {
-                h_spacing: 8,
-                v_spacing: 9,
-            },
-            &[],
-        )
-        .expect("pasp");
-        let sample_entry = encode_typed_box(
-            &VisualSampleEntry {
-                sample_entry: SampleEntry {
-                    box_type: FourCc::from_bytes(*b"avc1"),
-                    data_reference_index: 1,
-                },
-                width: 706,
-                height: 472,
-                ..VisualSampleEntry::default()
-            },
-            &[avcc, pasp].concat(),
-        )
-        .expect("sample entry");
-
-        let dimensions =
-            fragmented_visual_tkhd_dimensions_fixed_16_16(&sample_entry).expect("dimensions");
-
-        assert_eq!(dimensions, Some((41_127_481, 30_932_992)));
-    }
-
-    #[test]
-    fn build_mdhd_preserves_imported_authority_video_media_modification_time() {
-        let sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc1"));
-        let config = MuxTrackConfig::new_video(1, 1_000, 640, 360, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(0))
-            .with_flat_source_media_creation_time(Some(0))
-            .with_flat_source_media_modification_time(Some(0));
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_000, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_000,
-            presentation_duration_media: 1_000,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let mdhd = build_mdhd(&track, Some(123)).expect("mdhd");
-
-        assert_eq!(mdhd.creation_time(), 0);
-        assert_eq!(mdhd.modification_time(), 0);
-    }
-
-    #[test]
-    fn build_tkhd_uses_generated_modification_time_for_imported_authority_video_when_source_value_is_zero()
-     {
-        let sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc1"));
-        let config = MuxTrackConfig::new_video(1, 1_000, 640, 360, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(0))
-            .with_flat_source_track_modification_time(Some(0))
-            .with_flat_source_media_creation_time(Some(0));
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_000, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_000,
-            presentation_duration_media: 1_000,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-        let file_config = MuxFileConfig::new(1_000).with_auto_flat_profile(true);
-
-        let tkhd = build_tkhd(&file_config, &track, Some(123)).expect("tkhd");
-
-        assert_eq!(tkhd.creation_time(), 0);
-        assert_eq!(tkhd.modification_time(), 123);
-    }
-
-    #[test]
-    fn build_mdhd_keeps_generated_media_modification_time_for_imported_authority_audio() {
-        let sample_entry_box = encode_typed_box(
-            &AudioSampleEntry {
-                sample_entry: SampleEntry {
-                    box_type: FourCc::from_bytes(*b"mp4a"),
-                    data_reference_index: 1,
-                },
-                channel_count: 2,
-                sample_size: 16,
-                sample_rate: 48_000 << 16,
-                ..AudioSampleEntry::default()
-            },
-            &[],
-        )
-        .expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(0))
-            .with_flat_source_media_creation_time(Some(0))
-            .with_flat_source_media_modification_time(Some(0));
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_024, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_024,
-            presentation_duration_media: 1_024,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let mdhd = build_mdhd(&track, Some(123)).expect("mdhd");
-
-        assert_eq!(mdhd.creation_time(), 0);
-        assert_eq!(mdhd.modification_time(), 123);
-    }
-
-    #[test]
-    fn build_fragmented_ftyp_bytes_uses_avc3_brand_without_cmfc() {
-        let sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc3"));
-        let config = MuxTrackConfig::new_video(1, 1_000, 640, 360, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 1_000, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_000,
-            presentation_duration_media: 1_000,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let ftyp = build_fragmented_ftyp(&[track]).expect("fragmented ftyp");
-        let ftyp_bytes = encode_typed_box(&ftyp, &[]).expect("fragmented ftyp bytes");
-        let ftyp = decode_typed_box::<Ftyp>(&ftyp_bytes).expect("decode ftyp");
-
-        assert_eq!(ftyp.major_brand, FourCc::from_bytes(*b"mp41"));
-        assert_eq!(
-            ftyp.compatible_brands,
-            vec![
-                FourCc::from_bytes(*b"iso8"),
-                FourCc::from_bytes(*b"isom"),
-                FourCc::from_bytes(*b"mp41"),
-                FourCc::from_bytes(*b"dash"),
-                FourCc::from_bytes(*b"avc3"),
-            ]
-        );
-    }
-
-    #[test]
-    fn canonicalize_fragmented_sample_entry_box_sets_avc3_compressor_name() {
-        let sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"avc3"));
-
-        let normalized =
-            canonicalize_fragmented_sample_entry_box(&sample_entry_box).expect("normalize avc3");
-        let (sample_entry, _, _) =
-            decode_visual_sample_entry_parts(&normalized).expect("decode visual sample entry");
-        let visible_len = usize::from(sample_entry.compressorname[0]).min(31);
-
-        assert_eq!(
-            &sample_entry.compressorname[1..1 + visible_len],
-            b"AVC Coding"
-        );
-    }
-
-    #[test]
-    fn canonicalize_fragmented_sample_entry_box_reorders_extended_av1_children() {
-        let child_payload = [
-            encode_raw_box(FourCc::from_bytes(*b"av1C"), &[0]).expect("av1C"),
-            encode_raw_box(FourCc::from_bytes(*b"colr"), &[0]).expect("colr"),
-            encode_raw_box(FourCc::from_bytes(*b"btrt"), &[0]).expect("btrt"),
-            encode_raw_box(FourCc::from_bytes(*b"dvvC"), &[0]).expect("dvvC"),
-        ]
-        .concat();
-        let sample_entry_box = encode_typed_box(
-            &VisualSampleEntry {
-                sample_entry: crate::boxes::iso14496_12::SampleEntry {
-                    box_type: FourCc::from_bytes(*b"av01"),
-                    data_reference_index: 1,
-                },
-                width: 640,
-                height: 360,
-                ..VisualSampleEntry::default()
-            },
-            &child_payload,
-        )
-        .expect("av01 sample entry");
-
-        let normalized =
-            canonicalize_fragmented_sample_entry_box(&sample_entry_box).expect("normalize av01");
-        let child_types = visual_sample_entry_immediate_children(&normalized)
-            .expect("visual children")
-            .into_iter()
-            .map(|child_box| sample_entry_box_type(&child_box).expect("child type"))
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            child_types,
-            vec![
-                FourCc::from_bytes(*b"av1C"),
-                FourCc::from_bytes(*b"dvvC"),
-                FourCc::from_bytes(*b"colr"),
-            ]
-        );
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_trims_vp08_presentation_span_by_one_tick() {
-        let sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"vp08"));
-        let config = MuxTrackConfig::new_video(1, 30_000, 640, 360, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 259_999, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 259_999,
-            presentation_duration_media: 260_000,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration = fragmented_mehd_duration(30_000, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 259_998);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_preserves_full_imported_vp08_presentation_span() {
-        let sample_entry_box = test_visual_sample_entry_box(FourCc::from_bytes(*b"vp08"));
-        let config = MuxTrackConfig::new_video(1, 1_000_000, 640, 360, sample_entry_box.clone())
-            .with_stsc_run_encoding_mode(StscRunEncodingMode::PreserveTerminalBoundary);
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![test_prepared_sample(0, 2_736_000, true)],
-            chunk_sample_counts: vec![1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 2_736_000,
-            presentation_duration_media: 2_736_000,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration =
-            fragmented_mehd_duration(1_000_000, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 2_736_000);
-    }
-
-    #[test]
-    fn preserved_flat_stsc_override_keeps_explicit_duplicate_boundaries() {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("mp4a sample entry");
-        let mut preserved_stsc = Stsc::default();
-        preserved_stsc.entry_count = 3;
-        preserved_stsc.entries = vec![
-            StscEntry {
-                first_chunk: 1,
-                samples_per_chunk: 2,
-                sample_description_index: 1,
-            },
-            StscEntry {
-                first_chunk: 2,
-                samples_per_chunk: 2,
-                sample_description_index: 1,
-            },
-            StscEntry {
-                first_chunk: 3,
-                samples_per_chunk: 1,
-                sample_description_index: 1,
-            },
-        ];
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone())
-            .with_flat_stsc_override(preserved_stsc.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1_024, true),
-                test_prepared_sample(1_024, 1_024, true),
-                test_prepared_sample(2_048, 1_024, true),
-                test_prepared_sample(3_072, 1_024, true),
-                test_prepared_sample(4_096, 1_024, true),
-            ],
-            chunk_sample_counts: vec![2, 2, 1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 5_120,
-            presentation_duration_media: 5_120,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let stsc = preserved_flat_stsc_or_built(&track).expect("preserved stsc");
-
-        assert_eq!(stsc, preserved_stsc);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_uses_audio_sample_span_when_media_duration_rounds_up() {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 44_100, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 264_192, true),
-                test_prepared_sample(264_192, 264_192, true),
-                test_prepared_sample(528_384, 120_832, true),
-            ],
-            chunk_sample_counts: vec![2, 1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 649_217,
-            presentation_duration_media: 649_217,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration = fragmented_mehd_duration(44_100, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 649_216);
-    }
-
-    #[test]
-    fn limit_sidx_references_caps_to_encoded_field_capacity() {
-        let references = (0..=MAX_SIDX_REFERENCES)
-            .map(|index| BuiltSidxReference {
-                reference: SidxReference {
-                    referenced_size: 1,
-                    subsegment_duration: 1,
-                    starts_with_sap: true,
-                    ..SidxReference::default()
-                },
-                earliest_presentation_time: u64::try_from(index).unwrap(),
-            })
-            .collect::<Vec<_>>();
-
-        let limited = limit_sidx_references(references);
-
-        assert_eq!(limited.len(), MAX_SIDX_REFERENCES);
-        assert_eq!(
-            limited.last().unwrap().earliest_presentation_time,
-            u64::from(u16::MAX - 1)
-        );
-    }
-
-    #[test]
-    fn prepare_track_uses_flat_timing_override_decode_times_for_rounded_movie_ticks() {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(2, 44_100, sample_entry_box)
-            .with_flat_timing_override(FlatTimingOverride {
-                sample_durations: vec![1_024, 1_024],
-                composition_offsets: vec![0, 0],
-                media_duration: 2_048,
-                presentation_duration: 2_048,
-            });
-        let plan = plan_staged_media_items_with_chunk_sample_counts(
-            vec![
-                MuxStagedMediaItem::new(0, 2, 0, 23, 0, 4),
-                MuxStagedMediaItem::new(0, 2, 23, 23, 4, 4),
-            ],
-            MuxInterleavePolicy::DecodeTime,
-            [(2, vec![2])],
-        )
-        .expect("plan");
-
-        let prepared = prepare_track(
-            &MuxFileConfig::new(1_000),
-            &plan,
-            &config,
-            plan.planned_items().iter().collect(),
-            true,
-        )
-        .expect("prepared track");
-
-        assert_eq!(
-            prepared
-                .samples
-                .iter()
-                .map(|sample| sample.decode_time_media)
-                .collect::<Vec<_>>(),
-            vec![0, 1_024]
-        );
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_floors_imported_audio_authority_duration_when_movie_timescale_differs()
-     {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 10, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1));
-        let override_value = FlatTimingOverride {
-            sample_durations: vec![3, 3, 3],
-            composition_offsets: vec![0, 0, 0],
-            media_duration: 9,
-            presentation_duration: 9,
-        };
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1, true),
-                test_prepared_sample(1, 1, true),
-                test_prepared_sample(2, 1, true),
-            ],
-            chunk_sample_counts: vec![2, 1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 9,
-            presentation_duration_media: 9,
-            edit_media_time: None,
-            flat_timing_override: Some(&override_value),
-        };
-
-        let duration = fragmented_mehd_duration(4, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 3);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_preserves_imported_audio_authority_media_duration_at_same_timescale()
-     {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 44_100, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1));
-        let override_value = FlatTimingOverride {
-            sample_durations: vec![1_024, 1_024, 1_024],
-            composition_offsets: vec![0, 0, 0],
-            media_duration: 3_072,
-            presentation_duration: 3_071,
-        };
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1_024, true),
-                test_prepared_sample(1_024, 1_024, true),
-                test_prepared_sample(2_048, 1_024, true),
-            ],
-            chunk_sample_counts: vec![2, 1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 3_072,
-            presentation_duration_media: 3_071,
-            edit_media_time: None,
-            flat_timing_override: Some(&override_value),
-        };
-
-        let duration = fragmented_mehd_duration(44_100, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 3_072);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_uses_imported_audio_sample_span_when_authority_media_duration_is_one_tick_larger()
-     {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 44_100, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1));
-        let override_value = FlatTimingOverride {
-            sample_durations: vec![1_024, 1_024, 1_024],
-            composition_offsets: vec![0, 0, 0],
-            media_duration: 3_072,
-            presentation_duration: 3_071,
-        };
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1_024, true),
-                test_prepared_sample(1_024, 1_024, true),
-                test_prepared_sample(2_048, 1_023, true),
-            ],
-            chunk_sample_counts: vec![2, 1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 3_072,
-            presentation_duration_media: 3_071,
-            edit_media_time: None,
-            flat_timing_override: Some(&override_value),
-        };
-
-        let duration = fragmented_mehd_duration(44_100, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 3_071);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_scales_imported_audio_authority_media_duration_when_movie_timescale_differs()
-     {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 10, sample_entry_box.clone())
-            .with_flat_source_track_creation_time(Some(1));
-        let override_value = FlatTimingOverride {
-            sample_durations: vec![3, 3, 3],
-            composition_offsets: vec![0, 0, 0],
-            media_duration: 8,
-            presentation_duration: 9,
-        };
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1, true),
-                test_prepared_sample(1, 1, true),
-                test_prepared_sample(2, 1, true),
-            ],
-            chunk_sample_counts: vec![2, 1],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 8,
-            presentation_duration_media: 9,
-            edit_media_time: None,
-            flat_timing_override: Some(&override_value),
-        };
-
-        let duration = fragmented_mehd_duration(4, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 3);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_trims_even_full_frame_mp4a_by_one_tick() {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 44_100, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1_024, true),
-                test_prepared_sample(1_024, 1_024, true),
-            ],
-            chunk_sample_counts: vec![2],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 2_048,
-            presentation_duration_media: 2_048,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration = fragmented_mehd_duration(44_100, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 2_047);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_preserves_terminal_short_frame_mp4a() {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"mp4a"), &[]).expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 44_100, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1_024, true),
-                test_prepared_sample(1_024, 720, true),
-            ],
-            chunk_sample_counts: vec![2],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 1_744,
-            presentation_duration_media: 1_744,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration = fragmented_mehd_duration(44_100, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 1_744);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_trims_odd_ec3_sample_count_by_one_tick() {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"ec-3"), &[]).expect("ec-3 sample entry");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1_536, true),
-                test_prepared_sample(1_536, 1_536, true),
-                test_prepared_sample(3_072, 1_536, true),
-            ],
-            chunk_sample_counts: vec![3],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 4_608,
-            presentation_duration_media: 4_608,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration = fragmented_mehd_duration(48_000, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 4_607);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_preserves_even_ec3_sample_count() {
-        let sample_entry_box =
-            encode_raw_box(FourCc::from_bytes(*b"ec-3"), &[]).expect("ec-3 sample entry");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1_536, true),
-                test_prepared_sample(1_536, 1_536, true),
-            ],
-            chunk_sample_counts: vec![2],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 3_072,
-            presentation_duration_media: 3_072,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration = fragmented_mehd_duration(48_000, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 3_072);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_preserves_odd_44100_ec3_sample_count() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"ec-3"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 44_100 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let dec3 = Dec3 {
-            data_rate: 192,
-            num_ind_sub: 0,
-            ec3_substreams: vec![crate::boxes::etsi_ts_102_366::Ec3Substream::default()],
-            reserved: Vec::new(),
-        };
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&dec3, &[]).expect("dec3"))
-                .expect("ec-3 sample entry");
-        let config = MuxTrackConfig::new_audio(1, 44_100, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1_536, true),
-                test_prepared_sample(1_536, 1_536, true),
-                test_prepared_sample(3_072, 1_536, true),
-            ],
-            chunk_sample_counts: vec![3],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 4_608,
-            presentation_duration_media: 4_608,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration = fragmented_mehd_duration(44_100, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 4_608);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_preserves_odd_640k_ec3_sample_count() {
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"ec-3"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 48_000 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let dec3 = Dec3 {
-            data_rate: 640,
-            num_ind_sub: 0,
-            ec3_substreams: vec![crate::boxes::etsi_ts_102_366::Ec3Substream::default()],
-            reserved: Vec::new(),
-        };
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&dec3, &[]).expect("dec3"))
-                .expect("ec-3 sample entry");
-        let config = MuxTrackConfig::new_audio(1, 48_000, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample(0, 1_536, true),
-                test_prepared_sample(1_536, 1_536, true),
-                test_prepared_sample(3_072, 1_536, true),
-            ],
-            chunk_sample_counts: vec![3],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 4_608,
-            presentation_duration_media: 4_608,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration = fragmented_mehd_duration(48_000, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 4_608);
-    }
-
-    #[test]
-    fn fragmented_mehd_duration_preserves_even_full_frame_192k_mp4a() {
-        let mut esds = crate::boxes::iso14496_14::Esds::default();
-        esds.descriptors = vec![
-            crate::boxes::iso14496_14::Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-                decoder_config_descriptor: Some(
-                    crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                        object_type_indication: 0x40,
-                        stream_type: 5,
-                        reserved: true,
-                        ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-                    },
-                ),
-                ..crate::boxes::iso14496_14::Descriptor::default()
-            },
-            crate::boxes::iso14496_14::Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_SPECIFIC_INFO_TAG,
-                size: 2,
-                data: vec![0x12, 0x10],
-                ..crate::boxes::iso14496_14::Descriptor::default()
-            },
-        ];
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"mp4a"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 44_100 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&esds, &[]).expect("esds"))
-                .expect("mp4a sample entry");
-        let config = MuxTrackConfig::new_audio(1, 44_100, sample_entry_box.clone());
-        let track = PreparedTrack {
-            config: &config,
-            sample_entry_box: &sample_entry_box,
-            samples: vec![
-                test_prepared_sample_with_size(0, 1_024, 548, true),
-                test_prepared_sample_with_size(1_024, 1_024, 548, true),
-            ],
-            chunk_sample_counts: vec![2],
-            fragmented_reference_group_fragment_counts: None,
-            media_duration: 2_048,
-            presentation_duration_media: 2_048,
-            edit_media_time: None,
-            flat_timing_override: None,
-        };
-
-        let duration = fragmented_mehd_duration(44_100, &track).expect("fragmented mehd duration");
-
-        assert_eq!(duration, 2_048);
-    }
-
-    #[test]
-    fn fragmented_mp4a_sample_entry_sample_rate_falls_back_to_sample_entry_header() {
-        let mut esds = Esds::default();
-        esds.descriptors = vec![
-            crate::boxes::iso14496_14::Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_CONFIG_DESCRIPTOR_TAG,
-                decoder_config_descriptor: Some(
-                    crate::boxes::iso14496_14::DecoderConfigDescriptor {
-                        object_type_indication: 0x40,
-                        stream_type: 5,
-                        reserved: true,
-                        ..crate::boxes::iso14496_14::DecoderConfigDescriptor::default()
-                    },
-                ),
-                ..crate::boxes::iso14496_14::Descriptor::default()
-            },
-            crate::boxes::iso14496_14::Descriptor {
-                tag: crate::boxes::iso14496_14::DECODER_SPECIFIC_INFO_TAG,
-                size: 1,
-                data: vec![0xff],
-                ..crate::boxes::iso14496_14::Descriptor::default()
-            },
-        ];
-        let sample_entry = AudioSampleEntry {
-            sample_entry: SampleEntry {
-                box_type: FourCc::from_bytes(*b"mp4a"),
-                data_reference_index: 1,
-            },
-            channel_count: 2,
-            sample_size: 16,
-            sample_rate: 44_100 << 16,
-            ..AudioSampleEntry::default()
-        };
-        let sample_entry_box =
-            encode_typed_box(&sample_entry, &encode_typed_box(&esds, &[]).expect("esds"))
-                .expect("mp4a sample entry");
-
-        let sample_rate =
-            fragmented_mp4a_sample_entry_sample_rate(&sample_entry_box).expect("sample rate");
-
-        assert_eq!(sample_rate, 44_100 << 16);
-    }
-}
+#[path = "../../tests/unit/mux/mp4.rs"]
+mod tests;

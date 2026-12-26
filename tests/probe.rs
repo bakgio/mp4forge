@@ -171,6 +171,89 @@ fn probe_summarizes_movie_tracks_samples_and_codecs() {
 }
 
 #[test]
+fn compact_video_sizes_drive_bitrate_and_idr_scanning() {
+    let mut movie = build_movie_file();
+    let path = mp4forge::walk::BoxPath::from([
+        fourcc("moov"),
+        fourcc("trak"),
+        fourcc("mdia"),
+        fourcc("minf"),
+        fourcc("stbl"),
+        fourcc("stsz"),
+    ]);
+    let table = mp4forge::extract::extract_box(&mut Cursor::new(&movie), None, path).unwrap()[0];
+    let compact = encode_raw_box(
+        fourcc("stz2"),
+        &[0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 3, 0x55, 0x50],
+    );
+    let padding = encode_raw_box(fourcc("free"), &[0; 2]);
+    let start = table.offset() as usize;
+    movie[start..start + table.size() as usize].copy_from_slice(&[compact, padding].concat());
+
+    let info = probe_bytes(&movie).unwrap();
+    let video = &info.tracks[0];
+    assert_eq!(
+        video.samples.iter().map(|s| s.size).collect::<Vec<_>>(),
+        [5, 5, 5]
+    );
+    assert_eq!(
+        average_sample_bitrate(&video.samples, video.timescale),
+        3_515
+    );
+    assert_eq!(
+        find_idr_frames(&mut Cursor::new(&movie), video).unwrap(),
+        [0]
+    );
+    #[cfg(feature = "async")]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(
+            runtime
+                .block_on(probe_async(&mut Cursor::new(&movie)))
+                .unwrap(),
+            info
+        );
+    }
+}
+
+#[test]
+fn report_combines_initial_samples_and_fragments_for_the_same_track() {
+    use mp4forge::cli::probe::{build_media_characteristics_report, build_report};
+
+    let mut movie = build_movie_file();
+    movie.extend(build_fragment_moof_one(1));
+    movie.extend(encode_raw_box(fourcc("mdat"), &[0; 10]));
+    let report = build_report(&mut Cursor::new(&movie)).unwrap();
+    let info = probe_bytes(&movie).unwrap();
+    assert_eq!(
+        info.tracks[0]
+            .sample_duration_with_fragments(&info.segments)
+            .unwrap(),
+        6072
+    );
+    assert_eq!(
+        info.tracks[1]
+            .sample_duration_with_fragments(&info.segments)
+            .unwrap(),
+        2048
+    );
+    let video = &report.tracks[0];
+    // Three 5-byte samples precede two fragmented samples of 4 and 6 bytes.
+    assert_eq!(video.sample_num, Some(5));
+    assert_eq!(video.bitrate, Some(25 * 8 * 90_000 / (3_072 + 3_000)));
+    assert_eq!(video.max_bitrate, Some(15 * 8 * 90_000 / 3_072));
+    assert_eq!(video.idr_frame_num, None);
+    assert_eq!(report.tracks[1].sample_num, Some(2));
+    assert_eq!(report.tracks[1].bitrate, Some(7 * 8 * 48_000 / 2_048));
+
+    let detailed = build_media_characteristics_report(&mut Cursor::new(&movie)).unwrap();
+    assert_eq!(detailed.tracks[0].sample_num, video.sample_num);
+    assert_eq!(detailed.tracks[0].bitrate, video.bitrate);
+}
+
+#[test]
 fn probe_rejects_declared_root_box_past_input_without_large_allocation() {
     let mut file = include_bytes!("fixtures/av1_opus.mp4").to_vec();
     file[0] = file[10];
@@ -644,7 +727,7 @@ fn probe_and_probe_fra_summarize_fragment_runs() {
     assert_eq!(second.track_id, 7);
     assert_eq!(
         second.moof_offset,
-        24 + build_fragment_moof_one().len() as u64
+        24 + build_fragment_moof_one(7).len() as u64
     );
     assert_eq!(second.base_media_decode_time, 12_000);
     assert_eq!(second.default_sample_duration, 1_024);
@@ -684,7 +767,7 @@ fn probe_fragment_summary_stays_stable_when_prft_precedes_each_moof() {
     assert_eq!(second.track_id, 7);
     assert_eq!(
         second.moof_offset,
-        24 + prft_size + build_fragment_moof_one().len() as u64 + prft_size
+        24 + prft_size + build_fragment_moof_one(7).len() as u64 + prft_size
     );
     assert_eq!(second.base_media_decode_time, 12_000);
     assert_eq!(second.default_sample_duration, 1_024);
@@ -792,6 +875,77 @@ fn probe_detailed_recognizes_av01_track_family() {
 }
 
 #[test]
+fn probe_preserves_raw_aac_count_and_uses_known_decoder_layouts() {
+    for (config, expected) in [
+        (&[0x13, 0x88][..], 1),
+        (&[0x11, 0xb0], 6),
+        (&[0x11, 0xb8], 8),
+        (&[0x11, 0x80], 2),
+        (&[0xe9, 0x88], 2),
+        (&[0x17, 0x80, 0x5d, 0xc0, 0x30], 6),
+    ] {
+        let data = build_channel_probe_file(
+            "mp4a",
+            &encode_supported_box(&aac_profile_esds(0x40, config), &[]),
+        );
+        let info = probe_codec_detailed_bytes(&data).unwrap();
+        let track = &info.tracks[0];
+        assert_eq!(
+            track.summary.summary.mp4a.as_ref().unwrap().channel_count,
+            2
+        );
+        assert_eq!(track.summary.channel_count, Some(expected), "{config:?}");
+        let TrackCodecDetails::Mp4Audio(details) = &track.codec_details else {
+            panic!("missing MP4 audio details")
+        };
+        assert_eq!(details.channel_count, expected);
+    }
+}
+
+#[test]
+fn probe_counts_ec3_vertical_channels_in_the_first_presentation() {
+    let config = Dec3 {
+        ec3_substreams: vec![Ec3Substream {
+            acmod: 7,
+            lfe_on: 1,
+            num_dep_sub: 1,
+            chan_loc: 0xc0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let data = build_channel_probe_file("ec-3", &encode_supported_box(&config, &[]));
+    let info = probe_detailed_bytes(&data).unwrap();
+    assert_eq!(info.tracks[0].channel_count, Some(9));
+}
+
+#[test]
+fn ac3_channels_follow_decoder_config_including_lfe() {
+    for (mode, lfe, expected) in [(7, 1, 6), (7, 0, 5), (1, 0, 1), (0, 0, 2)] {
+        let config = Dac3 {
+            acmod: mode,
+            lfe_on: lfe,
+            ..ac3_config()
+        };
+        let data = build_channel_probe_file("ac-3", &encode_supported_box(&config, &[]));
+        let info = probe_detailed_bytes(&data).unwrap();
+        assert_eq!(info.tracks[0].channel_count, Some(expected));
+    }
+}
+
+fn build_channel_probe_file(kind: &str, config: &[u8]) -> Vec<u8> {
+    build_single_track_movie_file(
+        vec![fourcc("isom")],
+        |offsets| {
+            let entry =
+                encode_supported_box(&audio_sample_entry_with_type(kind, 2, 48_000), config);
+            build_single_sample_audio_trak(1, 48_000, 1024, entry, offsets, 4)
+        },
+        vec![0; 4],
+    )
+}
+
+#[test]
 fn probe_detailed_surfaces_additive_family_names_for_new_sample_entry_types() {
     for (
         file,
@@ -804,7 +958,7 @@ fn probe_detailed_surfaces_additive_family_names_for_new_sample_entry_types() {
             build_ec3_movie_file(),
             "ec-3",
             "eac3",
-            Some(6),
+            Some(3), // acmod 4 carries left, right and surround despite the six-channel entry.
             Some(48_000),
         ),
         (build_ac4_movie_file(), "ac-4", "ac4", Some(2), Some(48_000)),
@@ -1681,6 +1835,36 @@ fn detect_aac_profile_matches_expected_cases() {
 }
 
 #[test]
+fn sample_bitrates_keep_wide_intermediates_through_division() {
+    let timescale = 1_000_000_000;
+    let samples = vec![sample_info(1_000_000, 40_000_000, 0); 3_000];
+    let full_window = 120 * u64::from(timescale);
+    assert_eq!(average_sample_bitrate(&samples, timescale), 200_000_000);
+    for window in [u64::from(timescale), full_window] {
+        assert_eq!(max_sample_bitrate(&samples, timescale, window), 200_000_000);
+    }
+
+    let mut rising = samples;
+    rising.push(sample_info(4_000_000, 40_000_000, 0));
+    assert_eq!(
+        max_sample_bitrate(&rising, timescale, full_window),
+        200_200_000
+    );
+}
+
+#[test]
+fn sample_bitrates_handle_zero_duration_and_saturate_only_the_result() {
+    let zero = [sample_info(u32::MAX, 0, 0)];
+    assert_eq!(average_sample_bitrate(&zero, u32::MAX), 0);
+    assert_eq!(max_sample_bitrate(&zero, u32::MAX, 1), 0);
+
+    let huge = [sample_info(u32::MAX, 1, 0)];
+    assert_eq!(average_sample_bitrate(&huge, u32::MAX), u64::MAX);
+    assert_eq!(max_sample_bitrate(&huge, u32::MAX, 1), u64::MAX);
+    assert_eq!(max_sample_bitrate(&huge, u32::MAX, 0), 0);
+}
+
+#[test]
 fn bitrate_helpers_match_expected_math() {
     let samples = [
         sample_info(100, 10, 0),
@@ -2223,7 +2407,7 @@ fn build_fragment_file() -> Vec<u8> {
         },
         &[],
     );
-    let moof_one = build_fragment_moof_one();
+    let moof_one = build_fragment_moof_one(7);
     let moof_two = build_fragment_moof_two();
     [ftyp, moof_one, moof_two].concat()
 }
@@ -2239,7 +2423,7 @@ fn build_fragment_file_with_prft() -> Vec<u8> {
     );
     let prft_one = build_prft_box_v0(7, 0x0000_0001_0203_0405, 9_000);
     let prft_two = build_prft_box_v0(7, 0x0000_0006_0708_090a, 12_000);
-    let moof_one = build_fragment_moof_one();
+    let moof_one = build_fragment_moof_one(7);
     let moof_two = build_fragment_moof_two();
     [ftyp, prft_one, moof_one, prft_two, moof_two].concat()
 }
@@ -2252,10 +2436,104 @@ fn build_prft_box_v0(reference_track_id: u32, ntp_timestamp: u64, media_time_v0:
     encode_supported_box(&prft, &[])
 }
 
-fn build_fragment_moof_one() -> Vec<u8> {
+fn multiplexed_probe_input() -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{Mvex, Trex};
+    let mut defaults = Trex::default();
+    defaults.track_id = 1;
+    defaults.default_sample_duration = 500;
+    defaults.default_sample_size = 7;
+    let init = encode_supported_box(
+        &Moov,
+        &encode_supported_box(&Mvex, &encode_supported_box(&defaults, &[])),
+    );
+    let mut header = Tfhd::default();
+    header.track_id = 1;
+    let mut run = Trun::default();
+    run.sample_count = 3;
+    let implicit = encode_supported_box(&run, &[]);
+    let mut explicit = Trun::default();
+    explicit.set_flags(
+        TRUN_SAMPLE_DURATION_PRESENT
+            | TRUN_SAMPLE_SIZE_PRESENT
+            | TRUN_SAMPLE_COMPOSITION_TIME_OFFSET_PRESENT,
+    );
+    explicit.set_version(1);
+    explicit.sample_count = 1;
+    explicit.entries = vec![TrunEntry {
+        sample_size: 30,
+        sample_duration: 2000,
+        sample_composition_time_offset_v1: -1600,
+        ..Default::default()
+    }];
+    let first = encode_supported_box(
+        &Traf,
+        &[
+            encode_supported_box(&header, &[]),
+            implicit.clone(),
+            encode_supported_box(&explicit, &[]),
+            encode_supported_box(&Trun::default(), &[]),
+        ]
+        .concat(),
+    );
+    header.track_id = 2;
+    header.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT);
+    header.default_sample_duration = 2_000_000_000;
+    header.default_sample_size = 1_500_000_000;
+    let second = encode_supported_box(
+        &Traf,
+        &[encode_supported_box(&header, &[]), implicit].concat(),
+    );
+    [init, encode_supported_box(&Moof, &[first, second].concat())].concat()
+}
+
+#[test]
+fn probe_keeps_track_boundaries_defaults_and_run_timeline() {
+    let bytes = multiplexed_probe_input();
+    let info = probe_bytes(&bytes).unwrap();
+    assert_eq!(info.segments.len(), 2);
+    let a = &info.segments[0];
+    let b = &info.segments[1];
+    assert_eq!(
+        (
+            a.track_id,
+            a.sample_count,
+            a.duration,
+            a.size,
+            a.composition_time_offset
+        ),
+        (1, 4, 3500, 51, -100)
+    );
+    assert_eq!(
+        (b.track_id, b.sample_count, b.duration, b.size),
+        (2, 3, 6_000_000_000, 4_500_000_000)
+    );
+    assert_eq!(a.moof_offset, b.moof_offset);
+    assert_eq!(
+        probe_media_characteristics_bytes(&bytes).unwrap().segments,
+        info.segments
+    );
+    assert_eq!(
+        probe_extended_media_characteristics_bytes(&bytes)
+            .unwrap()
+            .segments,
+        info.segments
+    );
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_probe_keeps_track_boundaries_defaults_and_run_timeline() {
+    let bytes = multiplexed_probe_input();
+    assert_eq!(
+        probe_async(&mut Cursor::new(&bytes)).await.unwrap(),
+        probe_bytes(&bytes).unwrap()
+    );
+}
+
+fn build_fragment_moof_one(track_id: u32) -> Vec<u8> {
     let tfhd = {
         let mut tfhd = Tfhd::default();
-        tfhd.track_id = 7;
+        tfhd.track_id = track_id;
         tfhd.default_sample_duration = 1_000;
         tfhd.default_sample_size = 9;
         tfhd.set_flags(TFHD_DEFAULT_SAMPLE_DURATION_PRESENT | TFHD_DEFAULT_SAMPLE_SIZE_PRESENT);
@@ -2434,6 +2712,14 @@ fn build_encrypted_video_moov(chunk_offsets: &[u64; 1]) -> Vec<u8> {
 }
 
 fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
+    video_trak_with_descriptions(chunk_offsets, false, Some(1))
+}
+
+fn video_trak_with_descriptions(
+    chunk_offsets: &[u64; 1],
+    alternate: bool,
+    flat: Option<u32>,
+) -> Vec<u8> {
     let mut tkhd = Tkhd::default();
     tkhd.track_id = 1;
     tkhd.duration_v0 = 1_000;
@@ -2457,7 +2743,7 @@ fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
         &[
             encode_supported_box(
                 &Frma {
-                    data_format: fourcc("avc1"),
+                    data_format: fourcc(if alternate { "avc3" } else { "avc1" }),
                 },
                 &[],
             ),
@@ -2472,7 +2758,16 @@ fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
         &video_sample_entry_with_type("encv", 320, 180),
         &[encode_supported_box(&avc_config(), &[]), sinf].concat(),
     );
-    let stsd = encode_supported_box(&stsd, &encv);
+    let stsd = if alternate {
+        stsd.entry_count = 2;
+        let clear = encode_supported_box(
+            &video_sample_entry_with_type("avc1", 640, 360),
+            &encode_supported_box(&avc_config(), &[]),
+        );
+        encode_supported_box(&stsd, &[encv, clear].concat())
+    } else {
+        encode_supported_box(&stsd, &encv)
+    };
 
     let mut stco = Stco::default();
     stco.entry_count = 1;
@@ -2492,7 +2787,7 @@ fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
     stsc.entries = vec![StscEntry {
         first_chunk: 1,
         samples_per_chunk: 1,
-        sample_description_index: 1,
+        sample_description_index: flat.unwrap_or(1),
     }];
     let stsc = encode_supported_box(&stsc, &[]);
 
@@ -2501,7 +2796,21 @@ fn build_encrypted_video_trak(chunk_offsets: &[u64; 1]) -> Vec<u8> {
     stsz.entry_size = vec![5];
     let stsz = encode_supported_box(&stsz, &[]);
 
-    let stbl = encode_supported_box(&Stbl, &[stsd, stco, stts, stsc, stsz].concat());
+    let stbl = if flat.is_some() {
+        encode_supported_box(&Stbl, &[stsd, stco, stts, stsc, stsz].concat())
+    } else {
+        encode_supported_box(
+            &Stbl,
+            &[
+                stsd,
+                encode_supported_box(&Stco::default(), &[]),
+                encode_supported_box(&Stts::default(), &[]),
+                encode_supported_box(&Stsc::default(), &[]),
+                encode_supported_box(&Stsz::default(), &[]),
+            ]
+            .concat(),
+        )
+    };
     let minf = encode_supported_box(&Minf, &stbl);
     let mdia = encode_supported_box(&Mdia, &[mdhd, hdlr, minf].concat());
     encode_supported_box(&Trak, &[tkhd, mdia].concat())
@@ -3538,7 +3847,7 @@ fn sample_info(
     }
 }
 
-fn segment_info(track_id: u32, size: u32, duration: u32) -> mp4forge::probe::SegmentInfo {
+fn segment_info(track_id: u32, size: u64, duration: u64) -> mp4forge::probe::SegmentInfo {
     mp4forge::probe::SegmentInfo {
         track_id,
         size,
@@ -3576,6 +3885,10 @@ fn encode_raw_box(box_type: FourCc, payload: &[u8]) -> Vec<u8> {
 }
 
 fn compress_movie_metadata(file: &[u8]) -> Vec<u8> {
+    compress_padded_movie_metadata(file, 0)
+}
+
+fn compress_padded_movie_metadata(file: &[u8], padding: usize) -> Vec<u8> {
     let mut cursor = Cursor::new(file);
     let mut ftyp_box = None::<Vec<u8>>;
     let mut moov_box = None::<Vec<u8>>;
@@ -3593,7 +3906,12 @@ fn compress_movie_metadata(file: &[u8]) -> Vec<u8> {
         info.seek_to_end(&mut cursor).unwrap();
     }
 
-    let moov_box = moov_box.unwrap();
+    let mut moov_box = moov_box.unwrap();
+    if padding > 0 {
+        moov_box.extend(encode_raw_box(fourcc("free"), &vec![0; padding]));
+        let size = moov_box.len() as u32;
+        moov_box[..4].copy_from_slice(&size.to_be_bytes());
+    }
     let compressed_moov = compress_to_vec_zlib(&moov_box, 6);
     let dcom = encode_raw_box(fourcc("dcom"), b"zlib");
     let mut cmvd_payload = Vec::with_capacity(4 + compressed_moov.len());
@@ -3610,4 +3928,153 @@ fn compress_movie_metadata(file: &[u8]) -> Vec<u8> {
     output.extend_from_slice(&moov);
     output.extend_from_slice(&trailing_boxes);
     output
+}
+
+fn multiple_descriptions(flat: Option<u32>, default: u32, fragments: &[Option<u32>]) -> Vec<u8> {
+    use mp4forge::boxes::iso14496_12::{Mvex, TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, Trex};
+    let trak = video_trak_with_descriptions(&[0], true, flat);
+    let mut trex = Trex::default();
+    trex.track_id = 1;
+    trex.default_sample_description_index = default;
+    let mvex = encode_supported_box(&Mvex, &encode_supported_box(&trex, &[]));
+    let mut movie = encode_supported_box(&Moov, &[trak, mvex].concat());
+    for index in fragments {
+        let mut header = Tfhd::default();
+        header.track_id = 1;
+        if let Some(value) = index {
+            header.set_flags(TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT);
+            header.sample_description_index = *value;
+        }
+        let mut run = Trun::default();
+        run.sample_count = 1;
+        let traf = encode_supported_box(
+            &Traf,
+            &[
+                encode_supported_box(&header, &[]),
+                encode_supported_box(&run, &[]),
+            ]
+            .concat(),
+        );
+        movie.extend(encode_supported_box(&Moof, &traf));
+    }
+    movie
+}
+
+#[test]
+fn probe_keeps_metadata_scoped_to_the_active_description() {
+    for input in [
+        multiple_descriptions(Some(1), 2, &[]),
+        multiple_descriptions(None, 1, &[None]),
+        multiple_descriptions(None, 2, &[Some(1)]),
+    ] {
+        let report = probe_detailed_bytes(&input).unwrap();
+        let track = &report.tracks[0];
+        assert_eq!(track.sample_entry_type, Some(fourcc("encv")));
+        assert_eq!(track.original_format, Some(fourcc("avc3")));
+        assert_eq!(track.codec_family, TrackCodecFamily::Avc);
+        assert!(track.summary.encrypted);
+        assert_eq!(track.summary.avc.as_ref().unwrap().width, 320);
+    }
+    for input in [
+        multiple_descriptions(Some(2), 1, &[]),
+        multiple_descriptions(None, 2, &[None]),
+        multiple_descriptions(None, 1, &[Some(2)]),
+    ] {
+        let report = probe_detailed_bytes(&input).unwrap();
+        let track = &report.tracks[0];
+        let light = probe_detailed_bytes_with_options(&input, ProbeOptions::lightweight()).unwrap();
+        assert_eq!(light.tracks[0].sample_entry_type, track.sample_entry_type);
+        assert!(!light.tracks[0].summary.encrypted);
+        assert_eq!(track.sample_entry_type, Some(fourcc("avc1")));
+        assert_eq!(track.original_format, None);
+        assert_eq!(track.protection_scheme, None);
+        assert!(!track.summary.encrypted);
+        assert_eq!(track.display_width, Some(640));
+    }
+    let mixed = multiple_descriptions(None, 2, &[None, Some(1)]);
+    let track = &probe_detailed_bytes(&mixed).unwrap().tracks[0];
+    assert_eq!(track.sample_entry_type, Some(fourcc("avc1")));
+    assert!(track.summary.encrypted);
+    assert_eq!(track.original_format, None);
+    assert!(probe_detailed_bytes(&multiple_descriptions(None, 1, &[Some(3)])).is_err());
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_probe_selects_the_same_fragment_description() {
+    let input = multiple_descriptions(None, 2, &[Some(1)]);
+    let expected = probe_extended_media_characteristics_bytes(&input).unwrap();
+    let actual = probe_extended_media_characteristics_async(&mut Cursor::new(&input))
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn probe_reports_unrecognized_active_entries_and_legacy_media_languages() {
+    for (kind, code, language) in [
+        ("c608", 0u16, "eng"),
+        ("zzzz", 1, "fra"),
+        ("zzzz", 127, "und"),
+        ("mp4s", 2, "deu"),
+    ] {
+        let mut movie = multiple_descriptions(None, 2, &[None]);
+        let entry = movie.windows(4).rposition(|w| w == b"avc1").unwrap();
+        movie[entry..entry + 4].copy_from_slice(kind.as_bytes());
+        let mdhd = movie.windows(4).position(|w| w == b"mdhd").unwrap();
+        let start = mdhd + if movie[mdhd + 4] == 0 { 24 } else { 36 };
+        movie[start..start + 2].copy_from_slice(&code.to_be_bytes());
+        let report = probe_detailed_bytes(&movie).unwrap();
+        let track = &report.tracks[0];
+        assert_eq!(track.sample_entry_type, Some(fourcc(kind)));
+        assert_eq!(track.language.as_deref(), Some(language));
+        assert!(track.original_format.is_none());
+        assert!(!track.summary.encrypted);
+    }
+}
+
+#[test]
+fn unknown_durations_use_available_sample_timing_only() {
+    let mut movie = build_movie_file();
+    movie.extend(build_fragment_moof_one(1));
+    movie.extend(encode_raw_box(fourcc("mdat"), &[0; 10]));
+    let positions: Vec<_> = movie
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, kind)| (kind == b"mvhd" || kind == b"mdhd").then_some(i))
+        .collect();
+    assert_eq!(positions.len(), 3);
+    for pos in positions {
+        assert_eq!(movie[pos + 4], 0);
+        movie[pos + 20..pos + 24].fill(0xff);
+    }
+    let full = probe_bytes(&movie).unwrap();
+    assert_eq!(full.tracks[0].duration, 6072);
+    assert_eq!(full.tracks[1].duration, 2048);
+    assert_eq!(full.duration, 68); // 6072 / 90000 rounded up to movie ticks
+    let light = probe_bytes_with_options(&movie, ProbeOptions::lightweight()).unwrap();
+    assert_eq!(light.duration, 0);
+    assert!(light.tracks.iter().all(|track| track.duration == 0));
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn large_compressed_metadata_yields_to_runtime() {
+    let file = compress_padded_movie_metadata(&build_wvtt_movie_file(), 4 * 1024 * 1024);
+    let mut reader = Cursor::new(file);
+    let mut future = std::pin::pin!(probe_async(&mut reader));
+    let mut polls = 0;
+    let mut max = std::time::Duration::ZERO;
+    let info = std::future::poll_fn(|cx| {
+        let start = std::time::Instant::now();
+        let result = future.as_mut().poll(cx);
+        max = max.max(start.elapsed());
+        polls += 1;
+        result
+    })
+    .await
+    .unwrap();
+    eprintln!("compressed probe polls={polls} longest={max:?}");
+    assert_eq!(info.tracks.len(), 1);
+    assert!(polls > 1);
 }

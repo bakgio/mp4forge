@@ -1,6 +1,7 @@
 //! Tree-dump command support.
 
-use std::collections::BTreeSet;
+use crate::report_text::{json_string, yaml_string};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -226,6 +227,10 @@ where
         writer,
         "  -path <box/path>      Dump only matched parsed subtrees (repeatable)"
     )?;
+    writeln!(
+        writer,
+        "  --fragments-info <FILE> Read track defaults from an initialization segment"
+    )?;
     writeln!(writer, "  -offset                Show box offsets")?;
     writeln!(
         writer,
@@ -259,6 +264,21 @@ pub fn dump_reader_paths<R, W>(
     options: &DumpOptions,
     paths: &[BoxPath],
     writer: &mut W,
+) -> Result<(), DumpError>
+where
+    R: Read + Seek,
+    W: Write,
+{
+    let defaults = sample_encryption_defaults(reader, None).unwrap_or_default();
+    dump_reader_paths_with_defaults(reader, options, paths, writer, &defaults)
+}
+
+fn dump_reader_paths_with_defaults<R, W>(
+    reader: &mut R,
+    options: &DumpOptions,
+    paths: &[BoxPath],
+    writer: &mut W,
+    defaults: &BTreeMap<u64, u8>,
 ) -> Result<(), DumpError>
 where
     R: Read + Seek,
@@ -309,7 +329,7 @@ where
                 return Ok(WalkControl::Continue);
             }
 
-            match handle.read_payload() {
+            match handle.read_payload_with_iv_size(defaults.get(&info.offset()).copied()) {
                 Ok((payload, _)) => {
                     let rendered = match stringify(payload.as_ref(), None) {
                         Ok(rendered) => rendered,
@@ -400,6 +420,7 @@ where
     let mut stack = Vec::new();
     let mut dump_error = None;
 
+    let defaults = sample_encryption_defaults(reader, None).unwrap_or_default();
     let result = walk_structure(reader, |handle| {
         let selection = match_dump_paths(paths, handle.path());
         if !selection.include {
@@ -411,7 +432,12 @@ where
             &mut stack,
             &mut roots,
         );
-        let (node, control) = build_structured_box_report(handle, options, &mut dump_error)?;
+        let (node, control) = build_structured_box_report(
+            handle,
+            options,
+            &mut dump_error,
+            defaults.get(&handle.info().offset()).copied(),
+        )?;
         stack.push(node);
         Ok(control)
     });
@@ -451,6 +477,19 @@ pub fn build_field_structured_report_paths<R>(
 where
     R: Read + Seek,
 {
+    let defaults = sample_encryption_defaults(reader, None).unwrap_or_default();
+    build_field_structured_report_paths_with_defaults(reader, options, paths, &defaults)
+}
+
+fn build_field_structured_report_paths_with_defaults<R>(
+    reader: &mut R,
+    options: &DumpOptions,
+    paths: &[BoxPath],
+    defaults: &BTreeMap<u64, u8>,
+) -> Result<FieldStructuredDumpReport, DumpError>
+where
+    R: Read + Seek,
+{
     let mut roots = Vec::new();
     let mut stack = Vec::new();
     let mut dump_error = None;
@@ -466,7 +505,12 @@ where
             &mut stack,
             &mut roots,
         );
-        let (node, control) = build_field_structured_box_report(handle, options, &mut dump_error)?;
+        let (node, control) = build_field_structured_box_report(
+            handle,
+            options,
+            &mut dump_error,
+            defaults.get(&handle.info().offset()).copied(),
+        )?;
         stack.push(node);
         Ok(control)
     });
@@ -592,9 +636,24 @@ where
     let mut format = None;
     let mut paths = Vec::new();
     let mut input_path = None;
+    let mut init_path = None;
     let mut index = 0usize;
     while index < args.len() {
         match args[index].as_str() {
+            "-fragments-info" | "--fragments-info" => {
+                let value = args
+                    .get(index + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with('-'))
+                    .ok_or_else(|| {
+                        DumpError::InvalidArgument("missing value for --fragments-info".into())
+                    })?;
+                if init_path.replace(value).is_some() {
+                    return Err(DumpError::InvalidArgument(
+                        "--fragments-info may only be provided once".into(),
+                    ));
+                }
+                index += 2;
+            }
             "-format" | "--format" => {
                 let Some(value) = args.get(index + 1) else {
                     return Err(DumpError::InvalidArgument(
@@ -660,11 +719,22 @@ where
     };
 
     let mut file = File::open(input_path)?;
+    let defaults = if let Some(path) = init_path {
+        let mut init = File::open(path)?;
+        sample_encryption_defaults(&mut file, Some(&mut init)).map_err(|error| {
+            DumpError::InvalidArgument(format!("cannot resolve --fragments-info: {error}"))
+        })?
+    } else {
+        sample_encryption_defaults(&mut file, None).unwrap_or_default()
+    };
     match format {
         Some(format) => {
-            dump_reader_field_structured_paths(&mut file, &options, &paths, format, stdout)
+            let report = build_field_structured_report_paths_with_defaults(
+                &mut file, &options, &paths, &defaults,
+            )?;
+            write_field_structured_report(stdout, &report, format)
         }
-        None => dump_reader_paths(&mut file, &options, &paths, stdout),
+        None => dump_reader_paths_with_defaults(&mut file, &options, &paths, stdout, &defaults),
     }
 }
 
@@ -718,6 +788,107 @@ fn dump_display_depth_base(path: &BoxPath) -> usize {
     if path.is_empty() { 1 } else { path.len() }
 }
 
+// The initialization metadata may live in a different file. Offsets in the
+// resulting map always refer to the media reader, never to the init segment.
+fn sample_encryption_defaults<R: Read + Seek>(
+    reader: &mut R,
+    init: Option<&mut R>,
+) -> Result<BTreeMap<u64, u8>, crate::extract::ExtractError> {
+    use crate::boxes::iso14496_12::{TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT, Tfhd, Tkhd, Trex};
+    use crate::boxes::iso23001_7::Tenc;
+    use crate::codec::ImmutableBox;
+    use crate::extract::{extract_box_as, extract_boxes};
+
+    let mut defaults = BTreeMap::new();
+    let mut sizes = BTreeMap::new();
+    let mut tracks = BTreeSet::new();
+    let mut trex = BTreeMap::new();
+    let path = |value: &str| BoxPath::parse(value).expect("static box path");
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let external = init.is_some();
+    if external && !extract_boxes(reader, None, &[path("moov")])?.is_empty() {
+        return Err(invalid("input already contains initialization metadata").into());
+    }
+    let metadata = init.unwrap_or(&mut *reader);
+    for track in extract_boxes(metadata, None, &[path("moov/trak")])? {
+        let headers = extract_box_as::<_, Tkhd>(metadata, Some(&track), path("tkhd"))?;
+        let [header] = headers.as_slice() else {
+            return Err(invalid("expected one track header").into());
+        };
+        if !tracks.insert(header.track_id) {
+            return Err(invalid("duplicate track ID").into());
+        }
+        let descriptions = extract_boxes(metadata, Some(&track), &[path("mdia/minf/stbl/stsd/*")])?;
+        for (index, entry) in descriptions.iter().enumerate() {
+            if !matches!(entry.box_type().as_bytes(), b"encv" | b"enca") {
+                continue;
+            }
+            let tencs = extract_box_as::<_, Tenc>(metadata, Some(entry), path("sinf/schi/tenc"))?;
+            if let [tenc] = tencs.as_slice()
+                && tenc.default_is_protected == 1
+            {
+                sizes.insert(
+                    (header.track_id, index as u32 + 1),
+                    tenc.default_per_sample_iv_size,
+                );
+            }
+        }
+    }
+    if sizes.is_empty() {
+        if external {
+            return Err(
+                invalid("no protected sample descriptions in initialization segment").into(),
+            );
+        }
+        return Ok(defaults);
+    }
+    for entry in extract_box_as::<_, Trex>(metadata, None, path("moov/mvex/trex"))? {
+        if trex
+            .insert(entry.track_id, entry.default_sample_description_index)
+            .is_some()
+        {
+            return Err(invalid("duplicate track defaults").into());
+        }
+    }
+    for traf in extract_boxes(reader, None, &[path("moof/traf")])? {
+        let headers = extract_box_as::<_, Tfhd>(reader, Some(&traf), path("tfhd"))?;
+        let [header] = headers.as_slice() else {
+            continue;
+        };
+        let index = if header.check_flag(TFHD_SAMPLE_DESCRIPTION_INDEX_PRESENT) {
+            header.sample_description_index
+        } else {
+            trex.get(&header.track_id).copied().unwrap_or(1)
+        };
+        let fields = extract_boxes(
+            reader,
+            Some(&traf),
+            &[path("senc"), path("sbgp"), path("sgpd")],
+        )?;
+        let Some(&size) = sizes.get(&(header.track_id, index)) else {
+            if external
+                && fields
+                    .iter()
+                    .any(|info| info.box_type().as_bytes() == b"senc")
+            {
+                return Err(invalid("no matching track and sample description for senc").into());
+            }
+            continue;
+        };
+        // Group overrides can change the IV layout within a single fragment.
+        if fields
+            .iter()
+            .any(|info| info.box_type().as_bytes() != b"senc")
+        {
+            continue;
+        }
+        for info in fields {
+            defaults.insert(info.offset(), size);
+        }
+    }
+    Ok(defaults)
+}
+
 fn continue_dump_search<R>(
     handle: &mut WalkHandle<'_, R>,
     should_descend: bool,
@@ -748,6 +919,7 @@ fn build_structured_box_report<R>(
     handle: &mut WalkHandle<'_, R>,
     options: &DumpOptions,
     dump_error: &mut Option<DumpError>,
+    iv_size: Option<u8>,
 ) -> Result<(StructuredDumpBoxReport, WalkControl), WalkError>
 where
     R: Read + Seek,
@@ -778,7 +950,7 @@ where
             return Ok((node, WalkControl::Continue));
         }
 
-        match handle.read_payload() {
+        match handle.read_payload_with_iv_size(iv_size) {
             Ok((payload, _)) => {
                 let rendered = match stringify(payload.as_ref(), None) {
                     Ok(rendered) => rendered,
@@ -827,6 +999,7 @@ fn build_field_structured_box_report<R>(
     handle: &mut WalkHandle<'_, R>,
     options: &DumpOptions,
     dump_error: &mut Option<DumpError>,
+    iv_size: Option<u8>,
 ) -> Result<(FieldStructuredDumpBoxReport, WalkControl), WalkError>
 where
     R: Read + Seek,
@@ -853,7 +1026,7 @@ where
     }
 
     if handle.is_supported_type() {
-        match handle.read_payload() {
+        match handle.read_payload_with_iv_size(iv_size) {
             Ok((payload, _)) => {
                 let rendered = match stringify(payload.as_ref(), None) {
                     Ok(rendered) => rendered,
@@ -1135,6 +1308,9 @@ fn write_yaml_structured_report<W>(writer: &mut W, report: &StructuredDumpReport
 where
     W: Write,
 {
+    if report.boxes.is_empty() {
+        return writeln!(writer, "boxes: []");
+    }
     writeln!(writer, "boxes:")?;
     for entry in &report.boxes {
         write_yaml_structured_box(writer, entry, 0)?;
@@ -1428,6 +1604,9 @@ fn write_yaml_field_structured_report<W>(
 where
     W: Write,
 {
+    if report.boxes.is_empty() {
+        return writeln!(writer, "boxes: []");
+    }
     writeln!(writer, "boxes:")?;
     for entry in &report.boxes {
         write_yaml_field_structured_box(writer, entry, 0)?;
@@ -1602,36 +1781,6 @@ fn structured_field_value_kind_name(value: &FieldValue) -> &'static str {
         FieldValue::UnsignedArray(_) => "unsigned_array",
         FieldValue::SignedArray(_) => "signed_array",
         FieldValue::BooleanArray(_) => "boolean_array",
-    }
-}
-
-fn json_string(value: &str) -> String {
-    let mut escaped = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => escaped.push(ch),
-        }
-    }
-    escaped.push('"');
-    escaped
-}
-
-fn yaml_string(value: &str) -> String {
-    if !value.is_empty()
-        && value.trim() == value
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '/' | ' '))
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "''"))
     }
 }
 

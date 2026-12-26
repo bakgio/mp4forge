@@ -48,7 +48,12 @@ pub(in crate::mux) fn detect_id3_wrapped_audio_from_prefix(
     if looks_like_adts_prefix(prefix, id3_offset) {
         return Some(DetectedPathTrackKind::Raw(MuxRawCodec::Aac));
     }
-    None
+    let audio = prefix.get(id3_offset..)?;
+    if audio.starts_with(&[0x0b, 0x77]) {
+        detect_dolby_audio_prefix(audio)
+    } else {
+        None
+    }
 }
 
 pub(in crate::mux) fn detect_path_track_kind_from_prefix(prefix: &[u8]) -> DetectedPathTrackKind {
@@ -67,7 +72,7 @@ pub(in crate::mux) fn detect_path_track_kind_from_prefix(prefix: &[u8]) -> Detec
     if looks_like_vobsub_prefix(prefix) {
         return DetectedPathTrackKind::Container(DetectedContainerPathKind::VobSub);
     }
-    let id3_offset = id3v2_size_from_prefix(prefix).unwrap_or(0);
+    let id3_offset = super::id3::tag_size(prefix).unwrap_or(0);
     if let Some(kind) = detect_id3_wrapped_audio_from_prefix(prefix, id3_offset) {
         return kind;
     }
@@ -224,22 +229,6 @@ fn looks_like_j2k_prefix(prefix: &[u8]) -> bool {
         && prefix[1] == 0x4F
         && prefix[2] == 0xFF
         && prefix[3] == 0x51
-}
-
-pub(in crate::mux) fn id3v2_size_from_prefix(prefix: &[u8]) -> Option<usize> {
-    if prefix.len() < 10 || &prefix[..3] != b"ID3" {
-        return None;
-    }
-    let size = [prefix[6], prefix[7], prefix[8], prefix[9]];
-    if size.iter().any(|byte| byte & 0x80 != 0) {
-        return None;
-    }
-    Some(
-        10 + ((usize::from(size[0]) & 0x7F) << 21)
-            + ((usize::from(size[1]) & 0x7F) << 14)
-            + ((usize::from(size[2]) & 0x7F) << 7)
-            + (usize::from(size[3]) & 0x7F),
-    )
 }
 
 fn looks_like_mp4_prefix(prefix: &[u8]) -> bool {
@@ -555,61 +544,5 @@ fn dts_wrapper_prefix_exposes_native_core_sync(prefix: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::{
-        DetectedContainerPathKind, DetectedPathTrackKind,
-        detect_container_path_kind_from_path_and_prefix, detect_path_track_kind_from_prefix,
-    };
-    use crate::mux::MuxRawCodec;
-
-    #[test]
-    fn dts_wrapper_prefix_with_visible_core_sync_detects_as_native_raw() {
-        let mut prefix = b"DTSHDHDRdemo".to_vec();
-        prefix.extend_from_slice(&[0x7F, 0xFE, 0x80, 0x01, 0x00, 0x00, 0x00]);
-        assert_eq!(
-            detect_path_track_kind_from_prefix(&prefix),
-            DetectedPathTrackKind::Raw(MuxRawCodec::Dts)
-        );
-    }
-
-    #[test]
-    fn dts_wrapper_prefix_without_visible_core_sync_stays_import_only() {
-        assert!(matches!(
-            detect_path_track_kind_from_prefix(b"DTSHDHDRdemo"),
-            DetectedPathTrackKind::Mp4ImportOnly(_)
-        ));
-    }
-
-    #[test]
-    fn gsf_signature_detects_as_container_path() {
-        assert_eq!(
-            detect_container_path_kind_from_path_and_prefix(Path::new("demo.bin"), b"GS5F\x01demo"),
-            Some(DetectedContainerPathKind::Gsf)
-        );
-    }
-
-    #[test]
-    fn ghi_extension_detects_as_container_path() {
-        assert_eq!(
-            detect_container_path_kind_from_path_and_prefix(Path::new("demo.ghix"), b"<MPD"),
-            Some(DetectedContainerPathKind::Ghi)
-        );
-    }
-
-    #[test]
-    fn ambiguous_mpeg4_part2_prefix_prefers_mp4v_detection() {
-        let prefix = [
-            0x00, 0x00, 0x01, 0xB0, 0x01, 0x00, 0x00, 0x01, 0xB5, 0x89, 0x13, 0x00, 0x00, 0x01,
-            0x00, 0x00, 0x00, 0x01, 0x20, 0x00, 0xC4, 0x8D, 0x88, 0x00, 0xCD, 0x0A, 0x04, 0x1E,
-            0x14, 0x43, 0x00, 0x00, 0x01, 0xB2, 0x4C, 0x61, 0x76, 0x63, 0x36, 0x31, 0x2E, 0x32,
-            0x2E, 0x31, 0x30, 0x30, 0x00, 0x00, 0x01, 0xB3, 0x00, 0x10, 0x07, 0x00, 0x00, 0x01,
-            0xB6, 0x10, 0x60, 0xB1, 0x82, 0x99, 0xB7, 0xF1,
-        ];
-        assert_eq!(
-            detect_path_track_kind_from_prefix(&prefix),
-            DetectedPathTrackKind::Raw(MuxRawCodec::Mp4v)
-        );
-    }
-}
+#[path = "../../../tests/unit/mux/demux/detect.rs"]
+mod tests;

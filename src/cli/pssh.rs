@@ -1,5 +1,6 @@
 //! Protection-system summary command support.
 
+use crate::report_text::{json_string, yaml_string};
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -688,6 +689,9 @@ fn write_yaml_pssh_report<W>(writer: &mut W, report: &PsshReport) -> io::Result<
 where
     W: Write,
 {
+    if report.entries.is_empty() {
+        return writeln!(writer, "entries: []");
+    }
     writeln!(writer, "entries:")?;
     for entry in &report.entries {
         write_yaml_pssh_entry(writer, entry, 0)?;
@@ -802,36 +806,6 @@ fn encode_base64(data: &[u8]) -> String {
     }
 
     encoded
-}
-
-fn json_string(value: &str) -> String {
-    let mut escaped = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => escaped.push(ch),
-        }
-    }
-    escaped.push('"');
-    escaped
-}
-
-fn yaml_string(value: &str) -> String {
-    if !value.is_empty()
-        && value.trim() == value
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '/' | ' '))
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "''"))
-    }
 }
 
 /// Errors raised while parsing `psshdump` arguments or formatting summaries.

@@ -1,5 +1,7 @@
 //! Probe command support and stable report rendering.
 
+use crate::report_text::{json_string, yaml_token as yaml_string};
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -7,10 +9,9 @@ use std::io::{self, Read, Seek, Write};
 
 use crate::probe::{
     DetailedTrackInfo, ProbeError, ProbeOptions, TrackCodec, TrackCodecDetails, TrackCodecFamily,
-    TrackMediaCharacteristics, average_sample_bitrate, average_segment_bitrate, find_idr_frames,
-    max_sample_bitrate, max_segment_bitrate, normalized_codec_family_name,
-    probe_codec_detailed_with_options, probe_detailed_with_options,
-    probe_media_characteristics_with_options, probe_with_options,
+    TrackMediaCharacteristics, bitrate_from_totals, find_idr_frames, max_sample_bitrate,
+    normalized_codec_family_name, probe_codec_detailed_with_options, probe_detailed_with_options,
+    probe_media_with_config,
 };
 
 /// Structured output format supported by the probe command.
@@ -138,11 +139,11 @@ pub struct ProbeTrackReport {
     pub width: Option<u16>,
     /// Display height for video tracks.
     pub height: Option<u16>,
-    /// Expanded sample count when present.
+    /// Total sample count from the expanded sample table and included track fragments.
     pub sample_num: Option<usize>,
     /// Expanded chunk count when present.
     pub chunk_num: Option<usize>,
-    /// Count of samples carrying IDR NAL units.
+    /// Flat-track count of samples carrying IDR NAL units.
     pub idr_frame_num: Option<usize>,
     /// Average bitrate in bits per second.
     pub bitrate: Option<u64>,
@@ -210,11 +211,11 @@ pub struct DetailedProbeTrackReport {
     pub channel_count: Option<u16>,
     /// Integer sample rate for audio tracks.
     pub sample_rate: Option<u16>,
-    /// Expanded sample count when present.
+    /// Total sample count from the expanded sample table and included track fragments.
     pub sample_num: Option<usize>,
     /// Expanded chunk count when present.
     pub chunk_num: Option<usize>,
-    /// Count of samples carrying IDR NAL units.
+    /// Flat-track count of samples carrying IDR NAL units.
     pub idr_frame_num: Option<usize>,
     /// Average bitrate in bits per second.
     pub bitrate: Option<u64>,
@@ -284,11 +285,11 @@ pub struct CodecDetailedProbeTrackReport {
     pub channel_count: Option<u16>,
     /// Integer sample rate for audio tracks.
     pub sample_rate: Option<u16>,
-    /// Expanded sample count when present.
+    /// Total sample count from the expanded sample table and included track fragments.
     pub sample_num: Option<usize>,
     /// Expanded chunk count when present.
     pub chunk_num: Option<usize>,
-    /// Count of samples carrying IDR NAL units.
+    /// Flat-track count of samples carrying IDR NAL units.
     pub idr_frame_num: Option<usize>,
     /// Average bitrate in bits per second.
     pub bitrate: Option<u64>,
@@ -360,11 +361,11 @@ pub struct MediaCharacteristicsProbeTrackReport {
     pub channel_count: Option<u16>,
     /// Integer sample rate for audio tracks.
     pub sample_rate: Option<u16>,
-    /// Expanded sample count when present.
+    /// Total sample count from the expanded sample table and included track fragments.
     pub sample_num: Option<usize>,
     /// Expanded chunk count when present.
     pub chunk_num: Option<usize>,
-    /// Count of samples carrying IDR NAL units.
+    /// Flat-track count of samples carrying IDR NAL units.
     pub idr_frame_num: Option<usize>,
     /// Average bitrate in bits per second.
     pub bitrate: Option<u64>,
@@ -426,7 +427,7 @@ pub fn build_report_with_options<R>(
 where
     R: Read + Seek,
 {
-    let summary = probe_with_options(reader, options.probe)?;
+    let summary = probe_detailed_with_options(reader, options.probe)?;
 
     let mut report = ProbeReport {
         major_brand: summary.major_brand.to_string(),
@@ -443,35 +444,33 @@ where
         tracks: Vec::with_capacity(summary.tracks.len()),
     };
 
-    for track in &summary.tracks {
-        let (bitrate, max_bitrate) = summarize_bitrate(
-            &track.samples,
-            track.timescale,
-            track.track_id,
-            &summary.segments,
-            options.include_bitrate,
-        );
+    for detailed in &summary.tracks {
+        let track = &detailed.summary;
+        let stats = track_sample_stats(track, &summary.segments, options)?;
 
         let mut row = ProbeTrackReport {
             track_id: track.track_id,
             timescale: track.timescale,
             duration: track.duration,
             duration_seconds: seconds(track.duration, track.timescale),
-            codec: track_codec_string(track),
+            codec: track_codec_string(detailed),
             encrypted: track.encrypted,
             width: None,
             height: None,
-            sample_num: some_if_nonzero(track.samples.len()),
+            sample_num: stats.count,
             chunk_num: some_if_nonzero(track.chunks.len()),
             idr_frame_num: None,
-            bitrate: some_if_nonzero(bitrate as usize).map(|_| bitrate),
-            max_bitrate: some_if_nonzero(max_bitrate as usize).map(|_| max_bitrate),
+            bitrate: stats.bitrate,
+            max_bitrate: stats.max_bitrate,
         };
 
         if let Some(avc) = track.avc.as_ref() {
             row.width = Some(avc.width);
             row.height = Some(avc.height);
-            if options.include_idr_frame_count && !track.samples.is_empty() {
+            if options.include_idr_frame_count
+                && !stats.has_fragment_samples
+                && !track.samples.is_empty()
+            {
                 row.idr_frame_num = idr_frame_count(reader, track)?;
             }
         }
@@ -517,13 +516,7 @@ where
 
     for track in &summary.tracks {
         let basic = &track.summary;
-        let (bitrate, max_bitrate) = summarize_bitrate(
-            &basic.samples,
-            basic.timescale,
-            basic.track_id,
-            &summary.segments,
-            options.include_bitrate,
-        );
+        let stats = track_sample_stats(basic, &summary.segments, options)?;
 
         let mut row = DetailedProbeTrackReport {
             track_id: basic.track_id,
@@ -554,14 +547,18 @@ where
             height: track.display_height,
             channel_count: track.channel_count,
             sample_rate: track.sample_rate,
-            sample_num: some_if_nonzero(basic.samples.len()),
+            sample_num: stats.count,
             chunk_num: some_if_nonzero(basic.chunks.len()),
             idr_frame_num: None,
-            bitrate: some_if_nonzero(bitrate as usize).map(|_| bitrate),
-            max_bitrate: some_if_nonzero(max_bitrate as usize).map(|_| max_bitrate),
+            bitrate: stats.bitrate,
+            max_bitrate: stats.max_bitrate,
         };
 
-        if options.include_idr_frame_count && basic.avc.is_some() && !basic.samples.is_empty() {
+        if options.include_idr_frame_count
+            && basic.avc.is_some()
+            && !stats.has_fragment_samples
+            && !basic.samples.is_empty()
+        {
             row.idr_frame_num = idr_frame_count(reader, basic)?;
         }
 
@@ -608,13 +605,7 @@ where
 
     for track in &summary.tracks {
         let basic = &track.summary.summary;
-        let (bitrate, max_bitrate) = summarize_bitrate(
-            &basic.samples,
-            basic.timescale,
-            basic.track_id,
-            &summary.segments,
-            options.include_bitrate,
-        );
+        let stats = track_sample_stats(basic, &summary.segments, options)?;
 
         let mut row = CodecDetailedProbeTrackReport {
             track_id: basic.track_id,
@@ -651,14 +642,18 @@ where
             height: track.summary.display_height,
             channel_count: track.summary.channel_count,
             sample_rate: track.summary.sample_rate,
-            sample_num: some_if_nonzero(basic.samples.len()),
+            sample_num: stats.count,
             chunk_num: some_if_nonzero(basic.chunks.len()),
             idr_frame_num: None,
-            bitrate: some_if_nonzero(bitrate as usize).map(|_| bitrate),
-            max_bitrate: some_if_nonzero(max_bitrate as usize).map(|_| max_bitrate),
+            bitrate: stats.bitrate,
+            max_bitrate: stats.max_bitrate,
         };
 
-        if options.include_idr_frame_count && basic.avc.is_some() && !basic.samples.is_empty() {
+        if options.include_idr_frame_count
+            && basic.avc.is_some()
+            && !stats.has_fragment_samples
+            && !basic.samples.is_empty()
+        {
             row.idr_frame_num = idr_frame_count(reader, basic)?;
         }
 
@@ -687,7 +682,23 @@ pub fn build_media_characteristics_report_with_options<R>(
 where
     R: Read + Seek,
 {
-    let summary = probe_media_characteristics_with_options(reader, options.probe)?;
+    build_media_report(reader, options, &mut BTreeMap::new())
+}
+
+// Supplemental CLI fields keep the public report structs and raw header values intact.
+#[derive(Default)]
+struct TrackMeasurements {
+    duration: Option<u64>,
+    rate: Option<u32>,
+}
+
+fn build_media_report<R: Read + Seek>(
+    reader: &mut R,
+    options: ProbeReportOptions,
+    measurements: &mut BTreeMap<u32, TrackMeasurements>,
+) -> Result<MediaCharacteristicsProbeReport, ProbeCliError> {
+    let mut configs = BTreeMap::new();
+    let summary = probe_media_with_config(reader, options.probe, &mut configs)?;
 
     let mut report = MediaCharacteristicsProbeReport {
         major_brand: summary.major_brand.to_string(),
@@ -706,14 +717,17 @@ where
 
     for track in &summary.tracks {
         let basic = &track.summary.summary;
-        let (bitrate, max_bitrate) = summarize_bitrate(
-            &basic.samples,
-            basic.timescale,
-            basic.track_id,
-            &summary.segments,
-            options.include_bitrate,
-        );
+        let stats = track_sample_stats(basic, &summary.segments, options)?;
 
+        let duration = if options.probe.expand_samples && stats.has_fragment_samples {
+            Some(basic.sample_duration_with_fragments(&summary.segments)?)
+        } else {
+            None
+        };
+        let rate = configs.get(&basic.track_id).and_then(|cfg| cfg.sample_rate);
+        if duration.is_some() || rate.is_some() {
+            measurements.insert(basic.track_id, TrackMeasurements { duration, rate });
+        }
         let mut row = MediaCharacteristicsProbeTrackReport {
             track_id: basic.track_id,
             timescale: basic.timescale,
@@ -750,14 +764,18 @@ where
             height: track.summary.display_height,
             channel_count: track.summary.channel_count,
             sample_rate: track.summary.sample_rate,
-            sample_num: some_if_nonzero(basic.samples.len()),
+            sample_num: stats.count,
             chunk_num: some_if_nonzero(basic.chunks.len()),
             idr_frame_num: None,
-            bitrate: some_if_nonzero(bitrate as usize).map(|_| bitrate),
-            max_bitrate: some_if_nonzero(max_bitrate as usize).map(|_| max_bitrate),
+            bitrate: stats.bitrate,
+            max_bitrate: stats.max_bitrate,
         };
 
-        if options.include_idr_frame_count && basic.avc.is_some() && !basic.samples.is_empty() {
+        if options.include_idr_frame_count
+            && basic.avc.is_some()
+            && !stats.has_fragment_samples
+            && !basic.samples.is_empty()
+        {
             row.idr_frame_num = idr_frame_count(reader, basic)?;
         }
 
@@ -825,13 +843,20 @@ pub fn write_media_characteristics_report<W>(
 where
     W: Write,
 {
+    write_media_report(writer, report, format, &BTreeMap::new())
+}
+
+fn write_media_report<W: Write>(
+    writer: &mut W,
+    report: &MediaCharacteristicsProbeReport,
+    format: ProbeFormat,
+    measurements: &BTreeMap<u32, TrackMeasurements>,
+) -> Result<(), ProbeCliError> {
     match format {
-        ProbeFormat::Json => {
-            write_json_media_characteristics_report(writer, report).map_err(ProbeCliError::Io)
-        }
-        ProbeFormat::Yaml => {
-            write_yaml_media_characteristics_report(writer, report).map_err(ProbeCliError::Io)
-        }
+        ProbeFormat::Json => write_json_media_characteristics_report(writer, report, measurements)
+            .map_err(ProbeCliError::Io),
+        ProbeFormat::Yaml => write_yaml_media_characteristics_report(writer, report, measurements)
+            .map_err(ProbeCliError::Io),
     }
 }
 
@@ -886,23 +911,28 @@ where
     };
 
     let mut file = File::open(input_path)?;
-    let report =
-        build_media_characteristics_report_with_options(&mut file, detail.report_options())?;
-    write_media_characteristics_report(stdout, &report, format)
+    let mut measurements = BTreeMap::new();
+    let report = build_media_report(&mut file, detail.report_options(), &mut measurements)?;
+    write_media_report(stdout, &report, format, &measurements)
 }
 
-fn track_codec_string(track: &crate::probe::TrackInfo) -> String {
+fn track_codec_string(details: &DetailedTrackInfo) -> String {
+    let track = &details.summary;
+    let avc_type = match details.original_format.or(details.sample_entry_type) {
+        Some(value) if value == crate::FourCc::from_bytes(*b"avc3") => "avc3",
+        _ => "avc1",
+    };
     match track.codec {
         TrackCodec::Avc1 => track
             .avc
             .as_ref()
             .map(|avc| {
                 format!(
-                    "avc1.{:02X}{:02X}{:02X}",
+                    "{avc_type}.{:02X}{:02X}{:02X}",
                     avc.profile, avc.profile_compatibility, avc.level
                 )
             })
-            .unwrap_or_else(|| "avc1".to_string()),
+            .unwrap_or_else(|| avc_type.to_string()),
         TrackCodec::Mp4a => track
             .mp4a
             .as_ref()
@@ -926,10 +956,10 @@ fn track_codec_string(track: &crate::probe::TrackInfo) -> String {
 fn detailed_track_codec_string(track: &DetailedTrackInfo) -> String {
     let codec_box_type = track.original_format.or(track.sample_entry_type);
     match track.codec_family {
-        TrackCodecFamily::Avc | TrackCodecFamily::Mp4Audio => track_codec_string(&track.summary),
+        TrackCodecFamily::Avc | TrackCodecFamily::Mp4Audio => track_codec_string(track),
         TrackCodecFamily::Unknown => codec_box_type
             .map(|value| value.to_string())
-            .unwrap_or_else(|| track_codec_string(&track.summary)),
+            .unwrap_or_else(|| track_codec_string(track)),
         _ => codec_box_type
             .map(|value| value.to_string())
             .unwrap_or_else(|| "unknown".to_string()),
@@ -944,23 +974,59 @@ fn track_codec_family_string(
     normalized_codec_family_name(family, sample_entry_type, original_format)
 }
 
-fn summarize_bitrate(
-    samples: &[crate::probe::SampleInfo],
-    timescale: u32,
-    track_id: u32,
+#[derive(Default)]
+struct TrackSampleStats {
+    count: Option<usize>,
+    bitrate: Option<u64>,
+    max_bitrate: Option<u64>,
+    has_fragment_samples: bool,
+}
+
+fn track_sample_stats(
+    track: &crate::probe::TrackInfo,
     segments: &[crate::probe::SegmentInfo],
-    include_bitrate: bool,
-) -> (u64, u64) {
-    if !include_bitrate {
-        return (0, 0);
+    options: ProbeReportOptions,
+) -> Result<TrackSampleStats, ProbeError> {
+    let mut stats = TrackSampleStats::default();
+    let mut count = track.samples.len();
+    let mut size = 0u128;
+    let mut duration = 0u128;
+    let mut peak = 0;
+    for segment in segments.iter().filter(|s| s.track_id == track.track_id) {
+        stats.has_fragment_samples |= segment.sample_count != 0;
+        count = count.checked_add(segment.sample_count as usize).ok_or(
+            ProbeError::NumericOverflow {
+                field_name: "track sample count",
+            },
+        )?;
+        if options.include_bitrate {
+            size += u128::from(segment.size);
+            duration += u128::from(segment.duration);
+            peak = peak.max(bitrate_from_totals(
+                segment.size.into(),
+                segment.duration.into(),
+                track.timescale,
+            ));
+        }
     }
-    let mut bitrate = average_sample_bitrate(samples, timescale);
-    let mut max_bitrate = max_sample_bitrate(samples, timescale, timescale.into());
-    if bitrate == 0 || max_bitrate == 0 {
-        bitrate = average_segment_bitrate(segments, track_id, timescale);
-        max_bitrate = max_segment_bitrate(segments, track_id, timescale);
+    if options.probe.expand_samples {
+        stats.count = some_if_nonzero(count);
     }
-    (bitrate, max_bitrate)
+    if options.include_bitrate {
+        for sample in &track.samples {
+            size += u128::from(sample.size);
+            duration += u128::from(sample.time_delta);
+        }
+        let avg = bitrate_from_totals(size, duration, track.timescale);
+        stats.bitrate = (avg != 0).then_some(avg);
+        peak = peak.max(max_sample_bitrate(
+            &track.samples,
+            track.timescale,
+            track.timescale.into(),
+        ));
+        stats.max_bitrate = (peak != 0).then_some(peak);
+    }
+    Ok(stats)
 }
 
 fn idr_frame_count<R>(
@@ -972,7 +1038,16 @@ where
 {
     match find_idr_frames(reader, track) {
         Ok(indices) => Ok(some_if_nonzero(indices.len())),
-        Err(ProbeError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        // The metadata can be intact even when the last sample is incomplete
+        // or a NAL length crosses its sample boundary. Omit the optional count.
+        Err(ProbeError::Io(error))
+            if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -1374,6 +1449,7 @@ where
 fn write_json_media_characteristics_report<W>(
     writer: &mut W,
     report: &MediaCharacteristicsProbeReport,
+    measurements: &BTreeMap<u32, TrackMeasurements>,
 ) -> io::Result<()>
 where
     W: Write,
@@ -1426,7 +1502,7 @@ where
         } else {
             ","
         };
-        write_json_media_characteristics_track(writer, track)?;
+        write_json_media_characteristics_track(writer, track, measurements.get(&track.track_id))?;
         writeln!(writer, "  }}{trailing}")?;
     }
     writeln!(writer, "  ]")?;
@@ -1436,6 +1512,7 @@ where
 fn write_json_media_characteristics_track<W>(
     writer: &mut W,
     track: &MediaCharacteristicsProbeTrackReport,
+    measurement: Option<&TrackMeasurements>,
 ) -> io::Result<()>
 where
     W: Write,
@@ -1483,7 +1560,17 @@ where
     if let Some(channel_count) = track.channel_count {
         fields.push(("ChannelCount", channel_count.to_string()));
     }
-    if let Some(sample_rate) = track.sample_rate {
+    if let Some(duration) = measurement.and_then(|m| m.duration) {
+        fields.push(("SampleDuration", duration.to_string()));
+        fields.push((
+            "SampleDurationSeconds",
+            format_seconds(seconds(duration, track.timescale)),
+        ));
+    }
+    if let Some(sample_rate) = measurement
+        .and_then(|m| m.rate)
+        .or(track.sample_rate.map(u32::from))
+    {
         fields.push(("SampleRate", sample_rate.to_string()));
     }
     if let Some(sample_num) = track.sample_num {
@@ -1909,7 +1996,15 @@ where
 {
     writeln!(writer, "major_brand: {}", yaml_string(&report.major_brand))?;
     writeln!(writer, "minor_version: {}", report.minor_version)?;
-    writeln!(writer, "compatible_brands:")?;
+    writeln!(
+        writer,
+        "compatible_brands:{}",
+        if report.compatible_brands.is_empty() {
+            " []"
+        } else {
+            ""
+        }
+    )?;
     for brand in &report.compatible_brands {
         writeln!(writer, "- {}", yaml_string(brand))?;
     }
@@ -1921,7 +2016,11 @@ where
         "duration_seconds: {}",
         format_seconds(report.duration_seconds)
     )?;
-    writeln!(writer, "tracks:")?;
+    writeln!(
+        writer,
+        "tracks:{}",
+        if report.tracks.is_empty() { " []" } else { "" }
+    )?;
     for track in &report.tracks {
         write_yaml_track(writer, track)?;
     }
@@ -1972,7 +2071,15 @@ where
 {
     writeln!(writer, "major_brand: {}", yaml_string(&report.major_brand))?;
     writeln!(writer, "minor_version: {}", report.minor_version)?;
-    writeln!(writer, "compatible_brands:")?;
+    writeln!(
+        writer,
+        "compatible_brands:{}",
+        if report.compatible_brands.is_empty() {
+            " []"
+        } else {
+            ""
+        }
+    )?;
     for brand in &report.compatible_brands {
         writeln!(writer, "- {}", yaml_string(brand))?;
     }
@@ -1984,7 +2091,11 @@ where
         "duration_seconds: {}",
         format_seconds(report.duration_seconds)
     )?;
-    writeln!(writer, "tracks:")?;
+    writeln!(
+        writer,
+        "tracks:{}",
+        if report.tracks.is_empty() { " []" } else { "" }
+    )?;
     for track in &report.tracks {
         write_yaml_detailed_track(writer, track)?;
     }
@@ -2082,7 +2193,15 @@ where
 {
     writeln!(writer, "major_brand: {}", yaml_string(&report.major_brand))?;
     writeln!(writer, "minor_version: {}", report.minor_version)?;
-    writeln!(writer, "compatible_brands:")?;
+    writeln!(
+        writer,
+        "compatible_brands:{}",
+        if report.compatible_brands.is_empty() {
+            " []"
+        } else {
+            ""
+        }
+    )?;
     for brand in &report.compatible_brands {
         writeln!(writer, "- {}", yaml_string(brand))?;
     }
@@ -2094,7 +2213,11 @@ where
         "duration_seconds: {}",
         format_seconds(report.duration_seconds)
     )?;
-    writeln!(writer, "tracks:")?;
+    writeln!(
+        writer,
+        "tracks:{}",
+        if report.tracks.is_empty() { " []" } else { "" }
+    )?;
     for track in &report.tracks {
         write_yaml_codec_detailed_track(writer, track)?;
     }
@@ -2193,13 +2316,22 @@ where
 fn write_yaml_media_characteristics_report<W>(
     writer: &mut W,
     report: &MediaCharacteristicsProbeReport,
+    measurements: &BTreeMap<u32, TrackMeasurements>,
 ) -> io::Result<()>
 where
     W: Write,
 {
     writeln!(writer, "major_brand: {}", yaml_string(&report.major_brand))?;
     writeln!(writer, "minor_version: {}", report.minor_version)?;
-    writeln!(writer, "compatible_brands:")?;
+    writeln!(
+        writer,
+        "compatible_brands:{}",
+        if report.compatible_brands.is_empty() {
+            " []"
+        } else {
+            ""
+        }
+    )?;
     for brand in &report.compatible_brands {
         writeln!(writer, "- {}", yaml_string(brand))?;
     }
@@ -2211,9 +2343,13 @@ where
         "duration_seconds: {}",
         format_seconds(report.duration_seconds)
     )?;
-    writeln!(writer, "tracks:")?;
+    writeln!(
+        writer,
+        "tracks:{}",
+        if report.tracks.is_empty() { " []" } else { "" }
+    )?;
     for track in &report.tracks {
-        write_yaml_media_characteristics_track(writer, track)?;
+        write_yaml_media_characteristics_track(writer, track, measurements.get(&track.track_id))?;
     }
     Ok(())
 }
@@ -2221,6 +2357,7 @@ where
 fn write_yaml_media_characteristics_track<W>(
     writer: &mut W,
     track: &MediaCharacteristicsProbeTrackReport,
+    measurement: Option<&TrackMeasurements>,
 ) -> io::Result<()>
 where
     W: Write,
@@ -2282,7 +2419,18 @@ where
     if let Some(channel_count) = track.channel_count {
         writeln!(writer, "  channel_count: {channel_count}")?;
     }
-    if let Some(sample_rate) = track.sample_rate {
+    if let Some(duration) = measurement.and_then(|m| m.duration) {
+        writeln!(writer, "  sample_duration: {duration}")?;
+        writeln!(
+            writer,
+            "  sample_duration_seconds: {}",
+            format_seconds(seconds(duration, track.timescale))
+        )?;
+    }
+    if let Some(sample_rate) = measurement
+        .and_then(|m| m.rate)
+        .or(track.sample_rate.map(u32::from))
+    {
         writeln!(writer, "  sample_rate: {sample_rate}")?;
     }
     if let Some(sample_num) = track.sample_num {
@@ -2558,34 +2706,6 @@ fn json_u8_array(values: &[u8]) -> String {
 
 fn yaml_u8_array(values: &[u8]) -> String {
     json_u8_array(values)
-}
-
-fn json_string(value: &str) -> String {
-    let mut escaped = String::from("\"");
-    for ch in value.chars() {
-        match ch {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            ch if ch.is_control() => escaped.push_str(&format!("\\u{:04x}", ch as u32)),
-            ch => escaped.push(ch),
-        }
-    }
-    escaped.push('"');
-    escaped
-}
-
-fn yaml_string(value: &str) -> String {
-    if value
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
-    {
-        value.to_string()
-    } else {
-        format!("'{}'", value.replace('\'', "''"))
-    }
 }
 
 fn format_seconds(value: f32) -> String {

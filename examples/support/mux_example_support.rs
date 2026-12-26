@@ -92,63 +92,29 @@ pub fn write_test_flac_file(prefix: &str, frame_payload: &[u8]) -> PathBuf {
     write_temp_file(prefix, "flac", &bytes)
 }
 
-pub fn write_test_av1_ivf_file(
-    prefix: &str,
-    width: u16,
-    height: u16,
-    frame_timestamps: &[u64],
-    frame_payloads: &[&[u8]],
-) -> PathBuf {
+pub fn write_test_av1_ivf_file(prefix: &str) -> PathBuf {
+    // Each sample needs both a sequence header and a frame OBU. To regenerate
+    // this black keyframe, drop the leading temporal delimiter (12 00) from
+    // ffmpeg -f lavfi -i color=black:s=640x360:r=100 -frames:v 1 -c:v libaom-av1
+    //        -threads 1 -cpu-used 8 -g 1 -f obu black.obu
+    const KEYFRAME: &[u8] = &[
+        0x0a, 0x0b, 0x00, 0x00, 0x00, 0x2c, 0xc4, 0xff, 0x67, 0x36, 0xbe, 0x60, 0x10, 0x32, 0x1f,
+        0x10, 0x00, 0x90, 0x00, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x80, 0x01, 0xc5, 0x78, 0x50, 0x65,
+        0x85, 0x36, 0x92, 0x80, 0xff, 0xa3, 0xe6, 0x1f, 0x0a, 0x6e, 0xc8, 0xa9, 0xc9, 0xfa, 0x8b,
+        0x60,
+    ];
     write_test_ivf_file(
         prefix,
         *b"AV01",
         IvfHeaderFields {
-            width,
-            height,
+            width: 640,
+            height: 360,
             timescale: 1_000,
             timestamp_scale: 1,
         },
-        frame_timestamps,
-        frame_payloads,
+        &[0, 1],
+        &[KEYFRAME, KEYFRAME],
     )
-}
-
-pub fn build_test_av1_sequence_header_obu(width: u16, height: u16) -> Vec<u8> {
-    let mut payload_writer = BitWriter::new(Vec::new());
-    write_bits_u64(&mut payload_writer, 0, 3);
-    payload_writer
-        .write_bit(true)
-        .expect("write AV1 still-picture flag");
-    payload_writer
-        .write_bit(true)
-        .expect("write AV1 reduced-header flag");
-    write_bits_u64(&mut payload_writer, 0, 5);
-    write_bits_u64(&mut payload_writer, 9, 4);
-    write_bits_u64(&mut payload_writer, 8, 4);
-    write_bits_u64(&mut payload_writer, u64::from(width.saturating_sub(1)), 10);
-    write_bits_u64(&mut payload_writer, u64::from(height.saturating_sub(1)), 9);
-    for _ in 0..11 {
-        payload_writer
-            .write_bit(false)
-            .expect("write AV1 sequence flag");
-    }
-    write_bits_u64(&mut payload_writer, 0, 2);
-    payload_writer
-        .write_bit(false)
-        .expect("write AV1 color-description flag");
-    payload_writer
-        .write_bit(false)
-        .expect("write AV1 timing-info flag");
-    align_bit_writer(&mut payload_writer);
-    let payload = payload_writer
-        .into_inner()
-        .expect("finish AV1 sequence header");
-
-    let mut obu = Vec::with_capacity(2 + payload.len());
-    obu.push(0x0A);
-    obu.push(u8::try_from(payload.len()).expect("AV1 sequence-header payload fits"));
-    obu.extend_from_slice(&payload);
-    obu
 }
 
 fn write_single_track_mp4_input(
