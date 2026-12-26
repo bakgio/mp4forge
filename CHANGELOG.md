@@ -1,3 +1,53 @@
+# 0.9.0 (December 26, 2026)
+
+## Upgrading from 0.8
+
+- **Breaking change** — `SidxMediaSegment` now records stream access points. If you construct
+  segments with struct literals, add `starts_with_sap` (`bool`), `first_sap_time` (`Option<i128>`)
+  and `sap_type` (`u32`). Set `starts_with_sap` from the first sample on the timing track.
+  Use the presentation time of the first sync sample in decode order, or `None` if there is
+  no sync sample. Use `0` for an unknown access point type.
+- `cli::inspect::build_report` and `build_packet_report` now take `&Path`. Existing calls
+  with `&PathBuf` still work. Update any explicit function pointer types.
+
+## Muxing and streaming
+
+- Added local DASH `SegmentBase` import for self-contained MP4 representations. Multi-period
+  imports now respect inherited segment addressing and presentation offsets, clip subtitle
+  cues to period boundaries and retain audio and video preroll.
+- Improved MP4 imports with multiple sample descriptions, compact sample sizes and a mix of
+  flat and fragmented samples. Preserved track layers, edit timing and extended language tags.
+- Corrected transport stream timestamp handling, AAC and Vorbis timing, AIFC A-law and
+  mu-law decoding, TrueHD sample rates and IAMF frame timing.
+- Improved AVC High 4:4:4 Predictive and AVC3 support, HEVC metadata preservation, VP9 level
+  detection, AV1 sync sample detection and HDR metadata handling, and ProRes pixel aspect ratios.
+- Corrected HLS and DASH timing for trimmed samples, delayed tracks, gaps and Smooth Streaming
+  fragments. Improved bandwidth estimates and language, HDR and immersive audio signaling.
+
+## Probing, indexing and rewriting
+
+- Corrected sample totals and durations for fragmented and hybrid files. Added checks for
+  inconsistent sample tables and invalid AVC lengths. The CLI keeps the rest of the probe
+  report when it cannot determine the IDR frame count.
+- Fixed `sidx` presentation times, byte ranges and access point flags for edited media and
+  reordered frames. Size-changing rewrites now relocate supported chunk, fragment and index
+  offsets and reject unsupported layouts.
+- Fixed fragment data offsets and random access indexes after decryption. Preserved explicitly
+  empty track fragments and improved handling of empty sample encryption boxes.
+- Corrected extended `mdat` sizes for large files and prevented sample bitrate overflow.
+
+## I/O and performance
+
+- Added `write_fragmented_mp4_mux_split_to_paths_async` for separate initialization and media
+  files with the `mux` and `async` features.
+- Made sample reads retryable after I/O errors and cancellation. Fixed async lookup stack
+  overflows and moved large sample table processing off Tokio worker threads.
+- Reduced repeated seeks, sample copies and buffer allocations during traversal and muxing.
+  The `extract` command now streams matching boxes to the output.
+- Added checks for overlapping input and output paths, staged mux and divide outputs before
+  publication and propagated final flush errors. YAML reports now preserve empty lists and
+  quote strings that could otherwise be read as numbers or booleans.
+
 # 0.8.0 (May 26, 2026)
 
 - Added the feature-gated mux release surface, including `MuxRequest`, path-first
