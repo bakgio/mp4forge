@@ -1053,7 +1053,8 @@ fn swap_dts_16bit_words(
     spec: &str,
     input_offset: usize,
 ) -> Result<Vec<u8>, MuxError> {
-    if !input.len().is_multiple_of(2) {
+    let (words, remainder) = input.as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(MuxError::UnsupportedTrackImport {
             spec: spec.to_string(),
             message: format!(
@@ -1061,10 +1062,9 @@ fn swap_dts_16bit_words(
             ),
         });
     }
-    let mut output = vec![0_u8; input.len()];
-    for (word, chunk) in input.chunks_exact(2).enumerate() {
-        output[word * 2] = chunk[1];
-        output[word * 2 + 1] = chunk[0];
+    let mut output = Vec::with_capacity(input.len());
+    for &[low, high] in words {
+        output.extend_from_slice(&[high, low]);
     }
     Ok(output)
 }
@@ -1084,18 +1084,19 @@ fn unpack_dts_14bit_words(
     little_endian: bool,
     output_size: usize,
 ) -> Result<Vec<u8>, MuxError> {
-    if !input.len().is_multiple_of(2) {
+    let (words, remainder) = input.as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(MuxError::LayoutOverflow("DTS 14-bit input word size"));
     }
 
     let mut output = Vec::with_capacity(output_size.saturating_add(2));
     let mut bit_buffer = 0_u64;
     let mut buffered_bits = 0usize;
-    for chunk in input.chunks_exact(2) {
+    for &chunk in words {
         let word = if little_endian {
-            u16::from_le_bytes([chunk[0], chunk[1]])
+            u16::from_le_bytes(chunk)
         } else {
-            u16::from_be_bytes([chunk[0], chunk[1]])
+            u16::from_be_bytes(chunk)
         };
         bit_buffer = (bit_buffer << 14) | u64::from(word & 0x3FFF);
         buffered_bits += 14;

@@ -244,8 +244,10 @@ fn raw_track_reference_box(child_type: FourCc, track_ids: &[u32]) -> Vec<u8> {
 fn remapped_tref_child_ids(tref_box: &[u8]) -> Vec<u32> {
     let child_payload = &tref_box[16..];
     child_payload
-        .chunks_exact(4)
-        .map(|bytes| u32::from_be_bytes(bytes.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&bytes| u32::from_be_bytes(bytes))
         .collect()
 }
 

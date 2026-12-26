@@ -8142,7 +8142,8 @@ fn remap_tref_box(
             });
         }
         let child_payload = &tref_payload[child_payload_start..child_end];
-        if !child_payload.len().is_multiple_of(4) {
+        let (track_ids, remainder) = child_payload.as_chunks::<4>();
+        if !remainder.is_empty() {
             return Err(MuxError::UnsupportedTrackImport {
                 spec: imported_track_relation_error_spec(imported_track),
                 message: format!(
@@ -8152,10 +8153,8 @@ fn remap_tref_box(
             });
         }
         let mut remapped_payload = Vec::with_capacity(child_payload.len());
-        for referenced_track_id in child_payload
-            .chunks_exact(4)
-            .map(|bytes| u32::from_be_bytes(bytes.try_into().expect("four-byte chunk")))
-        {
+        for &bytes in track_ids {
+            let referenced_track_id = u32::from_be_bytes(bytes);
             let Some(remapped_track_id) =
                 source_track_id_remap.get(&(source_index, referenced_track_id))
             else {

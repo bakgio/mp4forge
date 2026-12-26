@@ -35,8 +35,10 @@ pub(crate) fn decode_compact_sizes(payload: &[u8]) -> Result<Vec<u32>, String> {
         }
         8 => data.iter().copied().map(u32::from).collect(),
         16 => data
-            .chunks_exact(2)
-            .map(|pair| u32::from(u16::from_be_bytes([pair[0], pair[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u32::from(u16::from_be_bytes(pair)))
             .collect(),
         _ => unreachable!(),
     })

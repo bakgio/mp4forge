@@ -19366,7 +19366,9 @@ fn timed_av1_config(model: bool) -> Vec<u8> {
     let mut config = vec![0x0a, (bits.len() / 8) as u8];
     config.extend(
         bits.as_bytes()
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|v| u8::from_str_radix(std::str::from_utf8(v).unwrap(), 2).unwrap()),
     );
     config

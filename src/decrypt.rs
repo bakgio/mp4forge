@@ -6906,7 +6906,7 @@ fn decrypt_oma_dcf_cbc_payload(
     previous.copy_from_slice(iv);
     let mut decrypted = Vec::with_capacity(ciphertext.len());
 
-    for chunk in ciphertext.chunks_exact(16) {
+    for chunk in ciphertext.as_chunks::<16>().0 {
         let mut block = Block::<Aes128>::default();
         block.copy_from_slice(chunk);
         cipher.decrypt_block(&mut block);
@@ -8614,19 +8614,17 @@ fn unwrap_marlin_group_key(
     group_key: [u8; 16],
     wrapped_key: &[u8],
 ) -> Result<[u8; 16], DecryptRewriteError> {
-    if wrapped_key.len() < 24 || !wrapped_key.len().is_multiple_of(8) {
+    let (blocks, remainder) = wrapped_key.as_chunks::<8>();
+    if blocks.len() < 3 || !remainder.is_empty() {
         return Err(invalid_layout(
             "Marlin group-key unwrap expects a wrapped key payload of at least 24 bytes and a multiple of 8"
                 .to_owned(),
         ));
     }
 
-    let n = wrapped_key.len() / 8 - 1;
-    let mut a = wrapped_key[..8].try_into().unwrap();
-    let mut r = wrapped_key[8..]
-        .chunks_exact(8)
-        .map(|chunk| chunk.try_into().unwrap())
-        .collect::<Vec<[u8; 8]>>();
+    let mut a = blocks[0];
+    let mut r = blocks[1..].to_vec();
+    let n = r.len();
     let aes = Aes128::new(&group_key.into());
 
     for j in (0..=5usize).rev() {
@@ -9780,7 +9778,7 @@ fn decrypt_oma_dcf_cbc_sample_payload(
     let ciphertext = &payload[16..];
     let aes = Aes128::new(&key.into());
     let mut plaintext = Vec::with_capacity(ciphertext.len());
-    for chunk in ciphertext.chunks_exact(16) {
+    for chunk in ciphertext.as_chunks::<16>().0 {
         let mut block = Block::<Aes128>::default();
         block.copy_from_slice(chunk);
         let encrypted = block;
@@ -12290,9 +12288,9 @@ fn parse_hex_16(field: &'static str, input: &str) -> Result<[u8; 16], ParseDecry
 
     let bytes = input.as_bytes();
     let mut output = [0_u8; 16];
-    for (index, chunk) in bytes.chunks_exact(2).enumerate() {
-        let high = decode_hex_nibble(field, index, chunk[0] as char)?;
-        let low = decode_hex_nibble(field, index, chunk[1] as char)?;
+    for (index, &[high, low]) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let high = decode_hex_nibble(field, index, high as char)?;
+        let low = decode_hex_nibble(field, index, low as char)?;
         output[index] = (high << 4) | low;
     }
 

@@ -5,7 +5,9 @@ fn decode_hex(bytes: &str) -> Vec<u8> {
     assert_eq!(bytes.len() % 2, 0);
     bytes
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| {
             let text = std::str::from_utf8(chunk).unwrap();
             u8::from_str_radix(text, 16).unwrap()

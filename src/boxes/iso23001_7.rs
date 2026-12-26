@@ -58,19 +58,15 @@ fn parse_pssh_kids(
     field_name: &'static str,
     bytes: Vec<u8>,
 ) -> Result<Vec<PsshKid>, FieldValueError> {
-    let chunks = bytes.chunks_exact(16);
-    if !chunks.remainder().is_empty() {
+    let (chunks, remainder) = bytes.as_chunks::<16>();
+    if !remainder.is_empty() {
         return Err(invalid_value(
             field_name,
             "value does not align with 16-byte KID entries",
         ));
     }
 
-    Ok(chunks
-        .map(|chunk| PsshKid {
-            kid: chunk.try_into().unwrap(),
-        })
-        .collect())
+    Ok(chunks.iter().map(|&kid| PsshKid { kid }).collect())
 }
 
 fn pssh_kids_to_bytes(kids: &[PsshKid]) -> Vec<u8> {

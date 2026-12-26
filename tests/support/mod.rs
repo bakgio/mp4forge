@@ -4512,7 +4512,7 @@ fn build_dts_frame(seed: usize) -> Vec<u8> {
 fn swap_test_dts_16bit_words(frame: &[u8]) -> Vec<u8> {
     assert!(frame.len().is_multiple_of(2));
     let mut swapped = vec![0_u8; frame.len()];
-    for (index, chunk) in frame.chunks_exact(2).enumerate() {
+    for (index, chunk) in frame.as_chunks::<2>().0.iter().enumerate() {
         swapped[index * 2] = chunk[1];
         swapped[index * 2 + 1] = chunk[0];
     }
